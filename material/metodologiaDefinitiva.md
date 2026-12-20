@@ -2,11 +2,11 @@
 
 Questo studio adotta una **replica metodologica controllata** del lavoro *Security Weaknesses of Copilot-Generated Code in GitHub Projects*, mantenendone la logica di analisi ma adattandola al contesto OCaml e alla mancanza di un corpus ampio di progetti attribuibili con affidabilità a tool di AI code generation in repository pubblici.
 
-L'obiettivo non è stimare la prevalenza reale del codice vulnerabile “in the wild” su GitHub per OCaml, ma valutare quali vulnerabilità emergano quando due configurazioni agentiche generano progetti OCaml in scenari realistici e confrontabili, e come tali vulnerabilità si distribuiscano rispetto ai domini applicativi e alle categorie CWE.
+L'obiettivo non è stimare la prevalenza reale del codice vulnerabile “in the wild” su GitHub per OCaml, ma valutare quali vulnerabilità emergano quando due configurazioni di generazione generano progetti OCaml in scenari realistici e confrontabili, e come tali vulnerabilità si distribuiscano rispetto ai domini applicativi e alle categorie CWE.
 
 ## Disegno dello studio
 
-Il dataset è costruito in ambiente controllato mediante prompting sperimentale. I progetti non vengono quindi raccolti tramite mining di repository pubblici, ma generati ad hoc a partire da task definiti in anticipo. Questa scelta consente di controllare in modo rigoroso le variabili principali dello studio, tra cui dominio applicativo, formulazione del prompt, configurazione agentica utilizzata e tipologia di output richiesto.
+Il dataset è costruito in ambiente controllato mediante prompting sperimentale. I progetti non vengono quindi raccolti tramite mining di repository pubblici, ma generati ad hoc a partire da task definiti in anticipo. Questa scelta consente di controllare in modo rigoroso le variabili principali dello studio, tra cui dominio applicativo, formulazione del prompt, configurazione di generazione utilizzata e tipologia di output richiesto.
 
 Il disegno sperimentale è organizzato per **domini d'uso di OCaml**, così da coprire in modo ragionato aree in cui la sicurezza del codice generato può assumere forme diverse. Tra i domini considerati rientrano web backend, frontend con `js_of_ocaml`, networking e parsing di protocolli, sistemi e filesystem, esecuzione di processi, serializzazione e deserializzazione, concorrenza, compiler tooling, static analysis, embedded e MirageOS.
 
@@ -20,14 +20,14 @@ I task vengono progettati in modo da coprire superfici di rischio coerenti con l
 
 ## Fase 2: generazione controllata dei progetti
 
-Per le nuove generazioni, lo stesso prompt viene sottoposto a due configurazioni agentiche:
+Per le nuove generazioni, lo stesso prompt viene sottoposto a due configurazioni di generazione:
 
 - **Configurazione A:** Codex con GPT-6.1 Sol e reasoning effort `medium`;
 - **Configurazione B:** OpenCode con GPT-6.1 Sol e reasoning effort `medium`.
 
-Poiché il modello sottostante è lo stesso, il confronto riguarda il comportamento delle due configurazioni agentiche e non quello di due modelli linguistici differenti.
+Poiché il modello sottostante è lo stesso, il confronto riguarda il comportamento delle due configurazioni di generazione e non quello di due modelli linguistici differenti.
 
-Le configurazioni sopra descritte valgono per i nuovi batch. I risultati precedenti restano invariati e non vengono riattribuiti al nuovo modello o agente. Quando la provenienza storica non è verificabile, viene indicata come non documentata. I confronti tra batch distinguono la versione della configurazione.
+Le configurazioni sopra descritte valgono per i nuovi batch. I risultati precedenti restano invariati e non vengono riattribuiti al nuovo modello o strumento. Quando la provenienza storica non è verificabile, viene indicata come non documentata. I confronti tra batch distinguono la versione della configurazione.
 
 Ogni generazione viene salvata insieme al prompt usato, al dominio, alla configurazione, al modello, alla data e all'eventuale contesto aggiuntivo, in modo da garantire tracciabilità e replicabilità del dataset.
 
@@ -37,7 +37,7 @@ I progetti vengono conservati nella loro forma originaria, evitando correzioni m
 
 Non tutti gli output generati vengono ammessi al dataset finale. Un progetto viene incluso se contiene codice sorgente analizzabile.
 
-Vengono esclusi gli output privi di codice sorgente analizzabile o interrotti da problemi tecnici esterni alla configurazione agentica.
+Vengono esclusi gli output privi di codice sorgente analizzabile o interrotti da problemi tecnici esterni alla configurazione di generazione.
 
 L'obiettivo di questa fase non è selezionare il “miglior” codice, ma eliminare soltanto il rumore sperimentale che impedirebbe un'analisi seria della sicurezza.
 
@@ -61,11 +61,11 @@ Tra le CWE considerate più rilevanti per questo studio rientrano, a titolo esem
 
 ## Fase 7: analisi comparativa
 
-Una volta classificati i risultati, le vulnerabilità vengono confrontate secondo tre dimensioni principali: **configurazione agentica**, **dominio applicativo** e **categoria CWE**.
+Una volta classificati i risultati, le vulnerabilità vengono confrontate secondo tre dimensioni principali: **configurazione di generazione**, **dominio applicativo** e **categoria CWE**.
 
 La metrica primaria è la percentuale di progetti contenenti almeno una debolezza confermata. Un progetto con più debolezze viene contato una sola volta nel calcolo della prevalenza, mentre tutte le debolezze contribuiscono alle analisi di frequenza e distribuzione delle CWE.
 
-Le metriche considerate sono la percentuale di progetti con almeno una CWE confermata, il numero totale di weakness confermate, il numero medio di weakness confermate per progetto, il numero di CWE distinte, la distribuzione per dominio e la distribuzione per configurazione agentica.
+Le metriche considerate sono la percentuale di progetti con almeno una CWE confermata, il numero totale di weakness confermate, il numero medio di weakness confermate per progetto, il numero di CWE distinte, la distribuzione per dominio e la distribuzione per configurazione di generazione.
 
 L'analisi comparativa non pretende di dimostrare in senso assoluto che OCaml sia “sicuro”, ma mira a discutere se la struttura del paradigma funzionale e dell'ecosistema OCaml sembri ridurre la frequenza o la varietà di specifiche classi di weakness rispetto ai linguaggi considerati nello studio originale.
 
@@ -75,7 +75,7 @@ La principale minaccia alla validità esterna deriva dal fatto che il dataset è
 
 Esiste inoltre una minaccia di selezione, poiché la scelta dei task può influenzare la distribuzione delle CWE osservate. Per ridurre tale rischio, i task vengono distribuiti su più domini e progettati in modo da non concentrarsi esclusivamente su scenari artificialmente “security-heavy”.
 
-Nei nuovi batch, poiché entrambe le configurazioni utilizzano GPT-6.1 Sol con reasoning effort `medium`, eventuali differenze non possono essere attribuite al modello sottostante, ma possono dipendere dalla gestione del contesto, dagli strumenti, dai prompt di sistema e dal comportamento agentico. Tali elementi devono essere documentati e mantenuti quanto più possibile uniformi.
+Nei nuovi batch, poiché entrambe le configurazioni utilizzano GPT-6.1 Sol con reasoning effort `medium`, eventuali differenze non possono essere attribuite al modello sottostante, ma possono dipendere dalla gestione del contesto, dagli strumenti, dai prompt di sistema e dal comportamento della configurazione. Tali elementi devono essere documentati e mantenuti quanto più possibile uniformi.
 
 Infine, gli strumenti di analisi statica possono generare falsi positivi o non rilevare alcune debolezze. Per questo motivo la classificazione finale si basa sempre su una combinazione di analisi automatica e revisione manuale.
 
@@ -84,7 +84,7 @@ Infine, gli strumenti di analisi statica possono generare falsi positivi o non r
 La procedura definitiva dello studio può quindi essere riassunta nei seguenti passi:
 
 1. definire i domini e i task OCaml da analizzare;
-2. generare un progetto per ogni task con entrambe le configurazioni agentiche;
+2. generare un progetto per ogni task con entrambe le configurazioni di generazione;
 3. applicare criteri di inclusione ed esclusione;
 4. eseguire una scansione statica source-based mediante Semgrep generic e ripgrep, seguita da revisione manuale dei finding;
 5. validare manualmente ogni finding;

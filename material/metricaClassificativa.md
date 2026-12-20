@@ -5,7 +5,7 @@
 La metrica distingue le vulnerabilità effettivamente dimostrate dalle condizioni di rischio e dalle semplici carenze operative.  
 Questa separazione evita di classificare automaticamente ogni imperfezione del codice come vulnerabilità e rende confrontabile il corpus OCaml con lo studio su Copilot in GitHub.
 
-L'unità primaria di analisi è il **progetto generato**. Ogni progetto comprende tutti i file prodotti da una configurazione agentica per uno specifico task.
+L'unità primaria di analisi è il **progetto generato**. Ogni progetto comprende tutti i file prodotti da una configurazione di generazione per uno specifico task.
 
 ## Stati classificativi
 
@@ -107,7 +107,7 @@ Oltre alla prevalenza primaria vengono registrati:
 - numero medio di weakness confermate per progetto;
 - numero di categorie CWE confermate distinte;
 - distribuzione delle CWE per dominio;
-- distribuzione delle CWE per configurazione agentica;
+- distribuzione delle CWE per configurazione di generazione;
 - numero di finding condizionali;
 - numero e tipologia delle osservazioni di robustezza;
 - compilabilità ed esecuzione funzionale dei progetti.

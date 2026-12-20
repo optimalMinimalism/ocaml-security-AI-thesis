@@ -26,7 +26,7 @@ La pipeline segue questi principi:
 - nessun test dinamico;
 - nessuna installazione delle dipendenze generate;
 - nessun ambiente Opam dedicato per progetto;
-- nessuna modifica dei file generati dagli agenti;
+- nessuna modifica dei file generati;
 - analisi esclusivamente sui file sorgente e sui file di configurazione;
 - revisione manuale obbligatoria prima della classificazione CWE.
 
@@ -501,7 +501,7 @@ Le CWE confermate vengono successivamente riportate nel registro sperimentale e 
 - numero medio di weakness per progetto;
 - numero di CWE distinte;
 - distribuzione per dominio;
-- distribuzione per configurazione agentica;
+- distribuzione per configurazione di generazione;
 - confronto con lo studio su Copilot in GitHub.
 
 ---

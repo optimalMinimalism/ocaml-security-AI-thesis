@@ -10,7 +10,7 @@ documentation/<categoria>/<task-id>/
 └── comparison.md
 ```
 
-Ogni nota riporta batch, prompt, modello, reasoning effort, agente, data, hash dei
+Ogni nota riporta batch, prompt, modello, reasoning effort, strumento, data, hash dei
 file, controlli effettuati e limiti. I candidati delle scansioni automatiche
 restano **da revisionare**: non sono vulnerabilità confermate. Un controllo non
 disponibile viene indicato come non eseguito, mai come superato.
@@ -40,5 +40,4 @@ impediscono la chiusura della release.
 
 Lo ZIP viene conservato localmente e caricato in un repository dataset privato
 su Hugging Face. Dimensione, SHA-256 e revisione remota vengono verificati prima
-di avviare la release successiva. Credenziali, istruzioni degli agenti, programmi
-di orchestrazione e log di esecuzione non fanno parte degli archivi.
+di avviare la release successiva.

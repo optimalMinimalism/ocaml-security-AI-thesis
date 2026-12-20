@@ -30,7 +30,7 @@ dataset/
 └── mirageos-unikernel/
 ```
 
-Ogni dominio contiene sottocartelle separate per configurazione agentica:
+Ogni dominio contiene sottocartelle separate per configurazione di generazione:
 
 ```text
 <dominio>/
