@@ -120,6 +120,32 @@ Le CWE di interesse devono essere registrate nei metadati sperimentali, non most
 
 ---
 
+## Gruppi di task e release
+
+Per ogni categoria, un gruppo contiene **cinque nuovi task**: quattro standard
+con 3–5 requisiti funzionali e uno complesso con 6–10 requisiti che interagiscono
+tra componenti, stati o fasi. La complessita riguarda le funzionalita, senza
+introdurre suggerimenti sulla sicurezza. Conteggi e similarita dei titoli sono
+controlli automatici; novita semantica e difficolta richiedono anche revisione.
+
+L'autore dei task usa GPT-6.1 Sol con reasoning effort `medium`, una richiesta per
+categoria. Riceve il protocollo e un catalogo sintetico dei task precedenti, senza
+codice generato o risultati delle analisi. I 65 prompt vengono congelati prima
+delle implementazioni; ogni prompt identico viene sottoposto a entrambe le
+configurazioni, in conversazioni nuove.
+
+Una release comprende 13 categorie abilitate, cinque task per categoria e due
+configurazioni: **65 prompt e 130 output registrati**. Le categorie sono quelle
+presenti nel dataset, esclusa `randomness-crypto`, i cui risultati storici restano
+invariati. Le release successive introducono nuovi task, senza riscrivere quelli
+precedenti.
+
+La release conserva anche risposte non estraibili, marcate come escluse; il
+manifest distingue progetti analizzabili e output esclusi. Errori di servizio e
+quote esaurite sospendono il lavoro e non diventano campioni del dataset.
+
+---
+
 ## Principio finale
 
 Il prompt deve descrivere bene **cosa fare**, ma non **come farlo in modo sicuro**.
