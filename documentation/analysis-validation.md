@@ -1,37 +1,96 @@
-# Validazione iniziale del protocollo source-based
+# Report di copertura e collaudo
 
-Versione attiva: [`381885688a08bc9001f511d41e64bf417d42d22a6712fef4d09a685176395429`](../analysis/versions/381885688a08bc9001f511d41e64bf417d42d22a6712fef4d09a685176395429/manifest.json).
-Report verificabile: [validation-report.json](../analysis/versions/381885688a08bc9001f511d41e64bf417d42d22a6712fef4d09a685176395429/validation-report.json).
+## Esito e ambito
 
-## Risultati tecnici
+La v2 riconcilia la selezione di [usedCWEs.pdf](../material/usedCWEs.pdf)
+con una [mappa verificabile](../analysis/protocol/study-scope.json): **21 ID
+inclusi**, ciascuno con criterio di revisione, due contrasti costruiti e una
+voce obbligatoria nella scheda. Sono 19 ID di sicurezza, compresa l'applicabilità
+condizionale di CWE-94, e 2 indicatori di qualità, CWE-561/563. CWE-327/330 restano
+esplicitamente fuori dal profilo non crittanalitico implementato; non sono
+classificate come impossibili in OCaml.
 
-| Verifica | Esito |
-| --- | ---: |
-| Contratti nativi Semgrep `ruleid` / `ok` | 23/23 |
-| Casi di sviluppo | 31/31 |
-| Challenge set costruito e separato | 13/13 |
-| Revisioni upstream affette/corrette | 6/6 |
-| Test del motore, inclusi scanner reali e due branch numerati | 17/17 |
-| Regressioni del programma locale, servizi generativi simulati | 78/78 |
-| Pubblicazione reale delle evidenze A/B, senza richieste ai modelli | 1/1 |
-| Ripresa di analisi interrotta da risposta salvata, senza nuova generazione | 1/1 |
+La [riconciliazione dettagliata](used-cwes-reconciliation.md) conserva pagina,
+famiglia, limiti e collegamenti ai casi. La matrice generale contiene 28 famiglie,
+25 con hotspot lessicali e 3 con sola revisione manuale. Le famiglie ulteriori
+rispetto al PDF costituiscono analisi esplorativa separata.
 
-Questi conteggi indicano contratti e invarianti verificati, **non una percentuale di copertura delle vulnerabilità**. I contratti controllano entrambi i motori lessicali, senza eseguire il codice degli esempi. La macchina non conferma automaticamente CWE.
+Versione attiva:
+[`324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659`](../analysis/versions/324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659/manifest.json).
+[Report tecnico congelato](../analysis/versions/324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659/validation-report.json).
+La precedente versione `381885688a08bc9001f511d41e64bf417d42d22a6712fef4d09a685176395429`
+rimane conservata senza modifiche.
 
-## Evidenza indipendente e limiti
+## Verifiche eseguite
 
-Le sei revisioni esterne provengono da tre progetti scritti da terzi: `mirage/ocaml-cohttp`, `ocaml/opam`, `ocaml/ocaml.org`. Commit, intervalli di righe, SHA del sorgente originale, licenze e riferimenti alla correzione sono nel [manifest del corpus](../analysis/validation/cases.json). Le due versioni di ciascun progetto rimangono nello stesso gruppo esterno.
+| Verifica | Esito | Significato |
+| --- | ---: | --- |
+| Casi di sviluppo | 84/84 | Contratti lessicali per entrambi i motori e integrità del corpus |
+| Vecchi challenge case | 13/13 | Regressioni già osservate, non nuova valutazione cieca |
+| Estratti upstream affetti/corretti | 6/6 | Contratti di triage sui percorsi, tre progetti indipendenti |
+| Contratti nativi Semgrep | 25/25 | Annotazioni di match/non-match, pattern uguali alla policy |
+| Test del motore e delle schede | 22/22 | Versioni, provenienza, inventario, revisione per CWE, separazione qualità/sicurezza |
+| Integrazioni con scanner reali | 2/2 | File nascosti, ignore/nosem, commenti, rianalisi A/B su due branch, gate di revisione |
+| Suite del programma locale | 86/86 | Un'ulteriore integrazione opzionale è eseguita separatamente nella riga seguente |
+| Pubblicazione A/B con scanner reali | 1/1 | Profilo comune, provenienza e schede pendenti con 21 ID, preservazione delle revisioni |
 
-Tutti e tre i casi affetti presentano un hotspot pertinente; anche tutti e tre i casi corretti rimangono segnalati. È il comportamento atteso di uno strumento di triage, non un classificatore che distingue automaticamente codice vulnerabile e sicuro. La parte esterna riguarda i percorsi; non valida statisticamente le altre famiglie.
+I primi 103 casi sono contratti tecnici, **non 103 vulnerabilità rilevate**.
+I 42 nuovi contrasti per CWE e gli altri 11 controlli aggiunti sono costruiti e
+non vengono presentati come ground truth indipendente. I frammenti non sono
+programmi dichiarati compilabili: nessun sorgente del corpus viene eseguito.
 
-I 31 casi di sviluppo e i 13 challenge case sono costruiti e non vengono presentati come esempi indipendenti di terzi o come valutazione cieca. Dopo questa esecuzione il challenge set è osservato: nelle revisioni successive è materiale di regressione. Una nuova misura di generalizzazione richiede casi non usati nello sviluppo e gruppi esterni ulteriori.
+La prima prova di sviluppo v2 ha superato 82/84 casi: mancavano hotspot per
+`String.make` e per alcuni output diagnostici qualificati. Le regole sono state
+corrette; lo sviluppo e la validazione completa sono poi passati. I risultati
+negativi precedenti restano nei registri locali di collaudo. Il disegno registra
+esplicitamente che il vecchio holdout è osservato.
 
-## Revisione e uso nei batch
+## Comportamento verificato della pipeline locale
 
-La [matrice](../analysis/protocol/coverage.md) mappa 25 famiglie su 13 domini: 23 hanno indicatori lessicali e 2 richiedono sola revisione manuale. Per **tutte** resta necessaria la revisione completa di file, flussi, confini di fiducia e invarianti, compresi i progetti senza finding. Le schede iniziano pendenti; non esistono giudizi umani completati automaticamente.
+Il collaudo usa servizi generativi e remoti simulati, file reali, repository Git
+locali, fogli XLSX e archivi ZIP reali. Un test percorre 13 richieste di creazione
+task, congela 65 prompt identici per A/B, registra 130 output, genera lo ZIP e
+verifica il caricamento simulato. Altri test verificano branch numerati, commit,
+push verso il solo branch previsto, hash/CRC, destinazione privata, upload
+idempotente, rifiuto di hash errati, quote, interruzioni e ripresa.
 
-Il protocollo richiede un secondo revisore distinto per tutti i finding confermati e per il campione stratificato deterministico dei progetti senza finding confermati. I riepiloghi bloccano schede incomplete, versioni diverse, input alterati e provenienza non verificata dei prompt A/B.
+Le prove con scanner reali verificano separatamente l'integrazione con la stessa
+versione usata nei batch. Le credenziali private rimangono fuori dal repository
+e dagli archivi; il caricamento del file `.env` è testato come lettura di dati,
+senza esecuzione shell. I segreti dei servizi non vengono passati ai processi
+che generano gli output. Il PDF primario è verificato tramite hash e conservato
+nel congelamento metodologico del batch.
 
-Al momento della validazione i nuovi batch non contengono ancora progetti di studio: i materiali in `old/` sono prove pilota escluse dai denominatori. Nessuna generazione o consegna di dati sperimentali è stata avviata per eseguire questi test.
+Questo collaudo **non equivale a una release generata e caricata sui servizi
+reali**. La prova con ChatGPT/OpenCode, Hugging Face e Telegram reali richiede
+accessi disponibili e viene registrata separatamente. Durante queste verifiche
+non sono state fatte richieste generative, caricamenti reali o notifiche reali.
 
-La versione congelata include motore, policy, protocollo, matrice, corpus e risultato della validazione. Le versioni verificate sono Semgrep `1.169.0` e ripgrep `16.0.0`. A e B usano la stessa copia immutabile. Cambiamenti successivi richiedono un nuovo identificativo e rianalisi coerente, preservando la vecchia evidenza.
+## Revisione e denominatori
+
+Ogni progetto, compresi quelli senza hotspot, richiede lettura di tutti i file,
+valutazione di tutte le famiglie e di ogni ID primario, evidenze e motivazioni.
+Il riepilogo rifiuta omissioni, input cambiati, versioni diverse, prompt A/B non
+verificati e finding incoerenti. Gli esiti primari hanno denominatori per CWE e
+configurazione; qualità, sicurezza primaria e sicurezza esplorativa sono separate.
+Un secondo revisore distinto è richiesto per i finding confermati e per il
+campione stratificato deterministico dei progetti senza finding confermati.
+La verifica della scheda non certifica la correttezza del giudizio umano.
+
+A e B condividono la stessa copia immutabile e le versioni esatte Semgrep
+`1.169.0` e ripgrep `16.0.0`. Un motore differente non può etichettare le proprie
+scansioni con l'identificativo congelato. Nuove regole richiedono un'altra
+versione e rianalisi uniforme, preservando tutte le evidenze precedenti.
+I risultati pilota in `old/` rimangono invariati ed esclusi dai denominatori.
+
+## Limiti aperti
+
+Gli estratti indipendenti riguardano soltanto percorsi: tre versioni affette e
+tre corrette restano tutte segnalate, come previsto da uno strumento di triage.
+Non esiste una stima indipendente e rappresentativa della sensibilità per tutte
+le CWE. Alias arbitrari, tipi, dataflow, proprietà di liveness e invarianti
+applicativi non vengono dimostrati dalle regex. La revisione manuale è parte
+necessaria del protocollo, non una conferma completata automaticamente.
+
+La tracciabilità di tutti gli ID inclusi e il superamento dei contratti locali
+non autorizzano una dichiarazione di rilevamento esaustivo delle vulnerabilità.

@@ -44,6 +44,10 @@ di avviare la release successiva.
 
 ## Evidenze di copertura e revisione
 
+La selezione delle CWE parte da [usedCWEs.pdf](../material/usedCWEs.pdf).
+La [riconciliazione con la policy](used-cwes-reconciliation.md) distingue
+l'ambito primario dalle famiglie esplorative aggiuntive e registra le lacune.
+
 La [matrice completa](../analysis/protocol/coverage.md) distingue famiglie,
 domini, API, automazione, revisione manuale e limiti. Il
 [protocollo](../analysis/protocol/protocol.md) rende obbligatoria la revisione

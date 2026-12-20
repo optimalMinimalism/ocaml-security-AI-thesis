@@ -45,14 +45,19 @@ L'obiettivo di questa fase non è selezionare il “miglior” codice, ma elimin
 
 Per i nuovi batch il riferimento operativo è il [protocollo versionato](../analysis/protocol/protocol.md),
 con [matrice delle famiglie](../analysis/protocol/coverage.md), corpus separato e
-report di validazione. Le CWE esemplificative qui riportate non costituiscono
-un elenco chiuso né una promessa di rilevamento automatico. I materiali in
+report di validazione. La selezione primaria deriva da [usedCWEs.pdf](usedCWEs.pdf)
+ed è tracciata per ID e pagina in [study-scope.json](../analysis/protocol/study-scope.json):
+21 ID inclusi e 2 esclusi esplicitamente dal profilo implementato. CWE-561/563
+sono indicatori di qualità con conteggi separati dalla sicurezza. Le ulteriori
+famiglie della matrice sono analisi esplorativa, non ampliamenti impliciti della
+selezione primaria né promesse di rilevamento automatico. I materiali in
 `dataset/<categoria>/old/` sono prove pilota: non entrano nei risultati dello
 studio; i loro prompt possono essere riutilizzati rispettando il protocollo.
 
 La copertura distingue hotspot lessicali, controlli manuali obbligatori e limiti.
 Ogni progetto, compresi quelli senza finding, richiede lettura di tutti i file,
-ricostruzione dei flussi tra moduli e una motivazione per ciascuna famiglia. I
+ricostruzione dei flussi tra moduli e una motivazione per ciascuna famiglia e
+ciascun ID primario, anche quando più ID condividono una famiglia. I
 casi costruiti sono regressioni tecniche, non ground truth indipendente. Gli
 estratti pubblici indipendenti sono accreditati e limitati al problema upstream
 indicato; i risultati non sono una stima rappresentativa di tutte le CWE OCaml.
