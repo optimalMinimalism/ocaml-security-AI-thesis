@@ -4,7 +4,8 @@ Il protocollo combina screening di hotspot con Semgrep generic/ripgrep PCRE2 e
 revisione obbligatoria di **tutti i file di tutti i progetti**, inclusi quelli senza
 finding. Nessun programma del dataset, build o dipendenza viene eseguito.
 
-- [Matrice delle 25 famiglie](protocol/coverage.md): domini, API, controlli manuali e limiti.
+- [Matrice delle 28 famiglie](protocol/coverage.md): domini, API, controlli manuali e limiti.
+- [Selezione primaria dal PDF](protocol/study-scope.json): 21 ID, criteri distinti e due esclusioni esplicite.
 - [Protocollo completo](protocol/protocol.md): campionamento, versioni, evidenze e denominatori.
 - [Corpus e provenienza](validation/README.md): sviluppo, challenge set separato e casi pubblici.
 - [Policy verificabile](protocol/policy.json) e [schema di revisione](protocol/review-schema.json).
@@ -50,7 +51,7 @@ Ogni progetto produce `scan.json`, `semgrep.json`, `ripgrep.json`, `ripgrep.txt`
 sola revisione manuale. Un esito tecnico `complete` significa che le scansioni
 previste sono terminate; non significa progetto sicuro o revisione conclusa.
 
-Compilare `review.json` dopo lettura integrale, registrando file, tutte le famiglie,
+Compilare `review.json` dopo lettura integrale, registrando file, tutte le famiglie e ciascuna CWE primaria,
 evidenze e giudizi motivati. Una debolezza confermata richiede anche il consenso
 di un secondo revisore distinto. Il campione dei progetti senza finding confermati
 è deterministico, stratificato e fissato al 20% arrotondato per eccesso.
@@ -86,3 +87,8 @@ python3 analysis/scripts/study.py freeze --analysis analysis --validation /perco
 
 La validazione tecnica è circoscritta al corpus documentato. Non è una promessa
 di rilevare tutte le CWE, né una stima rappresentativa delle vulnerabilità OCaml.
+
+CWE-561/563 hanno conteggi di qualità separati. I riepiloghi espongono esiti e
+denominatori per ogni CWE/configurazione e confronto appaiato di sicurezza
+primaria distinto da quello complessivo. Una versione congelata va eseguita
+con il proprio `study.py`: un motore diverso non può usare il suo identificativo.

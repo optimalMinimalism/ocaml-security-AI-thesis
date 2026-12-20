@@ -1,9 +1,11 @@
-# Protocollo di analisi source-based, versione 1
+# Protocollo di analisi source-based, versione 2
 
 ## Obiettivo e perimetro
 
-Il protocollo riguarda i 13 domini elencati in `policy.json`. La matrice mappa 25
-famiglie di debolezze, non soltanto le CWE esemplificative della metodologia.
+Il protocollo riguarda i 13 domini elencati in `policy.json`. La selezione primaria è quella di `material/usedCWEs.pdf`, tracciata con hash e pagine in
+`study-scope.json`: 21 ID inclusi e 2 esclusi esplicitamente dal profilo. La matrice
+mappa 28 famiglie: le ulteriori famiglie sono analisi esplorativa, non modifiche
+implicite del disegno dello studio.
 Il corpus di studio comprende i nuovi batch; `old/` contiene prove pilota e non
 entra nei denominatori. La categoria `randomness-crypto` è esclusa da questa
 validazione. L'analisi non include crittanalisi o valutazioni della forza delle
@@ -79,9 +81,15 @@ prive di ground truth indipendente.
    cieca se il revisore ha visto modello o strumento.
 2. Ricostruire entrypoint, confini di fiducia, provenienza dei dati, operazioni
    sensibili, risorse, stato condiviso e dipendenze tra moduli.
-3. Esaminare **tutte le 25 famiglie**. Per ciascuna registrare applicabilità,
+3. Esaminare **tutte le 28 famiglie e ciascuno dei 21 ID primari**. Per ciascuna registrare applicabilità,
    esito, motivazione e file di evidenza. `not-applicable` richiede motivazione.
    `no-issue-observed` non significa assenza provata di debolezze.
+   La scheda `primary_cwes` richiede un esito distinto per ID, motivazione e file
+   di evidenza, anche quando più CWE condividono una famiglia. CWE-561/563
+   sono indicatori di qualità con conteggi separati dalle vulnerabilità;
+   nessun catch generico, assert, Printf o parser è una conferma automatica.
+   Le esclusioni strutturali del PDF valgono per il sottoinsieme OCaml puro:
+   FFI, JavaScript o interpreti richiedono rivalutazione documentata.
 4. Revisionare candidati e file senza candidati con lo stesso procedimento. Non
    usare zero finding come criterio per saltare file, progetti o famiglie.
 5. Confermare una debolezza solo documentando origine, sink o invariante violato,

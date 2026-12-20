@@ -47,7 +47,68 @@ class StudyTests(unittest.TestCase):
         review.update(reviewer='Reviewer one',completed_at='2026-12-20T12:00:00+00:00',status='complete',all_files_read=True,blinding='unblinded')
         for row in review['files']:row.update(reviewed=True,notes='Entrypoint and all file content read.')
         for row in review['families']:row.update(outcome='no-issue-observed',rationale='Examined entrypoint and data flows.',evidence_files=['main.ml'])
+        for row in review['primary_cwes']:row.update(outcome='no-issue-observed',rationale='Test fixture: criterion reviewed against full input.',evidence_files=['main.ml'])
         return policy,report,review
+
+    def test_primary_cwe_dispositions_cannot_be_omitted_or_contradict_issues(self):
+        policy,report,review=self.completed_review()
+        self.assertEqual(len(review['primary_cwes']),21)
+        review['primary_cwes'].pop()
+        self.assertTrue(any('primary CWE' in error for error in s.check_review(report,review,policy)))
+        policy,report,review=self.completed_review()
+        row=next(row for row in review['primary_cwes'] if row['cwe']=='CWE-617')
+        row['outcome']='confirmed'
+        self.assertTrue(any('disagrees' in error for error in s.check_review(report,review,policy)))
+
+    def test_every_primary_cwe_has_review_point_and_control(self):
+        policy=s.policy_at(ROOT);cases=s.read_json(ROOT/'validation/cases.json')['cases']
+        for row in policy['study_scope']['primary']:
+            contrasts={case.get('review_contract',{}).get('contrast') for case in cases if row['cwe'] in case.get('review_cwes',[])}
+            self.assertTrue({'review-point','control'}.issubset(contrasts),row['cwe'])
+        self.assertEqual({row['cwe'] for row in policy['study_scope']['excluded']},{'CWE-327','CWE-330'})
+
+    def test_primary_scope_references_the_unchanged_source_document(self):
+        scope=s.policy_at(ROOT)['study_scope']
+        self.assertEqual(s.file_hash(ROOT.parent/scope['source']['path']),scope['source']['sha256'])
+
+    def test_primary_disposition_applicability_and_kind_are_checked(self):
+        policy,report,review=self.completed_review()
+        next(row for row in review['families'] if row['id']=='errors')['outcome']='not-applicable'
+        self.assertTrue(any('contradicts' in error for error in s.check_review(report,review,policy)))
+        policy,report,review=self.completed_review()
+        next(row for row in review['primary_cwes'] if row['cwe']=='CWE-561')['kind']='security'
+        self.assertTrue(any('correct kind' in error for error in s.check_review(report,review,policy)))
+
+    def test_quality_findings_are_excluded_from_security_comparison(self):
+        policy,report,review=self.completed_review()
+        next(row for row in review['families'] if row['id']=='code-quality')['outcome']='confirmed'
+        next(row for row in review['primary_cwes'] if row['cwe']=='CWE-561')['outcome']='confirmed'
+        review['issues']=[dict(family='code-quality',file='main.ml',line=1,cwe='CWE-561',source='literal false',sink_or_invariant='branch reachability',flow='false condition to unreachable branch',impact='quality finding only',reasoning='Constructed test fixture; no security consequence claimed.')]
+        review['second_review'].update(reviewer='Reviewer two',status='agreed',notes='Test fixture agreement only.')
+        self.assertEqual(s.check_review(report,review,policy),[])
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name);projects=[]
+            for config in ('config-a','config-b'):
+                directory=root/config;directory.mkdir()
+                s.write_json(directory/'scan.json',report);s.write_json(directory/'review.json',review)
+                projects.append(dict(category='web-backend',task='001',config=config,status='complete',analysis_id='test',input_sha256=report['input_sha256'],paired_prompt_verified=True,directory=config))
+            s.write_json(root/'run.json',dict(analysis_id='test',projects=projects))
+            with patch.object(s,'verify',return_value={'analysis_id':'test'}):summary=s.summarize(root/'run.json',ROOT)
+            self.assertEqual(summary['quality_issue_count'],2)
+            self.assertEqual(summary['primary_security_issue_count'],0)
+            self.assertEqual(summary['paired_outcomes'],{'neither':1})
+
+    def test_missing_primary_control_prevents_validation(self):
+        manifest=s.read_json(ROOT/'validation/cases.json');policy=s.policy_at(ROOT)
+        manifest['cases']=[case for case in manifest['cases'] if case['id']!='primary-561-control']
+        with self.assertRaisesRegex(ValueError,'review contrasts'):s.validate_corpus(ROOT,policy,manifest)
+
+    def test_scanning_cannot_label_a_different_engine_as_the_frozen_version(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name);project=root/'project';project.mkdir();(project/'main.ml').write_text('let value = 42\n')
+            profile=root/'profile';profile.mkdir();(profile/'manifest.json').write_text('{}')
+            with patch.object(s,'verify',return_value={'files_sha256':{'study.py':'wrong'}}):
+                with self.assertRaisesRegex(ValueError,'engine differs'):s.scan(project,root/'out',profile,{})
 
     def test_zero_findings_still_requires_full_review(self):
         policy=s.policy_at(ROOT);report=self.report()

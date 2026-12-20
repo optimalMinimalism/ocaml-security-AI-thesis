@@ -67,6 +67,7 @@ class RealTools(unittest.TestCase):
     review.update(status='complete',all_files_read=True,reviewer='Test primary reviewer',completed_at='2026-12-20T12:00:00+00:00',blinding='unblinded')
     for file in review['files']:file.update(reviewed=True,notes='Simulated complete review for integration testing only.')
     for family in review['families']:family.update(outcome='not-applicable',rationale='Test fixture disposition; not research evidence.',evidence_files=[])
+    for cwe in review['primary_cwes']:cwe.update(outcome='not-applicable',rationale='Simulated criterion disposition for this integration fixture only.',evidence_files=[])
     review['second_review'].update(reviewer='Test second reviewer',status='agreed',notes='Simulated secondary agreement for test only.')
     s.write_json(path,review)
   sample=s.review_sample(output/'run.json',self.profile)

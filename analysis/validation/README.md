@@ -5,18 +5,18 @@ Il corpus è separato dai risultati sperimentali in `dataset/`. Il manifest
 positivi/negativi, eventuale etichetta di debolezza e ambito di tale etichetta.
 Non si usano le implementazioni del dataset come verità a terra delle regole.
 
-## Composizione iniziale
+## Composizione del profilo v2
 
 | Split | Casi | Scopo | Indipendenza |
 | --- | ---: | --- | --- |
-| development | 31 | API, alias, local open, commenti, stringhe, layout, controllo shell/argv | Casi costruiti; nessuna indipendenza d'autore dichiarata |
+| development | 84 | API, alias, local open, commenti, stringhe, layout, controllo shell/argv | Casi costruiti; nessuna indipendenza d'autore dichiarata |
 | holdout | 13 | Librerie diverse, sintassi e moduli separati, viste lessicali, controllo multi-file | Challenge set costruito, tenuto separato; non un test esterno cieco |
 | external | 6 | Revisioni affette/corrette di tre progetti pubblici | Sorgenti e correzioni scritti da terzi; ambito iniziale limitato ai percorsi |
 
-Le 23 famiglie con controllo automatico hanno almeno un positivo di sviluppo.
+Le 25 famiglie con controllo automatico hanno almeno un positivo di sviluppo.
 I negativi includono codice senza superfici attese, commenti/stringhe che non
 devono attivare regole di codice e implementazioni con hotspot presenti ma uso
-sicuro per il problema specificato. Le due famiglie manual-only non ricevono
+sicuro per il problema specificato. Le tre famiglie manual-only non ricevono
 rilevamento automatico inventato.
 
 Gli esempi API sono frammenti source-based, non programmi dichiarati compilabili
@@ -61,3 +61,15 @@ valutazione del challenge set. Non significa che gli esempi siano stati raccolti
 a doppio cieco. Dopo la prima valutazione diventano regressioni per versioni
 successive; nuove valutazioni di generalizzazione richiedono gruppi non osservati
 e, idealmente, annotazione e revisione da persone distinte.
+
+## Tracciabilità della selezione primaria
+
+I 21 ID inclusi di `protocol/study-scope.json` hanno ciascuno una coppia costruita
+`primary-ID-review-point` / `primary-ID-control`, con contratto di revisione
+separato dal match automatico. I 42 frammenti non sono ground truth indipendente
+e non provano precisione/recall. Gli ulteriori 11 casi v2 coprono formati, encoding,
+catch/assertion, diagnostica multi-file, alias e qualità del codice.
+Le famiglie manual-only non ricevono aspettative di rilevamento lessicale.
+Il vecchio split denominato holdout è ormai osservato: tutti i suoi 13 casi sono
+regressioni nella v2. La separazione dei gruppi resta preservata, senza nuova
+pretesa di valutazione cieca. La validazione esterna resta limitata ai percorsi.

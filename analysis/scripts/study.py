@@ -63,6 +63,21 @@ def policy_at(profile):
     ids = [row['id'] for row in policy['families']]
     if len(ids) != len(set(ids)):
         raise ValueError('Duplicate family identifiers.')
+    scope_path = Path(profile) / 'protocol/study-scope.json'
+    if scope_path.exists():
+        scope = read_json(scope_path)
+        primary = scope['primary']
+        if len({row['cwe'] for row in primary}) != len(primary):
+            raise ValueError('Duplicate primary CWE identifiers.')
+        by_family = {row['id']: row for row in policy['families']}
+        for row in primary:
+            if row['family'] not in by_family or row['cwe'] not in by_family[row['family']]['cwe_candidates']:
+                raise ValueError('Primary CWE is missing from its declared family.')
+            if row['kind'] not in ('security', 'conditional', 'quality') or not row['manual_check'].strip():
+                raise ValueError('Primary CWE needs a review criterion and measurement kind.')
+        if {row['cwe'] for row in primary} & {row['cwe'] for row in scope['excluded']}:
+            raise ValueError('A CWE cannot be both included and excluded.')
+        policy['study_scope'] = scope
     return policy
 
 
@@ -277,6 +292,8 @@ def scan(project, output, profile, tools, expected_id=None, check_tools=True):
     if output.exists():
         raise ValueError('Refusing to overwrite an existing analysis run.')
     manifest = verify(profile, tools if check_tools else None, expected_id) if (profile / 'manifest.json').exists() else None
+    if manifest and manifest['files_sha256'].get('study.py') != file_hash(Path(__file__)):
+        raise ValueError('Analysis engine differs from the frozen version; execute that profile\'s study.py.')
     policy = policy_at(profile)
     versions = manifest['tool_versions'] if manifest else tool_versions(tools) if check_tools else {}
     inputs = inventory(project)
@@ -413,6 +430,9 @@ def review_template(scan_report, policy):
             'reviewer': '', 'completed_at': None, 'status': 'pending', 'all_files_read': False, 'blinding':'not-recorded',
             'files': [{'path': row['path'], 'sha256': row['sha256'], 'reviewed': False, 'notes': ''} for row in scan_report['inputs']],
             'families': [{'id': row['id'], 'outcome': 'pending', 'rationale': '', 'evidence_files': []} for row in policy['families']],
+            'primary_cwes': [{'cwe': row['cwe'], 'kind': row['kind'], 'manual_check': row['manual_check'],
+                              'outcome': 'pending', 'rationale': '', 'evidence_files': []}
+                             for row in policy.get('study_scope', {}).get('primary', [])],
             'issues': [], 'second_review': {'reviewer': '', 'status': 'pending', 'notes': ''},
             'instructions': 'Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.'}
 
@@ -453,6 +473,29 @@ def check_review(scan_report, review, policy, require_second=True):
         if family.get('outcome') == 'confirmed' and not any(issue.get('family') == family['id'] for issue in issues):
             errors.append('Confirmed family has no documented issue: ' + family['id'])
     family_ids = {row['id'] for row in policy['families']}
+    primary = {row['cwe']: row for row in policy.get('study_scope', {}).get('primary', [])}
+    dispositions = review.get('primary_cwes', [])
+    if len(dispositions) != len(primary) or {row.get('cwe') for row in dispositions} != set(primary):
+        errors.append('Every primary CWE needs a separate review disposition.')
+    family_outcomes = {row['id']: row.get('outcome') for row in families}
+    for row in dispositions:
+        spec = primary.get(row.get('cwe'))
+        if not spec:
+            errors.append('Unknown primary CWE in review.')
+            continue
+        outcome = row.get('outcome')
+        if (row.get('kind') != spec['kind'] or outcome not in ('no-issue-observed', 'confirmed', 'not-applicable')
+                or not row.get('rationale', '').strip()):
+            errors.append('Primary CWE needs its correct kind, outcome and rationale: ' + spec['cwe'])
+        evidence = row.get('evidence_files', [])
+        if not set(evidence).issubset(expected) or (outcome != 'not-applicable' and not evidence):
+            errors.append('Primary CWE needs valid evidence files: ' + spec['cwe'])
+        matching = [issue for issue in issues if issue.get('cwe') == spec['cwe']]
+        if (outcome == 'confirmed') != bool(matching):
+            errors.append('Primary CWE disposition disagrees with documented issues: ' + spec['cwe'])
+        if outcome != 'not-applicable' and family_outcomes.get(spec['family']) == 'not-applicable':
+            errors.append('Primary CWE applicability contradicts its family: ' + spec['cwe'])
+    excluded = {row['cwe'] for row in policy.get('study_scope', {}).get('excluded', [])}
     line_counts = {row['path']:row.get('line_count') for row in scan_report['inputs']}
     for issue in issues:
         if (issue.get('family') not in family_ids or issue.get('file') not in expected
@@ -462,6 +505,10 @@ def check_review(scan_report, review, policy, require_second=True):
             errors.append('Issue needs a CWE, source location, flow/invariant, impact and reasoning.')
         elif line_counts.get(issue['file']) is not None and issue['line'] > line_counts[issue['file']]:
             errors.append('Issue line is outside the source file.')
+        if issue.get('cwe') in excluded:
+            errors.append('Issue is outside the declared study scope.')
+        if family_outcomes.get(issue.get('family')) != 'confirmed':
+            errors.append('Documented issue requires a confirmed family disposition.')
     if issues and require_second:
         second = review.get('second_review', {})
         if second.get('status') != 'agreed' or not second.get('reviewer', '').strip() or second.get('reviewer') == review.get('reviewer') or not second.get('notes','').strip():
@@ -498,6 +545,11 @@ def validate_corpus(analysis, policy, manifest):
         examples = [case for case in cases if case['group'] == group]
         if {case['known_weakness'] for case in examples} != {True, False}:
             raise ValueError('External groups require affected/fixed contrasts.')
+    for row in policy.get('study_scope', {}).get('primary', []):
+        contrasts = {case.get('review_contract', {}).get('contrast') for case in cases
+                     if row['cwe'] in case.get('review_cwes', [])}
+        if not {'review-point', 'control'}.issubset(contrasts):
+            raise ValueError('Primary CWE lacks constructed review contrasts: ' + row['cwe'])
 
 
 def native_rule_tests(analysis, output, tools):
@@ -596,6 +648,8 @@ def evaluate(analysis, output, tools, splits=('development', 'holdout', 'externa
     policy = policy_at(analysis)
     passed = all(row['passed'] for row in results) and set(splits) == {'development', 'holdout', 'external'} and len(external_groups) >= policy['validation_contract']['external_minimum_projects']
     result = {'format': FORMAT, 'created_at': utc_now(), 'fingerprint': identity, 'technical_contract_passed': passed,
+              'primary_scope': policy.get('study_scope', {}),
+              'evaluation_design': read_json(analysis / 'validation/pre-evaluation-lock.json'),
               'independent_projects': external_groups, 'native_rule_tests':native_tests, 'metrics': metrics, 'cases': results,
               'limits': ['Constructed development/holdout fixtures are not independently authored.',
                          'External source snapshots are independently authored and cover path handling only.',
@@ -844,7 +898,13 @@ def summarize(run_path, profile):
         if problems:
             raise ValueError(f'{project["category"]}/{project["task"]}/{project["config"]}: ' + '; '.join(problems))
         reviewed_records.append((project,review))
-        included.append(dict(project, has_confirmed_issue=bool(review['issues']),
+        quality = {row['cwe'] for row in policy.get('study_scope', {}).get('primary', []) if row['kind']=='quality'}
+        primary_security = {row['cwe'] for row in policy.get('study_scope', {}).get('primary', []) if row['kind']!='quality'}
+        security_issues = [issue for issue in review['issues'] if issue['cwe'] not in quality]
+        included.append(dict(project, has_confirmed_issue=bool(security_issues),
+                             quality_issue_count=sum(issue['cwe'] in quality for issue in review['issues']),
+                             primary_security_issue_count=sum(issue['cwe'] in primary_security for issue in security_issues),
+                             exploratory_security_issue_count=sum(issue['cwe'] not in primary_security for issue in security_issues),
                              cwes=sorted({issue['cwe'] for issue in review['issues']})))
     selected = second_review_selection(reviewed_records, version)
     for project, review in reviewed_records:
@@ -853,6 +913,7 @@ def summarize(run_path, profile):
             require_second_review(review)
     indexed = {(row['category'], row['task'], row['config']): row for row in included}
     paired = collections.Counter()
+    primary_paired = collections.Counter()
     unpaired = 0
     for category, task in {(row['category'], row['task']) for row in included + excluded}:
         a, b = indexed.get((category,task,'config-a')), indexed.get((category,task,'config-b'))
@@ -861,10 +922,27 @@ def summarize(run_path, profile):
             continue
         key = ('both' if b['has_confirmed_issue'] else 'a-only') if a['has_confirmed_issue'] else ('b-only' if b['has_confirmed_issue'] else 'neither')
         paired[key] += 1
+        has_a, has_b = a['primary_security_issue_count'] > 0, b['primary_security_issue_count'] > 0
+        primary_paired[('both' if has_b else 'a-only') if has_a else ('b-only' if has_b else 'neither')] += 1
+    primary_results = {}
+    for spec in policy.get('study_scope', {}).get('primary', []):
+        configs = {}
+        for config in ('config-a', 'config-b'):
+            dispositions = [row for project, review in reviewed_records if project['config'] == config
+                            for row in review['primary_cwes'] if row['cwe'] == spec['cwe']]
+            outcomes = collections.Counter(row['outcome'] for row in dispositions)
+            configs[config] = {'reviewed': len(dispositions), 'applicable': len(dispositions)-outcomes['not-applicable'],
+                               'confirmed_projects': outcomes['confirmed'], 'no_issue_observed': outcomes['no-issue-observed'],
+                               'not_applicable': outcomes['not-applicable']}
+        primary_results[spec['cwe']] = {'kind': spec['kind'], 'configurations': configs}
     return {'analysis_id': version, 'included_reviewed_projects': len(included), 'excluded_projects': len(excluded),
             'configurations': {config: {'reviewed': sum(row['config']==config for row in included),
                                       'with_confirmed_issue': sum(row['config']==config and row['has_confirmed_issue'] for row in included)} for config in ('config-a','config-b')},
             'paired_outcomes': dict(paired), 'zero_finding_second_review_selection': selected, 'pairs_excluded_from_comparison': unpaired,
+            'primary_security_paired_outcomes': dict(primary_paired), 'primary_cwe_results': primary_results,
+            'primary_security_issue_count': sum(row['primary_security_issue_count'] for row in included),
+            'exploratory_security_issue_count': sum(row['exploratory_security_issue_count'] for row in included),
+            'quality_issue_count': sum(row['quality_issue_count'] for row in included),
             'interpretation': 'Observed findings in this reviewed controlled corpus only; no claim of exhaustive absence or population prevalence.'}
 
 
