@@ -27,6 +27,9 @@ manuale e l'eventuale classificazione CWE vengono documentate separatamente.
 
 ## Release archiviate
 
+La [pubblicazione del batch](batch-publication.md) richiede revisione dei commit
+e conferma esplicita su Telegram prima del caricamento finale.
+
 Ogni release raccoglie 65 prompt del corpus e i relativi 130 output delle due
 configurazioni: quattro task standard e uno complesso per ciascuna delle 13
 categorie abilitate. I prompt e le regole di analisi vengono congelati per la
