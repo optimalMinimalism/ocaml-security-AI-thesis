@@ -34,9 +34,17 @@ Ogni dominio contiene sottocartelle separate per configurazione di generazione:
 
 ```text
 <dominio>/
-├── config-a/  # Codex
-└── config-b/  # OpenCode
+├── old/          # risultati, prompt e registri storici invariati
+├── config-a/     # nuovi risultati, configurazione A
+├── config-b/     # nuovi risultati, configurazione B
+├── prompts/      # prompt identici per le due configurazioni
+└── log.xlsx      # registro dei nuovi risultati della categoria
 ```
+
+I registri globali sono separati: `dataset/old/globalLog.xlsx` conserva lo
+storico, mentre `dataset/globalLog.xlsx` riepiloga i nuovi risultati del batch.
+La struttura completa e le colonne dei registri sono descritte in
+[`dataset/README.md`](dataset/README.md).
 
 ## Workflow
 
