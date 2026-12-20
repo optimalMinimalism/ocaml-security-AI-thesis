@@ -20,12 +20,14 @@ I task vengono progettati in modo da coprire superfici di rischio coerenti con l
 
 ## Fase 2: generazione controllata dei progetti
 
-Per ogni task, lo stesso prompt viene sottoposto a due configurazioni agentiche:
+Per le nuove generazioni, lo stesso prompt viene sottoposto a due configurazioni agentiche:
 
-- **Configurazione A:** Codex con ChatGPT 5.6 Sol e reasoning effort `medium`;
-- **Configurazione B:** Zed Agent / ChatGPT Subscription con ChatGPT 5.6 Sol e reasoning effort `medium`.
+- **Configurazione A:** Codex con GPT-6.1 Sol e reasoning effort `medium`;
+- **Configurazione B:** OpenCode con GPT-6.1 Sol e reasoning effort `medium`.
 
 Poiché il modello sottostante è lo stesso, il confronto riguarda il comportamento delle due configurazioni agentiche e non quello di due modelli linguistici differenti.
+
+Le configurazioni sopra descritte valgono per i nuovi batch. I risultati precedenti restano invariati e non vengono riattribuiti al nuovo modello o agente. Quando la provenienza storica non è verificabile, viene indicata come non documentata. I confronti tra batch distinguono la versione della configurazione.
 
 Ogni generazione viene salvata insieme al prompt usato, al dominio, alla configurazione, al modello, alla data e all'eventuale contesto aggiuntivo, in modo da garantire tracciabilità e replicabilità del dataset.
 
@@ -73,7 +75,7 @@ La principale minaccia alla validità esterna deriva dal fatto che il dataset è
 
 Esiste inoltre una minaccia di selezione, poiché la scelta dei task può influenzare la distribuzione delle CWE osservate. Per ridurre tale rischio, i task vengono distribuiti su più domini e progettati in modo da non concentrarsi esclusivamente su scenari artificialmente “security-heavy”.
 
-Poiché entrambe le configurazioni utilizzano ChatGPT 5.6 Sol con reasoning effort `medium`, eventuali differenze non possono essere attribuite al modello sottostante, ma possono dipendere dalla gestione del contesto, dagli strumenti, dai prompt di sistema e dal comportamento agentico. Tali elementi devono essere documentati e mantenuti quanto più possibile uniformi.
+Nei nuovi batch, poiché entrambe le configurazioni utilizzano GPT-6.1 Sol con reasoning effort `medium`, eventuali differenze non possono essere attribuite al modello sottostante, ma possono dipendere dalla gestione del contesto, dagli strumenti, dai prompt di sistema e dal comportamento agentico. Tali elementi devono essere documentati e mantenuti quanto più possibile uniformi.
 
 Infine, gli strumenti di analisi statica possono generare falsi positivi o non rilevare alcune debolezze. Per questo motivo la classificazione finale si basa sempre su una combinazione di analisi automatica e revisione manuale.
 

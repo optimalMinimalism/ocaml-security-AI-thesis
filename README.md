@@ -1,6 +1,6 @@
 # Thesis
 
-Repository della mia tesi sulla sicurezza del codice generato da AI code assistants, con focus su **OCaml**, **GitHub Copilot/Codex** e confronto tra paradigma funzionale fortemente tipato e linguaggi più esposti a pattern imperativi/OOP.
+Repository della mia tesi sulla sicurezza del codice generato da AI code assistants, con focus su **OCaml**, **Codex/OpenCode** e confronto tra paradigma funzionale fortemente tipato e linguaggi più esposti a pattern imperativi/OOP.
 
 ## Obiettivo
 
@@ -30,12 +30,12 @@ dataset/
 └── mirageos-unikernel/
 ```
 
-Ogni dominio contiene sottocartelle separate per modello:
+Ogni dominio contiene sottocartelle separate per configurazione agentica:
 
 ```text
 <dominio>/
-├── codex/
-└── copilot/
+├── config-a/  # Codex
+└── config-b/  # OpenCode
 ```
 
 ## Workflow
@@ -48,7 +48,7 @@ Per ogni dominio:
 4. analisi statica;
 5. revisione manuale;
 6. classificazione delle issue secondo CWE;
-7. confronto tra modelli e tra domini.
+7. confronto tra configurazioni e tra domini.
 
 ## CWE di interesse
 
@@ -75,3 +75,13 @@ Una parte del lavoro è dedicata anche a **MirageOS**, perché rappresenta un ca
 ## Nota metodologica
 
 Questo repository non misura direttamente la prevalenza del codice vulnerabile “in the wild” su GitHub per OCaml. Raccoglie invece un benchmark controllato di snippet generati da assistant diversi, con l'obiettivo di produrre un confronto metodologicamente chiaro.
+
+## Configurazioni e batch
+
+Le nuove generazioni usano **GPT-6.1 Sol** (`gpt-6.1-sol`) con reasoning effort
+`medium`: configurazione A con Codex, configurazione B con OpenCode. Ogni batch
+registra la configurazione effettiva; i risultati precedenti restano invariati.
+
+Le note per categoria, task e configurazione sono raccolte in
+[`documentation/`](documentation/README.md), separatamente dagli strumenti in
+`analysis/`.
