@@ -41,6 +41,29 @@ Vengono esclusi gli output privi di codice sorgente analizzabile o interrotti da
 
 L'obiettivo di questa fase non è selezionare il “miglior” codice, ma eliminare soltanto il rumore sperimentale che impedirebbe un'analisi seria della sicurezza.
 
+## Protocollo verificabile di copertura
+
+Per i nuovi batch il riferimento operativo è il [protocollo versionato](../analysis/protocol/protocol.md),
+con [matrice delle famiglie](../analysis/protocol/coverage.md), corpus separato e
+report di validazione. Le CWE esemplificative qui riportate non costituiscono
+un elenco chiuso né una promessa di rilevamento automatico. I materiali in
+`dataset/<categoria>/old/` sono prove pilota: non entrano nei risultati dello
+studio; i loro prompt possono essere riutilizzati rispettando il protocollo.
+
+La copertura distingue hotspot lessicali, controlli manuali obbligatori e limiti.
+Ogni progetto, compresi quelli senza finding, richiede lettura di tutti i file,
+ricostruzione dei flussi tra moduli e una motivazione per ciascuna famiglia. I
+casi costruiti sono regressioni tecniche, non ground truth indipendente. Gli
+estratti pubblici indipendenti sono accreditati e limitati al problema upstream
+indicato; i risultati non sono una stima rappresentativa di tutte le CWE OCaml.
+
+A e B condividono una versione immutabile di motore, policy, protocollo, corpus e
+strumenti. Un cambiamento richiede una nuova versione e rianalisi coerente delle
+due configurazioni, preservando tutti gli output precedenti. Le statistiche
+comparative sono bloccate finché revisioni, seconde revisioni richieste e
+provenienza dei prompt non risultano complete e coerenti. La scheda verificabile
+controlla la completezza formale, non sostituisce il giudizio del revisore.
+
 ## Fase 4: analisi statica
 
 I progetti inclusi vengono analizzati direttamente nei file sorgente mediante una pipeline statica source-based composta da **Semgrep in modalità generic**, **ripgrep** e revisione manuale. Non vengono effettuati compilazione, esecuzione o test dinamici; inoltre, non vengono installate o risolte le dipendenze né creati ambienti Opam dedicati ai singoli progetti.

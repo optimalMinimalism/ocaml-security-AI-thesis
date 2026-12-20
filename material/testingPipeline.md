@@ -1,5 +1,13 @@
 # Testing Pipeline
 
+> Per i nuovi batch il riferimento operativo è il
+> [protocollo versionato](../analysis/protocol/protocol.md) e la sua
+> [matrice di copertura](../analysis/protocol/coverage.md).
+> Gli elenchi e i comandi storici qui sotto sono materiale metodologico di
+> supporto: non definiscono il profilo attivo. I candidati non costituiscono
+> vulnerabilità confermate; anche i progetti senza candidati vanno revisionati
+> integralmente. Le sezioni fuori dal perimetro del profilo non sono validate.
+
 ## Obiettivo
 
 Questa pipeline definisce il processo di analisi statica source-based utilizzato per il dataset OCaml della tesi.

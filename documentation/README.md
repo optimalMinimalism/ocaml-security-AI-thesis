@@ -27,7 +27,7 @@ manuale e l'eventuale classificazione CWE vengono documentate separatamente.
 
 ## Release archiviate
 
-Ogni release raccoglie 65 prompt nuovi e i relativi 130 output delle due
+Ogni release raccoglie 65 prompt del corpus e i relativi 130 output delle due
 configurazioni: quattro task standard e uno complesso per ciascuna delle 13
 categorie abilitate. I prompt e le regole di analisi vengono congelati per la
 release. I risultati precedenti rimangono invariati.
@@ -41,3 +41,22 @@ impediscono la chiusura della release.
 Lo ZIP viene conservato localmente e caricato in un repository dataset privato
 su Hugging Face. Dimensione, SHA-256 e revisione remota vengono verificati prima
 di avviare la release successiva.
+
+## Evidenze di copertura e revisione
+
+La [matrice completa](../analysis/protocol/coverage.md) distingue famiglie,
+domini, API, automazione, revisione manuale e limiti. Il
+[protocollo](../analysis/protocol/protocol.md) rende obbligatoria la revisione
+integrale, anche per progetti senza finding, e congela la stessa analisi per A/B.
+
+Le nuove note di configurazione sono affiancate da `config-a-review.json` e
+`config-b-review.json`: schede inizialmente pendenti con inventario dei file,
+hash, tutte le famiglie e richieste di evidenza. Non vengono sovrascritte dalle
+successive scritture delle note. Le scansioni originali conservano la scheda
+vuota di riferimento; le schede compilate documentano il lavoro di revisione.
+
+Per una nuova versione usare la rianalisi dei branch numerati: produrrà nuovi
+output e nuove schede senza modificare quelle precedenti. Il campione di seconda
+revisione è stratificato e deterministico. I riepiloghi quantitativi rifiutano
+schede incomplete, versioni diverse, input alterati e coppie con prompt non
+verificati. Le prove pilota in `old/` sono escluse dal corpus e dai denominatori.

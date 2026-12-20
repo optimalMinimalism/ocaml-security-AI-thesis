@@ -93,3 +93,9 @@ registra la configurazione effettiva; i risultati precedenti restano invariati.
 Le note per categoria, task e configurazione sono raccolte in
 [`documentation/`](documentation/README.md), separatamente dagli strumenti in
 `analysis/`.
+
+L'analisi dei nuovi batch segue una [matrice di copertura](analysis/protocol/coverage.md)
+e un [protocollo versionato](analysis/protocol/protocol.md), con validazione
+separata dal dataset e revisione integrale anche dei progetti senza finding.
+Le due configurazioni condividono la stessa versione di analisi. I materiali in
+`old/` sono prove pilota; le loro risposte non entrano nei risultati dello studio.

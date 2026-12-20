@@ -45,7 +45,8 @@ def project_fields(path: str) -> tuple[str, str, str]:
     for index, part in enumerate(parts):
         if part in {"config-a", "config-b"} and index >= 1:
             task_id = parts[index + 1] if index + 1 < len(parts) else ""
-            return parts[index - 1], part, task_id
+            domain_index = index - 2 if parts[index - 1] == 'old' and index >= 2 else index - 1
+            return parts[domain_index], part, task_id
     return "", "", ""
 
 
