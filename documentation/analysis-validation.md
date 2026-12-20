@@ -61,10 +61,42 @@ senza esecuzione shell. I segreti dei servizi non vengono passati ai processi
 che generano gli output. Il PDF primario è verificato tramite hash e conservato
 nel congelamento metodologico del batch.
 
-Questo collaudo **non equivale a una release generata e caricata sui servizi
-reali**. La prova con ChatGPT/OpenCode, Hugging Face e Telegram reali richiede
-accessi disponibili e viene registrata separatamente. Durante queste verifiche
-non sono state fatte richieste generative, caricamenti reali o notifiche reali.
+Queste prove locali non consumano quota dei modelli. La prova con i servizi reali
+è separata, descritta sotto; non equivale a una release completa di 130 output.
+
+## Prova con i servizi reali — 20 dicembre 2026
+
+Esito: **superata**, con tre sole richieste generative e materiale separato dal
+dataset dello studio. Modello richiesto: `gpt-6.1-sol`, reasoning `medium`.
+
+| Passaggio | Evidenza |
+| --- | --- |
+| Creazione dei task | Cinque descrittori validi: quattro standard e uno complesso |
+| Configurazione A | Risposta Codex conservata, progetto estratto e scansioni completate |
+| Configurazione B | Risposta OpenCode conservata, progetto estratto e scansioni completate |
+| Identità del prompt | Stesso SHA-256 per A e B |
+| Versione di analisi | Stesso profilo v2 per entrambe, schede di revisione ancora pendenti |
+| Git | Commit della coppia su `batch-0001` e push verificato verso un repository bare locale isolato |
+| Archivio | ZIP di 60.049 byte, CRC e hash dei file verificati |
+| Hugging Face | Dataset privato dedicato al collaudo, dimensione e SHA-256 remoti verificati alla revisione registrata |
+| Telegram | Abbinamento privato e notifica reale consegnata |
+
+Archivio privato:
+[live-20261220-174533-347680a36b6e.zip](https://huggingface.co/datasets/optimalMinimalism/ocaml-thesis-pipeline-validation/blob/9646523f2407f432459c345f9aa977176dff37ad/batches/live-20261220-174533-347680a36b6e.zip).
+SHA-256: `347680a36b6e275a3320a1a10b428e13bf440d3a0f79b773e85f29892027e1f7`.
+
+Il primo tentativo di upload ha incontrato un `ReadTimeout`. La ripresa ha usato
+lo stesso archivio immutato, verificando il contenuto remoto senza rigenerazioni.
+Una seconda invocazione a caricamento verificato non ha creato un altro upload.
+Le tre richieste sono conteggiate nel limite giornaliero del programma.
+
+La prova reale comprende una coppia A/B e la creazione di cinque task, non 130
+generazioni: il percorso completo di una release da 130 è verificato con servizi
+simulati. Il push della prova è locale; non costituisce da solo una verifica di
+scrittura su GitHub. I comandi interattivi e le decisioni Telegram sono verificati
+nei test locali; la prova reale qui documentata conferma abbinamento e consegna.
+Non sono stati compilati o eseguiti i progetti generati, coerentemente con il
+protocollo source-based. I risultati di collaudo non entrano nei denominatori.
 
 ## Revisione e denominatori
 
