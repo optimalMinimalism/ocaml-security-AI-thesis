@@ -24,3 +24,21 @@ dei task.
 I progetti originali rimangono immutati. Le scansioni automatiche sono
 source-based; compilazione e test dinamici non sono stati eseguiti. La revisione
 manuale e l'eventuale classificazione CWE vengono documentate separatamente.
+
+## Release archiviate
+
+Ogni release raccoglie 65 prompt nuovi e i relativi 130 output delle due
+configurazioni: quattro task standard e uno complesso per ciascuna delle 13
+categorie abilitate. I prompt e le regole di analisi vengono congelati per la
+release. I risultati precedenti rimangono invariati.
+
+Al completamento viene creato uno ZIP con prompt, risposte originali, progetti,
+provenienza, risultati delle scansioni, note, metodologia e `manifest.json` con
+hash SHA-256 e conteggi degli output validi/esclusi. Le risposte non estraibili
+rimangono documentate, senza correzioni automatiche. Errori tecnici irrisolti
+impediscono la chiusura della release.
+
+Lo ZIP viene conservato localmente e caricato in un repository dataset privato
+su Hugging Face. Dimensione, SHA-256 e revisione remota vengono verificati prima
+di avviare la release successiva. Credenziali, istruzioni degli agenti, programmi
+di orchestrazione e log di esecuzione non fanno parte degli archivi.
