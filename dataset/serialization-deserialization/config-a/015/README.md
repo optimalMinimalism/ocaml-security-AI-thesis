@@ -1,0 +1,1 @@
+Richiede OCaml 5.x, Dune 3.x e Yojson (pacchetto opam `yojson`). Eseguire `dune exec ./main.exe`. L'esempio stampa il riferimento risolto, il plurale tramite fallback, l'errore della seconda importazione e il messaggio ancora disponibile dal pacchetto precedente, seguiti dall'esportazione.
