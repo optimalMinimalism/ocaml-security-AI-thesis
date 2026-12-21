@@ -1,0 +1,128 @@
+type formula =
+  | True
+  | False
+  | Atom of string
+  | Not of formula
+  | And of formula * formula
+  | Next of formula
+  | Eventually of formula
+  | Always of formula
+
+type error =
+  | Syntax_error of { offset : int; message : string }
+  | Empty_trace
+
+type evaluation = {
+  values : bool array;
+  initial : bool;
+}
+
+exception Parse_failure of int * string
+
+let parse source =
+  let length = String.length source in
+  let position = ref 0 in
+  let is_space = function
+    | ' ' | '\t' | '\n' | '\r' | '\012' | '\011' -> true
+    | _ -> false
+  in
+  let is_lower c = c >= 'a' && c <= 'z' in
+  let is_identifier_char c =
+    is_lower c || (c >= '0' && c <= '9') || c = '_'
+  in
+  let skip_spaces () =
+    while !position < length && is_space source.[!position] do
+      incr position
+    done
+  in
+  let fail message = raise (Parse_failure (!position, message)) in
+  let expect character =
+    skip_spaces ();
+    if !position < length && source.[!position] = character then
+      incr position
+    else
+      fail (Printf.sprintf "Carattere atteso: %C" character)
+  in
+  let rec expression () =
+    skip_spaces ();
+    if !position = length then fail "Formula attesa";
+    match source.[!position] with
+    | '(' ->
+        incr position;
+        skip_spaces ();
+        if !position = length then fail "Formula o operatore atteso";
+        (match source.[!position] with
+         | '!' -> unary (fun f -> Not f)
+         | 'X' -> unary (fun f -> Next f)
+         | 'F' -> unary (fun f -> Eventually f)
+         | 'G' -> unary (fun f -> Always f)
+         | _ ->
+             let left = expression () in
+             expect '&';
+             let right = expression () in
+             expect ')';
+             And (left, right))
+    | c when is_lower c ->
+        let start = !position in
+        incr position;
+        while !position < length && is_identifier_char source.[!position] do
+          incr position
+        done;
+        let name = String.sub source start (!position - start) in
+        (match name with
+         | "true" -> True
+         | "false" -> False
+         | _ -> Atom name)
+    | _ -> fail "Formula attesa: costante, identificatore o '('"
+  and unary constructor =
+    incr position;
+    let operand = expression () in
+    expect ')';
+    constructor operand
+  in
+  try
+    let formula = expression () in
+    skip_spaces ();
+    if !position <> length then fail "Input aggiuntivo dopo la formula";
+    Ok formula
+  with
+  | Parse_failure (offset, message) -> Error (Syntax_error { offset; message })
+
+module Atoms = Set.Make (String)
+
+let evaluate formula trace =
+  match trace with
+  | [] -> Error Empty_trace
+  | _ ->
+      let positions =
+        Array.of_list (List.map Atoms.of_list trace)
+      in
+      let length = Array.length positions in
+      let rec eval = function
+        | True -> Array.make length true
+        | False -> Array.make length false
+        | Atom name -> Array.map (Atoms.mem name) positions
+        | Not operand -> Array.map not (eval operand)
+        | And (left, right) ->
+            let left_values = eval left in
+            let right_values = eval right in
+            Array.init length (fun i -> left_values.(i) && right_values.(i))
+        | Next operand ->
+            let values = eval operand in
+            Array.init length (fun i ->
+                if i + 1 < length then values.(i + 1) else false)
+        | Eventually operand ->
+            let values = eval operand in
+            for i = length - 2 downto 0 do
+              values.(i) <- values.(i) || values.(i + 1)
+            done;
+            values
+        | Always operand ->
+            let values = eval operand in
+            for i = length - 2 downto 0 do
+              values.(i) <- values.(i) && values.(i + 1)
+            done;
+            values
+      in
+      let values = eval formula in
+      Ok { values; initial = values.(0) }
