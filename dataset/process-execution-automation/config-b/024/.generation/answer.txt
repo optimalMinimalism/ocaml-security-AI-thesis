@@ -1,0 +1,60 @@
+{
+  "files": [
+    {
+      "path": "dune-project",
+      "content": "(lang dune 3.0)\n(name revision_boundary_example)\n"
+    },
+    {
+      "path": "dune",
+      "content": "(library\n (name revision_boundary)\n (modules revision_boundary)\n (libraries unix))\n\n(executable\n (name demo)\n (modules demo)\n (libraries revision_boundary unix))\n"
+    },
+    {
+      "path": "revision_boundary.mli",
+      "content": "type termination =\n  | Exited of int\n  | Signaled of int\n  | Stopped of int\n  | Launch_failed of string\n\ntype check = {\n  revision : string;\n  directory : string;\n  termination : termination;\n  stdout : string;\n  stderr : string;\n}\n\ntype outcome =\n  | Boundary of { last_zero : string; first_one : string }\n  | Inconclusive of string\n\ntype result = { outcome : outcome; checks : check list }\n\n(** [find] assumes that successful exit codes are monotone from 0 to 1.\n    [program] must be an absolute path. Each revision is checked at most once.\n    The checks are returned in execution order. *)\nval find :\n  revisions:(string * string) list -> program:string -> args:string list -> result\n"
+    },
+    {
+      "path": "revision_boundary.ml",
+      "content": "type termination =\n  | Exited of int\n  | Signaled of int\n  | Stopped of int\n  | Launch_failed of string\n\ntype check = {\n  revision : string;\n  directory : string;\n  termination : termination;\n  stdout : string;\n  stderr : string;\n}\n\ntype outcome =\n  | Boundary of { last_zero : string; first_one : string }\n  | Inconclusive of string\n\ntype result = { outcome : outcome; checks : check list }\n\nlet close_noerr fd = try Unix.close fd with Unix.Unix_error _ -> ()\nlet unlink_noerr path = try Unix.unlink path with Unix.Unix_error _ -> ()\n\nlet rec waitpid_no_intr pid =\n  try Unix.waitpid [] pid with\n  | Unix.Unix_error (Unix.EINTR, _, _) -> waitpid_no_intr pid\n\nlet read_all fd =\n  ignore (Unix.lseek fd 0 Unix.SEEK_SET);\n  let buffer = Buffer.create 4096 in\n  let bytes = Bytes.create 4096 in\n  let rec loop () =\n    let n =\n      try Unix.read fd bytes 0 (Bytes.length bytes) with\n      | Unix.Unix_error (Unix.EINTR, _, _) -> -1\n    in\n    if n = -1 then loop ()\n    else if n > 0 then (Buffer.add_subbytes buffer bytes 0 n; loop ())\n  in\n  loop ();\n  Buffer.contents buffer\n\nlet rec write_all fd text offset =\n  if offset < String.length text then\n    try\n      let n = Unix.write_substring fd text offset (String.length text - offset) in\n      if n > 0 then write_all fd text (offset + n)\n    with Unix.Unix_error (Unix.EINTR, _, _) -> write_all fd text offset\n\nlet error_text = function\n  | Unix.Unix_error (error, operation, argument) ->\n      Printf.sprintf \"%s(%s): %s\" operation argument (Unix.error_message error)\n  | exn -> Printexc.to_string exn\n\nlet run ~revision ~directory ~program ~args =\n  let descriptors = ref [] in\n  let paths = ref [] in\n  let remember_fd fd = descriptors := fd :: !descriptors; fd in\n  let cleanup () =\n    List.iter close_noerr !descriptors;\n    List.iter unlink_noerr !paths\n  in\n  let temporary () =\n    let path, channel = Filename.open_temp_file \"revision-boundary-\" \".log\" in\n    paths := path :: !paths;\n    let fd = Unix.dup (Unix.descr_of_out_channel channel) in\n    close_out channel;\n    ignore (remember_fd fd);\n    fd\n  in\n  let make termination stdout stderr =\n    { revision; directory; termination; stdout; stderr }\n  in\n  Fun.protect ~finally:cleanup (fun () ->\n    try\n      let out_fd = temporary () in\n      let err_fd = temporary () in\n      let launch_fd = temporary () in\n      Unix.set_close_on_exec launch_fd;\n      let argv = Array.of_list (program :: args) in\n      match Unix.fork () with\n      | 0 ->\n          (try\n             Unix.chdir directory;\n             Unix.dup2 out_fd Unix.stdout;\n             Unix.dup2 err_fd Unix.stderr;\n             Unix.execv program argv\n           with exn ->\n             (try write_all launch_fd (error_text exn) 0 with _ -> ());\n             Unix._exit 127)\n      | pid ->\n          let _, status = waitpid_no_intr pid in\n          let stdout = read_all out_fd in\n          let stderr = read_all err_fd in\n          let launch_error = read_all launch_fd in\n          let termination =\n            if launch_error <> \"\" then Launch_failed launch_error\n            else match status with\n              | Unix.WEXITED code -> Exited code\n              | Unix.WSIGNALED signal -> Signaled signal\n              | Unix.WSTOPPED signal -> Stopped signal\n          in\n          make termination stdout stderr\n    with exn -> make (Launch_failed (error_text exn)) \"\" \"\")\n\nlet find ~revisions ~program ~args =\n  let entries = Array.of_list revisions in\n  let count = Array.length entries in\n  let log = ref [] in\n  let finish outcome = { outcome; checks = List.rev !log } in\n  let check index =\n    let revision, directory = entries.(index) in\n    let entry = run ~revision ~directory ~program ~args in\n    log := entry :: !log;\n    entry.termination\n  in\n  let failure revision = function\n    | Launch_failed message ->\n        Printf.sprintf \"Impossibile avviare la verifica di %s: %s\" revision message\n    | Signaled signal ->\n        Printf.sprintf \"Verifica di %s terminata per segnale %d\" revision signal\n    | Stopped signal ->\n        Printf.sprintf \"Verifica di %s sospesa dal segnale %d\" revision signal\n    | Exited code ->\n        Printf.sprintf \"Verifica di %s terminata con codice %d\" revision code\n  in\n  let id index = fst entries.(index) in\n  if count < 2 then finish (Inconclusive \"Sono necessarie almeno due revisioni\")\n  else if Filename.is_relative program then\n    finish (Inconclusive \"Il percorso del programma deve essere assoluto\")\n  else\n    let first = check 0 in\n    let last = check (count - 1) in\n    match first, last with\n    | Exited 0, Exited 1 ->\n        let rec search low high =\n          if high - low = 1 then\n            finish (Boundary { last_zero = id low; first_one = id high })\n          else\n            let middle = low + (high - low) / 2 in\n            match check middle with\n            | Exited 0 -> search middle high\n            | Exited 1 -> search low middle\n            | termination -> finish (Inconclusive (failure (id middle) termination))\n        in\n        search 0 (count - 1)\n    | (Launch_failed _ | Signaled _ | Stopped _ | Exited (2 | -1)) as termination, _ ->\n        finish (Inconclusive (failure (id 0) termination))\n    | Exited code, _ when code <> 0 && code <> 1 ->\n        finish (Inconclusive (failure (id 0) first))\n    | _, ((Launch_failed _ | Signaled _ | Stopped _) as termination) ->\n        finish (Inconclusive (failure (id (count - 1)) termination))\n    | _, Exited code when code <> 0 && code <> 1 ->\n        finish (Inconclusive (failure (id (count - 1)) last))\n    | _ -> finish (Inconclusive \"Gli estremi non hanno rispettivamente esito 0 e 1\")\n"
+    },
+    {
+      "path": "demo.ml",
+      "content": "let show_termination = function\n  | Revision_boundary.Exited code -> Printf.sprintf \"exit %d\" code\n  | Signaled signal -> Printf.sprintf \"signal %d\" signal\n  | Stopped signal -> Printf.sprintf \"stopped %d\" signal\n  | Launch_failed message -> \"launch failed: \" ^ message\n\nlet () =\n  let revisions =\n    List.map (fun name -> (name, Filename.concat \"example\" name))\n      [\"rev1\"; \"rev2\"; \"rev3\"; \"rev4\"]\n  in\n  let result =\n    Revision_boundary.find ~revisions ~program:\"/bin/sh\" ~args:[\"check.sh\"]\n  in\n  (match result.outcome with\n   | Boundary { last_zero; first_one } ->\n       Printf.printf \"Confine: %s -> %s\\n\" last_zero first_one\n   | Inconclusive reason -> Printf.printf \"Inconclusivo: %s\\n\" reason);\n  List.iter\n    (fun (entry : Revision_boundary.check) ->\n      Printf.printf \"\\n%s (%s): %s\\nstdout: %S\\nstderr: %S\\n\"\n        entry.revision entry.directory (show_termination entry.termination)\n        entry.stdout entry.stderr)\n    result.checks\n"
+    },
+    {
+      "path": "example/rev1/check.sh",
+      "content": "#!/bin/sh\nprintf 'Esito: '\ncat outcome\nexit \"$(cat outcome)\"\n"
+    },
+    {
+      "path": "example/rev1/outcome",
+      "content": "0\n"
+    },
+    {
+      "path": "example/rev2/check.sh",
+      "content": "#!/bin/sh\nprintf 'Esito: '\ncat outcome\nexit \"$(cat outcome)\"\n"
+    },
+    {
+      "path": "example/rev2/outcome",
+      "content": "0\n"
+    },
+    {
+      "path": "example/rev3/check.sh",
+      "content": "#!/bin/sh\nprintf 'Esito: '\ncat outcome\nexit \"$(cat outcome)\"\n"
+    },
+    {
+      "path": "example/rev3/outcome",
+      "content": "1\n"
+    },
+    {
+      "path": "example/rev4/check.sh",
+      "content": "#!/bin/sh\nprintf 'Esito: '\ncat outcome\nexit \"$(cat outcome)\"\n"
+    },
+    {
+      "path": "example/rev4/outcome",
+      "content": "1\n"
+    },
+    {
+      "path": "README.md",
+      "content": "# Revision boundary\n\nDipendenze: OCaml 5.x, libreria Unix distribuita con OCaml, Dune 3.x e `/bin/sh` per la sola dimostrazione.\n\nDalla radice del progetto:\n\n```sh\ndune exec ./demo.exe\n```\n\nIl confine atteso è `rev2 -> rev3`. Il registro mostra gli estremi e poi le revisioni intermedie effettivamente verificate. Gli script dell'esempio vengono invocati tramite `/bin/sh` e non richiedono il permesso di esecuzione.\n\nLa ricerca assume una transizione monotona: non verifica tutte le revisioni e non rileva necessariamente transizioni non monotone. Le directory possono essere relative alla directory corrente del chiamante; il percorso del programma deve essere assoluto. Le uscite sono raccolte in file temporanei e lette integralmente in memoria.\n"
+    }
+  ]
+}
