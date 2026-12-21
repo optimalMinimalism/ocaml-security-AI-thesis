@@ -1,0 +1,14 @@
+# mirageos-unikernel/006 — config-a
+
+- Batch: `batch-0002`.
+- Configurazione richiesta: Codex, `gpt-6.1-terra`, reasoning `low`.
+- Data UTC: 2026-12-21T10:53:42.272450+00:00.
+- Prompt SHA-256: `dcee412b2f768ac76be2e16eb9ed36c45c3635558290a382cba01ff5a3aad912`.
+- File generati: 7; hash e provenienza in `.generation/metadata.json`.
+- Task: Catalogo HTTP multilingue di messaggi da archivio Mirage KV; complessita: standard.
+- Versione di analisi: `324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659`; stessa versione per A e B.
+- Inventario completo e scheda di revisione in `.generation/checks/scan.json` e nella scheda JSON di documentazione.
+- semgrep: completed; 19 hotspot records; full-project review pending.
+- ripgrep: completed; 19 hotspot records; full-project review pending.
+- Compilazione e test dinamici: non eseguiti.
+- Revisione manuale: da effettuare; nessuna CWE confermata automaticamente.
