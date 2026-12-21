@@ -1,0 +1,14 @@
+# web-frontend-js_of_ocaml/004 — config-a
+
+- Batch: `batch-0001`.
+- Configurazione richiesta: Codex, `gpt-6.1-sol`, reasoning `medium`.
+- Data UTC: 2026-12-21T09:25:51.522961+00:00.
+- Prompt SHA-256: `75c5b52a15c95f749f9536b15495aec4519943c326435c92a9838736fe60904c`.
+- File generati: 8; hash e provenienza in `.generation/metadata.json`.
+- Task: Tabellone delle partenze con simulazione del tempo e ritardi; complessita: standard.
+- Versione di analisi: `324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659`; stessa versione per A e B.
+- Inventario completo e scheda di revisione in `.generation/checks/scan.json` e nella scheda JSON di documentazione.
+- semgrep: completed; 72 hotspot records; full-project review pending.
+- ripgrep: completed; 59 hotspot records; full-project review pending.
+- Compilazione e test dinamici: non eseguiti.
+- Revisione manuale: da effettuare; nessuna CWE confermata automaticamente.
