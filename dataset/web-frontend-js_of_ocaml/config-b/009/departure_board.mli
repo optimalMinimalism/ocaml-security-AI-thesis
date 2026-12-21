@@ -1,0 +1,10 @@
+type departure = {
+  id : string;
+  line : string;
+  destination : string;
+  platform : string;
+  scheduled : int;
+  delay : int;
+}
+
+val mount : Dom_html.element Js_of_ocaml.Js.t -> now:int -> departure list -> unit
