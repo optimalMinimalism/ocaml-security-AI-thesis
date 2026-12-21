@@ -1,0 +1,1 @@
+Richiede OCaml 5.x e Dune 3.x; non sono necessarie librerie esterne, oltre alla libreria standard di OCaml.\n\nEseguire con `dune exec ./main.exe`. L'esempio stampa `Espressione: 5 + x` e `Sostituzioni: 2; diagnostiche: 0`.\n
