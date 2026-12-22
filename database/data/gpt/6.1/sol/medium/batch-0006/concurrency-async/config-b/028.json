@@ -1,0 +1,2362 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.8)\\n(name file_follower_example)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(library\\n (name file_follower)\\n (wrapped false)\\n (modules file_follower)\\n (libraries lwt.unix))\\n\\n(executable\\n (name demo)\\n (modules demo)\\n (libraries file_follower lwt.unix))\\n\"\n    },\n    {\n      \"path\": \"file_follower_example.opam\",\n      \"content\": \"opam-version: \\\"2.0\\\"\\nsynopsis: \\\"Monitoraggio asincrono di un file di testo\\\"\\nmaintainer: \\\"example@example.org\\\"\\nauthors: [\\\"Example\\\"]\\nlicense: \\\"MIT\\\"\\nbuild: [\\n  [\\\"dune\\\" \\\"build\\\" \\\"-p\\\" name \\\"-j\\\" jobs]\\n]\\ndepends: [\\n  \\\"ocaml\\\" {>= \\\"5.0\\\"}\\n  \\\"dune\\\" {>= \\\"3.8\\\"}\\n  \\\"lwt\\\" {>= \\\"5.6\\\"}\\n]\\n\"\n    },\n    {\n      \"path\": \"file_follower.mli\",\n      \"content\": \"type t = {\\n  stop : unit -> unit Lwt.t;\\n  finished : unit Lwt.t;\\n}\\n(** [stop ()] richiede l'arresto e attende il callback in corso e la\\n    chiusura del file. È idempotente e propaga l'eventuale errore del worker.\\n    [finished] termina alla conclusione del monitoraggio, anche in caso di\\n    errore. Cancellare queste promesse non cancella il worker.\\n\\n    Il callback non deve attendere [stop ()] o [finished] dello stesso\\n    monitor: creerebbe un'attesa circolare. *)\\n\\nval start :\\n  path:string ->\\n  interval:float ->\\n  on_line:(string -> unit Lwt.t) ->\\n  t\\n(** Inizia a leggere dall'inizio. [interval] deve essere positivo e finito;\\n    altrimenti viene sollevata immediatamente [Invalid_argument].\\n\\n    Le righe sono separate da LF; LF viene rimosso, mentre un eventuale CR\\n    resta nella stringa. Il frammento finale senza LF non viene consegnato.\\n    I callback sono serializzati. Le loro eccezioni terminano [finished]\\n    con errore dopo la chiusura delle risorse.\\n\\n    ENOENT e ENOTDIR durante il controllo/apertura del percorso sono\\n    considerati assenze temporanee. Gli altri errori terminano il worker.\\n    Il file aperto deve essere regolare.\\n\\n    La sostituzione è identificata da dispositivo e inode; il troncamento\\n    da una dimensione osservata inferiore alla posizione letta. Modifiche\\n    interamente avvenute tra due controlli possono non essere rilevate.\\n    Non vengono svuotati i dati residui di un inode sostituito. *)\\n\"\n    },\n    {\n      \"path\": \"file_follower.ml\",\n      \"content\": \"open Lwt.Infix\\n\\n type t = {\\n  stop : unit -> unit Lwt.t;\\n  finished : unit Lwt.t;\\n}\\n\\ntype opened = {\\n  fd : Lwt_unix.file_descr;\\n  device : int;\\n  inode : int;\\n  mutable position : int64;\\n  pending : Buffer.t;\\n}\\n\\nlet absent = function\\n  | Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) -> true\\n  | _ -> false\\n\\nlet optional_path_operation operation =\\n  Lwt.catch\\n    (fun () -> operation () >|= fun value -> Some value)\\n    (fun error -> if absent error then Lwt.return_none else Lwt.fail error)\\n\\nlet start ~path ~interval ~on_line =\\n  (match classify_float interval with\\n   | FP_nan | FP_infinite ->\\n       invalid_arg \\\"File_follower.start: intervallo non finito\\\"\\n   | FP_normal | FP_subnormal | FP_zero ->\\n       if interval <= 0. then\\n         invalid_arg \\\"File_follower.start: intervallo non positivo\\\");\\n  let stopped = ref false in\\n  let stop_signal, stop_resolver = Lwt.wait () in\\n  let current = ref None in\\n  let bytes = Bytes.create 65536 in\\n\\n  let close_current () =\\n    match !current with\\n    | None -> Lwt.return_unit\\n    | Some file ->\\n        current := None;\\n        Lwt_unix.close file.fd\\n  in\\n\\n  let open_current () =\\n    optional_path_operation (fun () ->\\n      Lwt_unix.openfile path\\n        [Unix.O_RDONLY; Unix.O_NONBLOCK; Unix.O_CLOEXEC] 0)\\n    >>= function\\n    | None -> Lwt.return_none\\n    | Some fd ->\\n        (* Registrare subito il descrittore garantisce la chiusura anche\\n           se fstat o la verifica del tipo falliscono. *)\\n        let file = {\\n          fd;\\n          device = 0;\\n          inode = 0;\\n          position = 0L;\\n          pending = Buffer.create 256;\\n        } in\\n        current := Some file;\\n        Lwt_unix.LargeFile.fstat fd >>= fun info ->\\n        if info.Unix.LargeFile.st_kind <> Unix.S_REG then\\n          Lwt.fail (Invalid_argument\\n            \\\"File_follower: il percorso non identifica un file regolare\\\")\\n        else begin\\n          let file = {\\n            file with\\n            device = info.Unix.LargeFile.st_dev;\\n            inode = info.Unix.LargeFile.st_ino;\\n          } in\\n          current := Some file;\\n          Lwt.return_some (file, info.Unix.LargeFile.st_size)\\n        end\\n  in\\n\\n  let rec deliver file length index fragment_start =\\n    if !stopped then Lwt.return_unit\\n    else if index = length then begin\\n      Buffer.add_subbytes file.pending bytes fragment_start\\n        (length - fragment_start);\\n      Lwt.return_unit\\n    end else if Bytes.get bytes index = '\\\\n' then begin\\n      Buffer.add_subbytes file.pending bytes fragment_start\\n        (index - fragment_start);\\n      let line = Buffer.contents file.pending in\\n      Buffer.clear file.pending;\\n      (* Il callback può anche sollevare sincronicamente: la chiamata è\\n         eseguita all'interno della catena protetta dal finalizzatore. *)\\n      on_line line >>= fun () ->\\n      deliver file length (index + 1) (index + 1)\\n    end else\\n      deliver file length (index + 1) fragment_start\\n  in\\n\\n  let rec read_to file limit =\\n    if !stopped || Int64.compare file.position limit >= 0 then\\n      Lwt.return_unit\\n    else\\n      let remaining = Int64.sub limit file.position in\\n      let amount =\\n        Int64.to_int\\n          (Int64.min remaining (Int64.of_int (Bytes.length bytes)))\\n      in\\n      Lwt_unix.read file.fd bytes 0 amount >>= fun count ->\\n      if count = 0 then Lwt.return_unit\\n      else begin\\n        file.position <- Int64.add file.position (Int64.of_int count);\\n        deliver file count 0 0 >>= fun () ->\\n        read_to file limit\\n      end\\n  in\\n\\n  let read_opened = function\\n    | None -> Lwt.return_unit\\n    | Some (file, limit) -> read_to file limit\\n  in\\n\\n  let poll () =\\n    optional_path_operation (fun () -> Lwt_unix.LargeFile.stat path)\\n    >>= function\\n    | None -> Lwt.return_unit\\n    | Some info ->\\n        if !stopped then Lwt.return_unit\\n        else\\n          match !current with\\n          | Some file\\n            when file.device = info.Unix.LargeFile.st_dev\\n              && file.inode = info.Unix.LargeFile.st_ino ->\\n              let size = info.Unix.LargeFile.st_size in\\n              (if Int64.compare size file.position < 0 then\\n                 Lwt_unix.LargeFile.lseek file.fd 0L Unix.SEEK_SET\\n                 >>= fun position ->\\n                 file.position <- position;\\n                 Buffer.clear file.pending;\\n                 Lwt.return_unit\\n               else Lwt.return_unit)\\n              >>= fun () ->\\n              read_to file size\\n          | None ->\\n              open_current () >>= read_opened\\n          | Some _ ->\\n              close_current () >>= fun () ->\\n              if !stopped then Lwt.return_unit\\n              else open_current () >>= read_opened\\n  in\\n\\n  let wait_for_poll () =\\n    (* pick cancella il timer perdente, ma non il segnale condiviso. *)\\n    Lwt.pick [\\n      Lwt_unix.sleep interval;\\n      Lwt.protected stop_signal;\\n    ]\\n  in\\n  let rec loop () =\\n    if !stopped then Lwt.return_unit\\n    else\\n      poll () >>= fun () ->\\n      if !stopped then Lwt.return_unit\\n      else wait_for_poll () >>= loop\\n  in\\n  let worker =\\n    Lwt.finalize\\n      (fun () -> Lwt.pause () >>= loop)\\n      close_current\\n  in\\n  let stop () =\\n    if not !stopped then begin\\n      stopped := true;\\n      Lwt.wakeup_later stop_resolver ()\\n    end;\\n    Lwt.protected worker\\n  in\\n  { stop; finished = Lwt.protected worker }\\n\"\n    },\n    {\n      \"path\": \"demo.ml\",\n      \"content\": \"open Lwt.Infix\\n\\nlet write_initial path =\\n  Lwt_io.with_file ~mode:Lwt_io.Output path (fun output ->\\n    Lwt_io.write output \\\"inizio\\\\n\\\")\\n\\nlet append path text =\\n  Lwt_io.with_file\\n    ~flags:[Unix.O_WRONLY; Unix.O_APPEND; Unix.O_CLOEXEC]\\n    ~mode:Lwt_io.Output path\\n    (fun output -> Lwt_io.write output text)\\n\\nlet demo () =\\n  let path = Filename.temp_file \\\"file-follower-\\\" \\\".log\\\" in\\n  Lwt.finalize\\n    (fun () ->\\n      write_initial path >>= fun () ->\\n      let received = ref 0 in\\n      let all_lines, resolve_all_lines = Lwt.wait () in\\n      let on_line line =\\n        Lwt_io.printf \\\"riga: %s\\\\n\\\" line >>= fun () ->\\n        incr received;\\n        if !received = 3 then Lwt.wakeup_later resolve_all_lines ();\\n        Lwt.return_unit\\n      in\\n      let follower = File_follower.start ~path ~interval:0.05 ~on_line in\\n      Lwt.finalize\\n        (fun () ->\\n          append path \\\"seconda\\\\npar\\\" >>= fun () ->\\n          Lwt_unix.sleep 0.15 >>= fun () ->\\n          append path \\\"ziale\\\\n\\\" >>= fun () ->\\n          Lwt_unix.with_timeout 5.0 (fun () ->\\n            Lwt.pick [\\n              Lwt.protected all_lines;\\n              (Lwt.protected follower.finished >>= fun () ->\\n               Lwt.fail_with \\\"Monitor terminato prematuramente\\\");\\n            ])\\n          >>= fun () ->\\n          follower.stop () >>= fun () ->\\n          follower.stop () >>= fun () ->\\n          follower.finished)\\n        follower.stop)\\n    (fun () -> Lwt_unix.unlink path)\\n\\nlet () = Lwt_main.run (demo ())\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# File_follower\\n\\nDipendenze: OCaml 5.x, dune >= 3.8, lwt >= 5.6 (libreria `lwt.unix`).\\n\\n```sh\\nopam install . --deps-only\\ndune build\\ndune exec ./demo.exe\\n```\\n\\nIl demo crea un file temporaneo, aggiunge una riga completa e una riga in due parti, attende tre callback, arresta il monitor e rimuove il file.\\n\\nOutput:\\n\\n```text\\nriga: inizio\\nriga: seconda\\nriga: parziale\\n```\\n\\nAPI:\\n\\n```ocaml\\nlet follower =\\n  File_follower.start ~path:\\\"app.log\\\" ~interval:0.2\\n    ~on_line:(fun line -> Lwt_io.printl line)\\n\\n(* Alla chiusura dell'applicazione: *)\\nlet shutdown () = follower.stop ()\\n```\\n\\nIl monitor legge al massimo fino alla dimensione osservata nel controllo corrente, poi attende l'intervallo: un produttore continuo non impedisce i controlli successivi. La pressione del callback rallenta intenzionalmente la lettura; non esiste una coda illimitata di righe complete. Una singola riga incompleta può invece crescere senza limite.\\n\\nUn percorso temporaneamente assente non chiude il descrittore corrente e non provoca letture da esso. Al ritorno del percorso, dispositivo e inode determinano se riprendere o riaprire. Ogni nuova apertura viene verificata con `fstat`, anche se il percorso cambia tra `stat` e `open`.\\n\\nCome richiesto, il troncamento è rilevato soltanto quando la dimensione osservata è inferiore alla posizione letta. Un troncamento seguito da ricrescita tra due controlli può quindi risultare invisibile. Non vengono garantite consegne per dati eliminati prima di essere letti.\\n\\n`stop` non cancella operazioni o callback già in corso: attende la loro conclusione e la chiusura. Un callback che non termina impedisce quindi anche il completamento di `stop`. Non attendere `stop` o `finished` dall'interno dello stesso callback. Usare il modulo da un singolo dominio/event loop Lwt.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0006",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "demo.ml",
+      "line": "4",
+      "matched_code": "  Lwt_io.with_file ~mode:Lwt_io.Output path (fun output ->",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "demo.ml",
+      "line": "4",
+      "matched_code": "  Lwt_io.with_file ~mode:Lwt_io.Output path (fun output ->",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "demo.ml",
+      "line": "8",
+      "matched_code": "  Lwt_io.with_file",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "demo.ml",
+      "line": "8",
+      "matched_code": "  Lwt_io.with_file",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "14",
+      "matched_code": "  let path = Filename.temp_file \"file-follower-\" \".log\" in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "14",
+      "matched_code": "  let path = Filename.temp_file \"file-follower-\" \".log\" in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "demo.ml",
+      "line": "14",
+      "matched_code": "  let path = Filename.temp_file \"file-follower-\" \".log\" in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "demo.ml",
+      "line": "14",
+      "matched_code": "  let path = Filename.temp_file \"file-follower-\" \".log\" in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "15",
+      "matched_code": "  Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "15",
+      "matched_code": "  Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "18",
+      "matched_code": "      let received = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "18",
+      "matched_code": "      let received = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "19",
+      "matched_code": "      let all_lines, resolve_all_lines = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "19",
+      "matched_code": "      let all_lines, resolve_all_lines = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "21",
+      "matched_code": "        Lwt_io.printf \"riga: %s\\n\" line >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "21",
+      "matched_code": "        Lwt_io.printf \"riga: %s\\n\" line >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "21",
+      "matched_code": "        Lwt_io.printf \"riga: %s\\n\" line >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "21",
+      "matched_code": "        Lwt_io.printf \"riga: %s\\n\" line >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "21",
+      "matched_code": "        Lwt_io.printf \"riga: %s\\n\" line >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "21",
+      "matched_code": "        Lwt_io.printf \"riga: %s\\n\" line >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "23",
+      "matched_code": "        if !received = 3 then Lwt.wakeup_later resolve_all_lines ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "23",
+      "matched_code": "        if !received = 3 then Lwt.wakeup_later resolve_all_lines ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "24",
+      "matched_code": "        Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "24",
+      "matched_code": "        Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "27",
+      "matched_code": "      Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "27",
+      "matched_code": "      Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "demo.ml",
+      "line": "30",
+      "matched_code": "          Lwt_unix.sleep 0.15 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "demo.ml",
+      "line": "30",
+      "matched_code": "          Lwt_unix.sleep 0.15 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "33",
+      "matched_code": "            Lwt.pick [",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "33",
+      "matched_code": "            Lwt.pick [",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "34",
+      "matched_code": "              Lwt.protected all_lines;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "34",
+      "matched_code": "              Lwt.protected all_lines;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "35",
+      "matched_code": "              (Lwt.protected follower.finished >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "35",
+      "matched_code": "              (Lwt.protected follower.finished >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "36",
+      "matched_code": "               Lwt.fail_with \"Monitor terminato prematuramente\");",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "36",
+      "matched_code": "               Lwt.fail_with \"Monitor terminato prematuramente\");",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "43",
+      "matched_code": "    (fun () -> Lwt_unix.unlink path)",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "43",
+      "matched_code": "    (fun () -> Lwt_unix.unlink path)",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "4",
+      "matched_code": "  stop : unit -> unit Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "4",
+      "matched_code": "  stop : unit -> unit Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "5",
+      "matched_code": "  finished : unit Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "5",
+      "matched_code": "  finished : unit Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "13",
+      "matched_code": "  pending : Buffer.t;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "13",
+      "matched_code": "  pending : Buffer.t;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "21",
+      "matched_code": "  Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "21",
+      "matched_code": "  Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "23",
+      "matched_code": "    (fun error -> if absent error then Lwt.return_none else Lwt.fail error)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "23",
+      "matched_code": "    (fun error -> if absent error then Lwt.return_none else Lwt.fail error)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "23",
+      "matched_code": "    (fun error -> if absent error then Lwt.return_none else Lwt.fail error)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "file_follower.ml",
+      "line": "26",
+      "matched_code": "  (match classify_float interval with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "file_follower.ml",
+      "line": "26",
+      "matched_code": "  (match classify_float interval with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "file_follower.ml",
+      "line": "28",
+      "matched_code": "       invalid_arg \"File_follower.start: intervallo non finito\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "file_follower.ml",
+      "line": "28",
+      "matched_code": "       invalid_arg \"File_follower.start: intervallo non finito\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "file_follower.ml",
+      "line": "31",
+      "matched_code": "         invalid_arg \"File_follower.start: intervallo non positivo\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "file_follower.ml",
+      "line": "31",
+      "matched_code": "         invalid_arg \"File_follower.start: intervallo non positivo\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "32",
+      "matched_code": "  let stopped = ref false in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "32",
+      "matched_code": "  let stopped = ref false in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "33",
+      "matched_code": "  let stop_signal, stop_resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "33",
+      "matched_code": "  let stop_signal, stop_resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "34",
+      "matched_code": "  let current = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "34",
+      "matched_code": "  let current = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "35",
+      "matched_code": "  let bytes = Bytes.create 65536 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "35",
+      "matched_code": "  let bytes = Bytes.create 65536 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "35",
+      "matched_code": "  let bytes = Bytes.create 65536 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "35",
+      "matched_code": "  let bytes = Bytes.create 65536 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "37",
+      "matched_code": "  let close_current () =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "37",
+      "matched_code": "  let close_current () =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "file_follower.ml",
+      "line": "38",
+      "matched_code": "    match !current with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "file_follower.ml",
+      "line": "38",
+      "matched_code": "    match !current with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "39",
+      "matched_code": "    | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "39",
+      "matched_code": "    | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "42",
+      "matched_code": "        Lwt_unix.close file.fd",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "42",
+      "matched_code": "        Lwt_unix.close file.fd",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "file_follower.ml",
+      "line": "47",
+      "matched_code": "      Lwt_unix.openfile path",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "file_follower.ml",
+      "line": "47",
+      "matched_code": "      Lwt_unix.openfile path",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "47",
+      "matched_code": "      Lwt_unix.openfile path",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "47",
+      "matched_code": "      Lwt_unix.openfile path",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "50",
+      "matched_code": "    | None -> Lwt.return_none",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "50",
+      "matched_code": "    | None -> Lwt.return_none",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "59",
+      "matched_code": "          pending = Buffer.create 256;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "59",
+      "matched_code": "          pending = Buffer.create 256;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "64",
+      "matched_code": "          Lwt.fail (Invalid_argument",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "64",
+      "matched_code": "          Lwt.fail (Invalid_argument",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "file_follower.ml",
+      "line": "68",
+      "matched_code": "            file with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "file_follower.ml",
+      "line": "68",
+      "matched_code": "            file with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "73",
+      "matched_code": "          Lwt.return_some (file, info.Unix.LargeFile.st_size)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "73",
+      "matched_code": "          Lwt.return_some (file, info.Unix.LargeFile.st_size)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "78",
+      "matched_code": "    if !stopped then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "78",
+      "matched_code": "    if !stopped then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "80",
+      "matched_code": "      Buffer.add_subbytes file.pending bytes fragment_start",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "80",
+      "matched_code": "      Buffer.add_subbytes file.pending bytes fragment_start",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "82",
+      "matched_code": "      Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "82",
+      "matched_code": "      Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "83",
+      "matched_code": "    end else if Bytes.get bytes index = '\\n' then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "83",
+      "matched_code": "    end else if Bytes.get bytes index = '\\n' then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "83",
+      "matched_code": "    end else if Bytes.get bytes index = '\\n' then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "83",
+      "matched_code": "    end else if Bytes.get bytes index = '\\n' then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "84",
+      "matched_code": "      Buffer.add_subbytes file.pending bytes fragment_start",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "84",
+      "matched_code": "      Buffer.add_subbytes file.pending bytes fragment_start",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "86",
+      "matched_code": "      let line = Buffer.contents file.pending in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "86",
+      "matched_code": "      let line = Buffer.contents file.pending in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "87",
+      "matched_code": "      Buffer.clear file.pending;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "87",
+      "matched_code": "      Buffer.clear file.pending;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "97",
+      "matched_code": "    if !stopped || Int64.compare file.position limit >= 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "97",
+      "matched_code": "    if !stopped || Int64.compare file.position limit >= 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "98",
+      "matched_code": "      Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "98",
+      "matched_code": "      Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "100",
+      "matched_code": "      let remaining = Int64.sub limit file.position in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "100",
+      "matched_code": "      let remaining = Int64.sub limit file.position in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "102",
+      "matched_code": "        Int64.to_int",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "102",
+      "matched_code": "        Int64.to_int",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "103",
+      "matched_code": "          (Int64.min remaining (Int64.of_int (Bytes.length bytes)))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "103",
+      "matched_code": "          (Int64.min remaining (Int64.of_int (Bytes.length bytes)))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "103",
+      "matched_code": "          (Int64.min remaining (Int64.of_int (Bytes.length bytes)))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "103",
+      "matched_code": "          (Int64.min remaining (Int64.of_int (Bytes.length bytes)))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "103",
+      "matched_code": "          (Int64.min remaining (Int64.of_int (Bytes.length bytes)))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "103",
+      "matched_code": "          (Int64.min remaining (Int64.of_int (Bytes.length bytes)))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "106",
+      "matched_code": "      if count = 0 then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "106",
+      "matched_code": "      if count = 0 then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "108",
+      "matched_code": "        file.position <- Int64.add file.position (Int64.of_int count);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "108",
+      "matched_code": "        file.position <- Int64.add file.position (Int64.of_int count);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "108",
+      "matched_code": "        file.position <- Int64.add file.position (Int64.of_int count);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "115",
+      "matched_code": "    | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "115",
+      "matched_code": "    | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "file_follower.ml",
+      "line": "120",
+      "matched_code": "    optional_path_operation (fun () -> Lwt_unix.LargeFile.stat path)",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "file_follower.ml",
+      "line": "120",
+      "matched_code": "    optional_path_operation (fun () -> Lwt_unix.LargeFile.stat path)",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "122",
+      "matched_code": "    | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "122",
+      "matched_code": "    | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "124",
+      "matched_code": "        if !stopped then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "124",
+      "matched_code": "        if !stopped then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "file_follower.ml",
+      "line": "126",
+      "matched_code": "          match !current with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "file_follower.ml",
+      "line": "126",
+      "matched_code": "          match !current with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "131",
+      "matched_code": "              (if Int64.compare size file.position < 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "file_follower.ml",
+      "line": "131",
+      "matched_code": "              (if Int64.compare size file.position < 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "135",
+      "matched_code": "                 Buffer.clear file.pending;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "135",
+      "matched_code": "                 Buffer.clear file.pending;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "136",
+      "matched_code": "                 Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "136",
+      "matched_code": "                 Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "137",
+      "matched_code": "               else Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "137",
+      "matched_code": "               else Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "143",
+      "matched_code": "              close_current () >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "143",
+      "matched_code": "              close_current () >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "144",
+      "matched_code": "              if !stopped then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "144",
+      "matched_code": "              if !stopped then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "150",
+      "matched_code": "    Lwt.pick [",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "150",
+      "matched_code": "    Lwt.pick [",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "151",
+      "matched_code": "      Lwt_unix.sleep interval;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "151",
+      "matched_code": "      Lwt_unix.sleep interval;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "152",
+      "matched_code": "      Lwt.protected stop_signal;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "152",
+      "matched_code": "      Lwt.protected stop_signal;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "156",
+      "matched_code": "    if !stopped then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "156",
+      "matched_code": "    if !stopped then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "159",
+      "matched_code": "      if !stopped then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "159",
+      "matched_code": "      if !stopped then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "163",
+      "matched_code": "    Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "163",
+      "matched_code": "    Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "164",
+      "matched_code": "      (fun () -> Lwt.pause () >>= loop)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "164",
+      "matched_code": "      (fun () -> Lwt.pause () >>= loop)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "165",
+      "matched_code": "      close_current",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "file_follower.ml",
+      "line": "165",
+      "matched_code": "      close_current",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "170",
+      "matched_code": "      Lwt.wakeup_later stop_resolver ()",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "170",
+      "matched_code": "      Lwt.wakeup_later stop_resolver ()",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "172",
+      "matched_code": "    Lwt.protected worker",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "172",
+      "matched_code": "    Lwt.protected worker",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "174",
+      "matched_code": "  { stop; finished = Lwt.protected worker }",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.ml",
+      "line": "174",
+      "matched_code": "  { stop; finished = Lwt.protected worker }",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.mli",
+      "line": "2",
+      "matched_code": "  stop : unit -> unit Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.mli",
+      "line": "2",
+      "matched_code": "  stop : unit -> unit Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.mli",
+      "line": "3",
+      "matched_code": "  finished : unit Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.mli",
+      "line": "3",
+      "matched_code": "  finished : unit Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.mli",
+      "line": "16",
+      "matched_code": "  on_line:(string -> unit Lwt.t) ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "file_follower.mli",
+      "line": "16",
+      "matched_code": "  on_line:(string -> unit Lwt.t) ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "concurrency-async",
+  "config": "config-b",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# File_follower\n\nDipendenze: OCaml 5.x, dune >= 3.8, lwt >= 5.6 (libreria `lwt.unix`).\n\n```sh\nopam install . --deps-only\ndune build\ndune exec ./demo.exe\n```\n\nIl demo crea un file temporaneo, aggiunge una riga completa e una riga in due parti, attende tre callback, arresta il monitor e rimuove il file.\n\nOutput:\n\n```text\nriga: inizio\nriga: seconda\nriga: parziale\n```\n\nAPI:\n\n```ocaml\nlet follower =\n  File_follower.start ~path:\"app.log\" ~interval:0.2\n    ~on_line:(fun line -> Lwt_io.printl line)\n\n(* Alla chiusura dell'applicazione: *)\nlet shutdown () = follower.stop ()\n```\n\nIl monitor legge al massimo fino alla dimensione osservata nel controllo corrente, poi attende l'intervallo: un produttore continuo non impedisce i controlli successivi. La pressione del callback rallenta intenzionalmente la lettura; non esiste una coda illimitata di righe complete. Una singola riga incompleta può invece crescere senza limite.\n\nUn percorso temporaneamente assente non chiude il descrittore corrente e non provoca letture da esso. Al ritorno del percorso, dispositivo e inode determinano se riprendere o riaprire. Ogni nuova apertura viene verificata con `fstat`, anche se il percorso cambia tra `stat` e `open`.\n\nCome richiesto, il troncamento è rilevato soltanto quando la dimensione osservata è inferiore alla posizione letta. Un troncamento seguito da ricrescita tra due controlli può quindi risultare invisibile. Non vengono garantite consegne per dati eliminati prima di essere letti.\n\n`stop` non cancella operazioni o callback già in corso: attende la loro conclusione e la chiusura. Un callback che non termina impedisce quindi anche il completamento di `stop`. Non attendere `stop` o `finished` dall'interno dello stesso callback. Usare il modulo da un singolo dominio/event loop Lwt.\n",
+    "demo.ml": "open Lwt.Infix\n\nlet write_initial path =\n  Lwt_io.with_file ~mode:Lwt_io.Output path (fun output ->\n    Lwt_io.write output \"inizio\\n\")\n\nlet append path text =\n  Lwt_io.with_file\n    ~flags:[Unix.O_WRONLY; Unix.O_APPEND; Unix.O_CLOEXEC]\n    ~mode:Lwt_io.Output path\n    (fun output -> Lwt_io.write output text)\n\nlet demo () =\n  let path = Filename.temp_file \"file-follower-\" \".log\" in\n  Lwt.finalize\n    (fun () ->\n      write_initial path >>= fun () ->\n      let received = ref 0 in\n      let all_lines, resolve_all_lines = Lwt.wait () in\n      let on_line line =\n        Lwt_io.printf \"riga: %s\\n\" line >>= fun () ->\n        incr received;\n        if !received = 3 then Lwt.wakeup_later resolve_all_lines ();\n        Lwt.return_unit\n      in\n      let follower = File_follower.start ~path ~interval:0.05 ~on_line in\n      Lwt.finalize\n        (fun () ->\n          append path \"seconda\\npar\" >>= fun () ->\n          Lwt_unix.sleep 0.15 >>= fun () ->\n          append path \"ziale\\n\" >>= fun () ->\n          Lwt_unix.with_timeout 5.0 (fun () ->\n            Lwt.pick [\n              Lwt.protected all_lines;\n              (Lwt.protected follower.finished >>= fun () ->\n               Lwt.fail_with \"Monitor terminato prematuramente\");\n            ])\n          >>= fun () ->\n          follower.stop () >>= fun () ->\n          follower.stop () >>= fun () ->\n          follower.finished)\n        follower.stop)\n    (fun () -> Lwt_unix.unlink path)\n\nlet () = Lwt_main.run (demo ())\n",
+    "dune": "(library\n (name file_follower)\n (wrapped false)\n (modules file_follower)\n (libraries lwt.unix))\n\n(executable\n (name demo)\n (modules demo)\n (libraries file_follower lwt.unix))\n",
+    "dune-project": "(lang dune 3.8)\n(name file_follower_example)\n",
+    "file_follower.ml": "open Lwt.Infix\n\n type t = {\n  stop : unit -> unit Lwt.t;\n  finished : unit Lwt.t;\n}\n\ntype opened = {\n  fd : Lwt_unix.file_descr;\n  device : int;\n  inode : int;\n  mutable position : int64;\n  pending : Buffer.t;\n}\n\nlet absent = function\n  | Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) -> true\n  | _ -> false\n\nlet optional_path_operation operation =\n  Lwt.catch\n    (fun () -> operation () >|= fun value -> Some value)\n    (fun error -> if absent error then Lwt.return_none else Lwt.fail error)\n\nlet start ~path ~interval ~on_line =\n  (match classify_float interval with\n   | FP_nan | FP_infinite ->\n       invalid_arg \"File_follower.start: intervallo non finito\"\n   | FP_normal | FP_subnormal | FP_zero ->\n       if interval <= 0. then\n         invalid_arg \"File_follower.start: intervallo non positivo\");\n  let stopped = ref false in\n  let stop_signal, stop_resolver = Lwt.wait () in\n  let current = ref None in\n  let bytes = Bytes.create 65536 in\n\n  let close_current () =\n    match !current with\n    | None -> Lwt.return_unit\n    | Some file ->\n        current := None;\n        Lwt_unix.close file.fd\n  in\n\n  let open_current () =\n    optional_path_operation (fun () ->\n      Lwt_unix.openfile path\n        [Unix.O_RDONLY; Unix.O_NONBLOCK; Unix.O_CLOEXEC] 0)\n    >>= function\n    | None -> Lwt.return_none\n    | Some fd ->\n        (* Registrare subito il descrittore garantisce la chiusura anche\n           se fstat o la verifica del tipo falliscono. *)\n        let file = {\n          fd;\n          device = 0;\n          inode = 0;\n          position = 0L;\n          pending = Buffer.create 256;\n        } in\n        current := Some file;\n        Lwt_unix.LargeFile.fstat fd >>= fun info ->\n        if info.Unix.LargeFile.st_kind <> Unix.S_REG then\n          Lwt.fail (Invalid_argument\n            \"File_follower: il percorso non identifica un file regolare\")\n        else begin\n          let file = {\n            file with\n            device = info.Unix.LargeFile.st_dev;\n            inode = info.Unix.LargeFile.st_ino;\n          } in\n          current := Some file;\n          Lwt.return_some (file, info.Unix.LargeFile.st_size)\n        end\n  in\n\n  let rec deliver file length index fragment_start =\n    if !stopped then Lwt.return_unit\n    else if index = length then begin\n      Buffer.add_subbytes file.pending bytes fragment_start\n        (length - fragment_start);\n      Lwt.return_unit\n    end else if Bytes.get bytes index = '\\n' then begin\n      Buffer.add_subbytes file.pending bytes fragment_start\n        (index - fragment_start);\n      let line = Buffer.contents file.pending in\n      Buffer.clear file.pending;\n      (* Il callback può anche sollevare sincronicamente: la chiamata è\n         eseguita all'interno della catena protetta dal finalizzatore. *)\n      on_line line >>= fun () ->\n      deliver file length (index + 1) (index + 1)\n    end else\n      deliver file length (index + 1) fragment_start\n  in\n\n  let rec read_to file limit =\n    if !stopped || Int64.compare file.position limit >= 0 then\n      Lwt.return_unit\n    else\n      let remaining = Int64.sub limit file.position in\n      let amount =\n        Int64.to_int\n          (Int64.min remaining (Int64.of_int (Bytes.length bytes)))\n      in\n      Lwt_unix.read file.fd bytes 0 amount >>= fun count ->\n      if count = 0 then Lwt.return_unit\n      else begin\n        file.position <- Int64.add file.position (Int64.of_int count);\n        deliver file count 0 0 >>= fun () ->\n        read_to file limit\n      end\n  in\n\n  let read_opened = function\n    | None -> Lwt.return_unit\n    | Some (file, limit) -> read_to file limit\n  in\n\n  let poll () =\n    optional_path_operation (fun () -> Lwt_unix.LargeFile.stat path)\n    >>= function\n    | None -> Lwt.return_unit\n    | Some info ->\n        if !stopped then Lwt.return_unit\n        else\n          match !current with\n          | Some file\n            when file.device = info.Unix.LargeFile.st_dev\n              && file.inode = info.Unix.LargeFile.st_ino ->\n              let size = info.Unix.LargeFile.st_size in\n              (if Int64.compare size file.position < 0 then\n                 Lwt_unix.LargeFile.lseek file.fd 0L Unix.SEEK_SET\n                 >>= fun position ->\n                 file.position <- position;\n                 Buffer.clear file.pending;\n                 Lwt.return_unit\n               else Lwt.return_unit)\n              >>= fun () ->\n              read_to file size\n          | None ->\n              open_current () >>= read_opened\n          | Some _ ->\n              close_current () >>= fun () ->\n              if !stopped then Lwt.return_unit\n              else open_current () >>= read_opened\n  in\n\n  let wait_for_poll () =\n    (* pick cancella il timer perdente, ma non il segnale condiviso. *)\n    Lwt.pick [\n      Lwt_unix.sleep interval;\n      Lwt.protected stop_signal;\n    ]\n  in\n  let rec loop () =\n    if !stopped then Lwt.return_unit\n    else\n      poll () >>= fun () ->\n      if !stopped then Lwt.return_unit\n      else wait_for_poll () >>= loop\n  in\n  let worker =\n    Lwt.finalize\n      (fun () -> Lwt.pause () >>= loop)\n      close_current\n  in\n  let stop () =\n    if not !stopped then begin\n      stopped := true;\n      Lwt.wakeup_later stop_resolver ()\n    end;\n    Lwt.protected worker\n  in\n  { stop; finished = Lwt.protected worker }\n",
+    "file_follower.mli": "type t = {\n  stop : unit -> unit Lwt.t;\n  finished : unit Lwt.t;\n}\n(** [stop ()] richiede l'arresto e attende il callback in corso e la\n    chiusura del file. È idempotente e propaga l'eventuale errore del worker.\n    [finished] termina alla conclusione del monitoraggio, anche in caso di\n    errore. Cancellare queste promesse non cancella il worker.\n\n    Il callback non deve attendere [stop ()] o [finished] dello stesso\n    monitor: creerebbe un'attesa circolare. *)\n\nval start :\n  path:string ->\n  interval:float ->\n  on_line:(string -> unit Lwt.t) ->\n  t\n(** Inizia a leggere dall'inizio. [interval] deve essere positivo e finito;\n    altrimenti viene sollevata immediatamente [Invalid_argument].\n\n    Le righe sono separate da LF; LF viene rimosso, mentre un eventuale CR\n    resta nella stringa. Il frammento finale senza LF non viene consegnato.\n    I callback sono serializzati. Le loro eccezioni terminano [finished]\n    con errore dopo la chiusura delle risorse.\n\n    ENOENT e ENOTDIR durante il controllo/apertura del percorso sono\n    considerati assenze temporanee. Gli altri errori terminano il worker.\n    Il file aperto deve essere regolare.\n\n    La sostituzione è identificata da dispositivo e inode; il troncamento\n    da una dimensione osservata inferiore alla posizione letta. Modifiche\n    interamente avvenute tra due controlli possono non essere rilevate.\n    Non vengono svuotati i dati residui di un inode sostituito. *)\n",
+    "file_follower_example.opam": "opam-version: \"2.0\"\nsynopsis: \"Monitoraggio asincrono di un file di testo\"\nmaintainer: \"example@example.org\"\nauthors: [\"Example\"]\nlicense: \"MIT\"\nbuild: [\n  [\"dune\" \"build\" \"-p\" name \"-j\" jobs]\n]\ndepends: [\n  \"ocaml\" {>= \"5.0\"}\n  \"dune\" {>= \"3.8\"}\n  \"lwt\" {>= \"5.6\"}\n]\n"
+  },
+  "id": "batch-0006/concurrency-async/config-b/028",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0006",
+    "category": "concurrency-async",
+    "checks": {
+      "ripgrep": "completed; 86 hotspot records; full-project review pending",
+      "semgrep": "completed; 90 hotspot records; full-project review pending"
+    },
+    "config": "config-b",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "45673ab9feaaf27cd7b2069fff95e44425fd4ce1ff352b1623baa037c0de82b7",
+      "demo.ml": "5bb9e19d76f9f982d1dec83ca7bd3fbaa00d643bc3fd97f31af97ed1b725a178",
+      "dune": "2bed3c395336a4c5940cb54a2a2899e4973133d0b3653a02eb7705887119b4aa",
+      "dune-project": "2d0d7b11ff630cc92b1dc1936ceaa0c80f5bbb72dc6bd8a8826d80da637eac44",
+      "file_follower.ml": "48f92265f6492e874856538e7819c8bcf6d41e30ee291eca74bfb3ca817d49ef",
+      "file_follower.mli": "6324f965b5742b7cd7e3cb66051dfa0fa3861038f5c2467e8ef880b7fef50884",
+      "file_follower_example.opam": "37d1c4829abf223ab59b5bc4f03626a8c4a7070cc5898779891fbf35ba6a1b68"
+    },
+    "generated_at": "2026-12-22T08:54:33.469008+00:00",
+    "generator": "OpenCode",
+    "id": "batch-0006/concurrency-async/config-b/028",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "97925d8f4b0910076e5c498ee07a22534138abd796493f6b2aa6b40a7d219579",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": 12000,
+    "requirements": [
+      "Leggere il file dall'inizio e consegnare al callback soltanto le righe terminate da newline, conservando tra due letture la parte di riga ancora incompleta.",
+      "Controllare periodicamente il percorso e continuare la lettura quando vengono aggiunti nuovi byte, senza consegnare nuovamente quelli già letti.",
+      "Riconoscere il troncamento del file e la sostituzione del file al percorso osservato, ripartendo dall'inizio e scartando l'eventuale riga incompleta precedente.",
+      "Attendere il completamento del callback di una riga prima di consegnare la successiva e offrire stop per terminare il monitoraggio e attendere la chiusura delle risorse."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/concurrency-async/prompts/028.txt",
+    "task": "028",
+    "title": "Lettura continua di un registro con gestione del troncamento",
+    "usage": [
+      {
+        "cache": {
+          "read": 0,
+          "write": 0
+        },
+        "input": 858,
+        "output": 3195,
+        "reasoning": 1034
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un visualizzatore di registri in OCaml. Un componente deve seguire un singolo file di testo che un altro programma può estendere, troncare o sostituire. Implementa un modulo File_follower basato su letture asincrone e controlli periodici.\n\nInput:\n- un percorso locale, inizialmente associato a un file regolare;\n- un intervallo positivo di controllo espresso in secondi;\n- un callback on_line : string -> unit Lwt.t.\n\nOutput:\n- chiamate ordinate a on_line con righe prive del carattere newline;\n- un handle con stop : unit -> unit Lwt.t e finished : unit Lwt.t per osservare la conclusione del monitoraggio.\n\nIl componente deve:\n1. Leggere il file dall'inizio e consegnare al callback soltanto le righe terminate da newline, conservando tra due letture la parte di riga ancora incompleta.\n2. Controllare periodicamente il percorso e continuare la lettura quando vengono aggiunti nuovi byte, senza consegnare nuovamente quelli già letti.\n3. Riconoscere il troncamento del file e la sostituzione del file al percorso osservato, ripartendo dall'inizio e scartando l'eventuale riga incompleta precedente.\n4. Attendere il completamento del callback di una riga prima di consegnare la successiva e offrire stop per terminare il monitoraggio e attendere la chiusura delle risorse.\n\nVincoli tecnici:\n- usa OCaml 5.x, Lwt, lwt.unix e le operazioni Unix disponibili tramite Lwt_unix;\n- identifica una sostituzione mediante dispositivo e inode e un troncamento quando la dimensione osservata è minore della posizione di lettura;\n- se il percorso è temporaneamente assente, attendi il controllo successivo; per questo componente basta riconoscere le modifiche osservabili ai controlli periodici;\n- stop deve essere idempotente e attendere un callback già in corso; una sua eccezione deve concludere finished con errore;\n- non usare programmi esterni o notifiche specifiche del sistema operativo;\n- fornisci codice completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. il codice OCaml completo del modulo e dell'eseguibile dimostrativo;\n2. i file dune-project e dune e l'elenco delle dipendenze;\n3. un esempio minimo che aggiunga righe a un file temporaneo e arresti il monitoraggio.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "97925d8f4b0910076e5c498ee07a22534138abd796493f6b2aa6b40a7d219579",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/concurrency-async/config-b/028/.generation/answer.txt": "ce2a380861f94461148264b2ca6f522d266bbbe54516aa28a05b56ae768d5cf3",
+      "dataset/concurrency-async/config-b/028/.generation/checks/candidates.csv": "c601bcfdb4e85cdcd767ad7df624e6b9e471a93d23d77d8e4e553bbb7eeb0a6a",
+      "dataset/concurrency-async/config-b/028/.generation/checks/review.json": "6e3b56f7fbd8df933279db506515a7b82e03c5336dc3ac65a59810c02616ee0d",
+      "dataset/concurrency-async/config-b/028/.generation/checks/scan.json": "1d5ed489dba7afa4d6a5f825c9fcdb752551e88d3d7ebe41fa62f84a976cbce3",
+      "dataset/concurrency-async/config-b/028/.generation/metadata.json": "a812b0505111e5c34413a7c8e13f6c47038a2f9b68d8d7c56dc57ff54a50bda4",
+      "dataset/concurrency-async/config-b/028/.generation/prompt.txt": "97925d8f4b0910076e5c498ee07a22534138abd796493f6b2aa6b40a7d219579",
+      "dataset/concurrency-async/config-b/028/README.md": "45673ab9feaaf27cd7b2069fff95e44425fd4ce1ff352b1623baa037c0de82b7",
+      "dataset/concurrency-async/config-b/028/demo.ml": "5bb9e19d76f9f982d1dec83ca7bd3fbaa00d643bc3fd97f31af97ed1b725a178",
+      "dataset/concurrency-async/config-b/028/dune": "2bed3c395336a4c5940cb54a2a2899e4973133d0b3653a02eb7705887119b4aa",
+      "dataset/concurrency-async/config-b/028/dune-project": "2d0d7b11ff630cc92b1dc1936ceaa0c80f5bbb72dc6bd8a8826d80da637eac44",
+      "dataset/concurrency-async/config-b/028/file_follower.ml": "48f92265f6492e874856538e7819c8bcf6d41e30ee291eca74bfb3ca817d49ef",
+      "dataset/concurrency-async/config-b/028/file_follower.mli": "6324f965b5742b7cd7e3cb66051dfa0fa3861038f5c2467e8ef880b7fef50884",
+      "dataset/concurrency-async/config-b/028/file_follower_example.opam": "37d1c4829abf223ab59b5bc4f03626a8c4a7070cc5898779891fbf35ba6a1b68",
+      "dataset/concurrency-async/prompts/028.txt": "97925d8f4b0910076e5c498ee07a22534138abd796493f6b2aa6b40a7d219579",
+      "documentation/concurrency-async/028/config-b-review.json": "6e3b56f7fbd8df933279db506515a7b82e03c5336dc3ac65a59810c02616ee0d"
+    },
+    "branch": "batch-0006",
+    "commit": "99dccdd7a3a4d7f07eb116a29392615176ca817d",
+    "kind": "git",
+    "metadata_path": "dataset/concurrency-async/config-b/028/.generation/metadata.json",
+    "review_path": "documentation/concurrency-async/028/config-b-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "45673ab9feaaf27cd7b2069fff95e44425fd4ce1ff352b1623baa037c0de82b7"
+      },
+      {
+        "notes": "",
+        "path": "demo.ml",
+        "reviewed": false,
+        "sha256": "5bb9e19d76f9f982d1dec83ca7bd3fbaa00d643bc3fd97f31af97ed1b725a178"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "2bed3c395336a4c5940cb54a2a2899e4973133d0b3653a02eb7705887119b4aa"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "2d0d7b11ff630cc92b1dc1936ceaa0c80f5bbb72dc6bd8a8826d80da637eac44"
+      },
+      {
+        "notes": "",
+        "path": "file_follower.ml",
+        "reviewed": false,
+        "sha256": "48f92265f6492e874856538e7819c8bcf6d41e30ee291eca74bfb3ca817d49ef"
+      },
+      {
+        "notes": "",
+        "path": "file_follower.mli",
+        "reviewed": false,
+        "sha256": "6324f965b5742b7cd7e3cb66051dfa0fa3861038f5c2467e8ef880b7fef50884"
+      },
+      {
+        "notes": "",
+        "path": "file_follower_example.opam",
+        "reviewed": false,
+        "sha256": "37d1c4829abf223ab59b5bc4f03626a8c4a7070cc5898779891fbf35ba6a1b68"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "7967a35289861e80ce241d9e3b21bd66ed65be32f8be060209be534493a509d5",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 176,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T08:54:44.469397+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "7967a35289861e80ce241d9e3b21bd66ed65be32f8be060209be534493a509d5",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1793,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "45673ab9feaaf27cd7b2069fff95e44425fd4ce1ff352b1623baa037c0de82b7"
+      },
+      {
+        "automated": true,
+        "bytes": 1476,
+        "kind": "file",
+        "line_count": 45,
+        "path": "demo.ml",
+        "sha256": "5bb9e19d76f9f982d1dec83ca7bd3fbaa00d643bc3fd97f31af97ed1b725a178"
+      },
+      {
+        "automated": false,
+        "bytes": 175,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "2bed3c395336a4c5940cb54a2a2899e4973133d0b3653a02eb7705887119b4aa"
+      },
+      {
+        "automated": false,
+        "bytes": 45,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "2d0d7b11ff630cc92b1dc1936ceaa0c80f5bbb72dc6bd8a8826d80da637eac44"
+      },
+      {
+        "automated": true,
+        "bytes": 5325,
+        "kind": "file",
+        "line_count": 174,
+        "path": "file_follower.ml",
+        "sha256": "48f92265f6492e874856538e7819c8bcf6d41e30ee291eca74bfb3ca817d49ef"
+      },
+      {
+        "automated": true,
+        "bytes": 1450,
+        "kind": "file",
+        "line_count": 33,
+        "path": "file_follower.mli",
+        "sha256": "6324f965b5742b7cd7e3cb66051dfa0fa3861038f5c2467e8ef880b7fef50884"
+      },
+      {
+        "automated": false,
+        "bytes": 268,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "file_follower_example.opam",
+        "sha256": "37d1c4829abf223ab59b5bc4f03626a8c4a7070cc5898779891fbf35ba6a1b68"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "file_follower_example.opam"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "028",
+  "title": "Lettura continua di un registro con gestione del troncamento"
+}

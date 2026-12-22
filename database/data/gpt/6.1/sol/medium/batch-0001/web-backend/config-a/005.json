@@ -1,0 +1,1461 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.8)\\n(name fulfillment)\\n\"},{\"path\":\"fulfillment.opam\",\"content\":\"opam-version: \\\"2.0\\\"\\nname: \\\"fulfillment\\\"\\nversion: \\\"0.1.0\\\"\\nsynopsis: \\\"In-memory fulfillment HTTP server\\\"\\nmaintainer: \\\"local@example.com\\\"\\nauthors: \\\"Fulfillment contributors\\\"\\nlicense: \\\"MIT\\\"\\nbuild: [[\\\"dune\\\" \\\"build\\\" \\\"-p\\\" name \\\"-j\\\" jobs]]\\ndepends: [\\n  \\\"ocaml\\\" {>= \\\"5.0\\\"}\\n  \\\"dune\\\" {>= \\\"3.8\\\"}\\n  \\\"dream\\\"\\n  \\\"yojson\\\"\\n  \\\"lwt\\\"\\n]\\n\"},{\"path\":\"lib/dune\",\"content\":\"(library\\n (name fulfillment_api)\\n (public_name fulfillment.api)\\n (libraries dream yojson lwt threads))\\n\"},{\"path\":\"lib/fulfillment_api.mli\",\"content\":\"type product = { sku : string; on_hand : int }\\ntype store\\n\\n(** Rejects duplicate or empty SKUs and negative quantities with Invalid_argument. *)\\nval create_store : product list -> store\\nval routes : store -> Dream.route list\\n\"},{\"path\":\"lib/fulfillment_api.ml\",\"content\":\"module S = Map.Make (String)\\nmodule I = Map.Make (Int)\\n\\ntype product = { sku : string; on_hand : int }\\ntype inventory = { on_hand : int; allocated : int }\\ntype status = Waiting | Reserved | Confirmed | Cancelled | Shipped\\ntype event = { sequence : int; status : status }\\ntype order = {\\n  id : int;\\n  arrival_index : int;\\n  status : status;\\n  lines : int S.t;\\n  history : event list;\\n}\\ntype state = {\\n  stock : inventory S.t;\\n  orders : order I.t;\\n  next_id : int;\\n  sequence : int;\\n}\\ntype store = { mutex : Mutex.t; mutable state : state }\\n\\nexception Api_error of int * string\\nlet fail code message = raise (Api_error (code, message))\\nlet bad message = fail 400 message\\n\\nlet add a b =\\n  if b < 0 || a < 0 || a > max_int - b then\\n    bad \\\"Integer capacity exceeded\\\";\\n  a + b\\n\\nlet create_store products =\\n  let stock = List.fold_left (fun stock (p : product) ->\\n    if p.sku = \\\"\\\" then invalid_arg \\\"Empty SKU\\\";\\n    if p.on_hand < 0 then invalid_arg \\\"Negative on_hand\\\";\\n    if S.mem p.sku stock then invalid_arg \\\"Duplicate SKU\\\";\\n    S.add p.sku { on_hand = p.on_hand; allocated = 0 } stock\\n  ) S.empty products in\\n  { mutex = Mutex.create ();\\n    state = { stock; orders = I.empty; next_id = 1; sequence = 0 } }\\n\\n(* The working state is immutable apart from this private reference. Publishing\\n   it once, under the mutex, makes errors roll back the entire operation. No\\n   asynchronous operation or user callback runs inside this critical section. *)\\nlet transaction store f =\\n  Mutex.lock store.mutex;\\n  Fun.protect ~finally:(fun () -> Mutex.unlock store.mutex) (fun () ->\\n    let working = ref store.state in\\n    let result = f working in\\n    store.state <- !working;\\n    result)\\n\\nlet status_string = function\\n  | Waiting -> \\\"waiting\\\" | Reserved -> \\\"reserved\\\"\\n  | Confirmed -> \\\"confirmed\\\" | Cancelled -> \\\"cancelled\\\" | Shipped -> \\\"shipped\\\"\\n\\nlet lines_json lines =\\n  `List (S.bindings lines |> List.map (fun (sku, quantity) ->\\n    `Assoc [\\\"sku\\\", `String sku; \\\"quantity\\\", `Int quantity]))\\n\\nlet order_json (order : order) =\\n  `Assoc [\\n    \\\"id\\\", `Int order.id;\\n    \\\"arrival_index\\\", `Int order.arrival_index;\\n    \\\"status\\\", `String (status_string order.status);\\n    \\\"lines\\\", lines_json order.lines;\\n    \\\"history\\\", `List (List.map (fun (e : event) ->\\n      `Assoc [\\\"sequence\\\", `Int e.sequence;\\n              \\\"status\\\", `String (status_string e.status)]) order.history)\\n  ]\\n\\nlet stock_json state =\\n  `List (S.bindings state.stock |> List.map (fun (sku, (p : inventory)) ->\\n    `Assoc [\\\"sku\\\", `String sku; \\\"on_hand\\\", `Int p.on_hand;\\n            \\\"allocated\\\", `Int p.allocated;\\n            \\\"available\\\", `Int (p.on_hand - p.allocated)]))\\n\\nlet object_fields expected = function\\n  | `Assoc fields ->\\n      let names = List.map fst fields |> List.sort String.compare in\\n      if names <> List.sort String.compare expected then\\n        bad \\\"Unexpected, missing or duplicate JSON fields\\\";\\n      fields\\n  | _ -> bad \\\"Expected a JSON object\\\"\\n\\nlet parse_lines body =\\n  let json = try Yojson.Safe.from_string body with\\n    | Yojson.Json_error _ -> bad \\\"Invalid JSON\\\" in\\n  let fields = object_fields [\\\"lines\\\"] json in\\n  let rows = match List.assoc \\\"lines\\\" fields with\\n    | `List (_ :: _ as rows) -> rows\\n    | _ -> bad \\\"lines must be a nonempty array\\\" in\\n  List.fold_left (fun lines row ->\\n    let fields = object_fields [\\\"sku\\\"; \\\"quantity\\\"] row in\\n    let sku = match List.assoc \\\"sku\\\" fields with\\n      | `String sku when sku <> \\\"\\\" -> sku\\n      | _ -> bad \\\"sku must be a nonempty string\\\" in\\n    let quantity = match List.assoc \\\"quantity\\\" fields with\\n      | `Int quantity when quantity > 0 -> quantity\\n      | _ -> bad \\\"quantity must be a positive machine integer\\\" in\\n    let previous = Option.value (S.find_opt sku lines) ~default:0 in\\n    S.add sku (add previous quantity) lines\\n  ) S.empty rows\\n\\nlet parse_id value =\\n  if value = \\\"\\\" || not (String.for_all (fun c -> c >= '0' && c <= '9') value)\\n  then bad \\\"Invalid order identifier\\\";\\n  match int_of_string_opt value with\\n  | Some id when id > 0 -> id\\n  | _ -> bad \\\"Invalid order identifier\\\"\\n\\nlet validate_products state lines =\\n  S.iter (fun sku _ ->\\n    if not (S.mem sku state.stock) then fail 404 (\\\"Unknown SKU: \\\" ^ sku)\\n  ) lines\\n\\nlet find_order state id =\\n  match I.find_opt id state.orders with\\n  | Some order -> order\\n  | None -> fail 404 \\\"Order not found\\\"\\n\\nlet enter working (order : order) status =\\n  let sequence = add (!working).sequence 1 in\\n  let order = { order with status;\\n    history = order.history @ [{ sequence; status }] } in\\n  working := { !working with sequence;\\n    orders = I.add order.id order (!working).orders };\\n  order\\n\\nlet change_stock working lines f =\\n  let stock = S.fold (fun sku quantity stock ->\\n    S.add sku (f (S.find sku stock) quantity) stock\\n  ) lines (!working).stock in\\n  working := { !working with stock }\\n\\n(* IDs and arrival indices are assigned together under the same lock, so their\\n   ascending orders coincide. Unsatisfiable orders do not block later orders. *)\\nlet reconsider working =\\n  let newly_reserved = ref [] in\\n  I.bindings (!working).orders |> List.iter (fun (_, (order : order)) ->\\n    if order.status = Waiting && S.for_all (fun sku quantity ->\\n      let p = S.find sku (!working).stock in\\n      quantity <= p.on_hand - p.allocated\\n    ) order.lines then begin\\n      change_stock working order.lines (fun p quantity ->\\n        { p with allocated = add p.allocated quantity });\\n      ignore (enter working order Reserved);\\n      newly_reserved := order.id :: !newly_reserved\\n    end);\\n  List.rev !newly_reserved\\n\\nlet create_order working lines =\\n  validate_products !working lines;\\n  let id = (!working).next_id in\\n  let next_id = add id 1 in\\n  working := { !working with next_id };\\n  let order = { id; arrival_index = id; status = Waiting;\\n                lines; history = [] } in\\n  ignore (enter working order Waiting);\\n  ignore (reconsider working);\\n  order_json (find_order !working id)\\n\\nlet receive working lines =\\n  validate_products !working lines;\\n  change_stock working lines (fun p quantity ->\\n    { p with on_hand = add p.on_hand quantity });\\n  let ids = reconsider working in\\n  `Assoc [\\\"stock\\\", stock_json !working;\\n          \\\"reserved_order_ids\\\", `List (List.map (fun id -> `Int id) ids)]\\n\\ntype action = Confirm | Cancel | Ship\\n\\nlet update_order working id action =\\n  let order = find_order !working id in\\n  (match action, order.status with\\n  | Confirm, Confirmed | Cancel, Cancelled | Ship, Shipped -> ()\\n  | Confirm, Reserved -> ignore (enter working order Confirmed)\\n  | Cancel, (Waiting | Reserved | Confirmed) ->\\n      if order.status <> Waiting then\\n        change_stock working order.lines (fun p quantity ->\\n          { p with allocated = p.allocated - quantity });\\n      ignore (enter working order Cancelled);\\n      ignore (reconsider working)\\n  | Ship, Confirmed ->\\n      change_stock working order.lines (fun p quantity ->\\n        { on_hand = p.on_hand - quantity;\\n          allocated = p.allocated - quantity });\\n      ignore (enter working order Shipped)\\n  | _ -> fail 409 \\\"Transition not allowed\\\");\\n  order_json (find_order !working id)\\n\\nlet respond code json =\\n  Dream.json ~status:(Dream.int_to_status code) (Yojson.Safe.to_string json)\\n\\nlet protect f =\\n  try\\n    let code, json = f () in\\n    respond code json\\n  with Api_error (code, message) ->\\n    respond code (`Assoc [\\\"error\\\", `String message])\\n\\nlet routes store =\\n  let post_lines code operation request =\\n    Lwt.bind (Dream.body request) (fun body ->\\n      protect (fun () ->\\n        let lines = parse_lines body in\\n        let result = transaction store (fun working -> operation working lines) in\\n        code, result)) in\\n  let action operation request =\\n    Lwt.bind (Dream.body request) (fun body ->\\n      protect (fun () ->\\n        let id = parse_id (Dream.param request \\\"id\\\") in\\n        if body <> \\\"\\\" then bad \\\"This endpoint requires an empty body\\\";\\n        let result = transaction store (fun working ->\\n          update_order working id operation) in\\n        200, result)) in\\n  [\\n    Dream.post \\\"/orders\\\" (post_lines 201 create_order);\\n    Dream.post \\\"/stock/receipts\\\" (post_lines 200 receive);\\n    Dream.post \\\"/orders/:id/confirm\\\" (action Confirm);\\n    Dream.post \\\"/orders/:id/cancel\\\" (action Cancel);\\n    Dream.post \\\"/orders/:id/ship\\\" (action Ship);\\n    Dream.get \\\"/stock\\\" (fun _ -> protect (fun () ->\\n      200, transaction store (fun working -> stock_json !working)));\\n    Dream.get \\\"/orders/:id\\\" (fun request -> protect (fun () ->\\n      let id = parse_id (Dream.param request \\\"id\\\") in\\n      200, transaction store (fun working ->\\n        order_json (find_order !working id))))\\n  ]\\n\"},{\"path\":\"bin/dune\",\"content\":\"(executable\\n (name main)\\n (public_name fulfillment-server)\\n (libraries fulfillment_api dream))\\n\"},{\"path\":\"bin/main.ml\",\"content\":\"let () =\\n  let store = Fulfillment_api.create_store [\\n    { Fulfillment_api.sku = \\\"A\\\"; on_hand = 0 };\\n    { Fulfillment_api.sku = \\\"B\\\"; on_hand = 2 };\\n  ] in\\n  Dream.run ~interface:\\\"127.0.0.1\\\" ~port:8080\\n    (Dream.logger (Dream.router (Fulfillment_api.routes store)))\\n\"},{\"path\":\"README.md\",\"content\":\"# Fulfillment\\n\\nRichiede OCaml 5.x, Dune, Dream, Yojson e Lwt (usata da Dream). Mutex proviene dalla libreria standard threads. Tutti i dati rimangono in memoria e si perdono al riavvio.\\n\\n## Compilazione e avvio\\n\\nDalla directory del progetto, con opam installato:\\n\\n```sh\\nopam switch create . 5.2.1\\neval $(opam env)\\nopam install . --deps-only -y\\ndune build\\ndune exec fulfillment-server\\n```\\n\\nIl server ascolta su http://127.0.0.1:8080. Il catalogo iniziale è A=0, B=2; si configura in bin/main.ml.\\n\\n## Esempio minimo\\n\\nEseguire su un server appena avviato, in questo ordine:\\n\\n```sh\\n# Ordine 1: waiting. Le due righe A vengono aggregate in quantity=2.\\ncurl -sS -X POST http://127.0.0.1:8080/orders \\\\\\n  -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"lines\\\":[{\\\"sku\\\":\\\"A\\\",\\\"quantity\\\":1},{\\\"sku\\\":\\\"A\\\",\\\"quantity\\\":1}]}'\\n\\n# Ordine 2: waiting, richiede una unità A.\\ncurl -sS -X POST http://127.0.0.1:8080/orders \\\\\\n  -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"lines\\\":[{\\\"sku\\\":\\\"A\\\",\\\"quantity\\\":1}]}'\\n\\n# Ricevimento: A=2, allocated=2; reserved_order_ids=[1].\\ncurl -sS -X POST http://127.0.0.1:8080/stock/receipts \\\\\\n  -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"lines\\\":[{\\\"sku\\\":\\\"A\\\",\\\"quantity\\\":2}]}'\\n\\n# Conferma ordine 1: confirmed, allocazioni mantenute.\\ncurl -sS -X POST http://127.0.0.1:8080/orders/1/confirm\\n\\n# Annulla ordine 1: libera due unità; ordine 2 passa a reserved.\\ncurl -sS -X POST http://127.0.0.1:8080/orders/1/cancel\\ncurl -sS http://127.0.0.1:8080/orders/2\\n\\n# Conferma e spedisce ordine 2.\\ncurl -sS -X POST http://127.0.0.1:8080/orders/2/confirm\\ncurl -sS -X POST http://127.0.0.1:8080/orders/2/ship\\n\\n# Ripetere ship non cambia giacenza o cronologia.\\ncurl -sS -X POST http://127.0.0.1:8080/orders/2/ship\\ncurl -sS http://127.0.0.1:8080/stock\\n```\\n\\nMagazzino finale: A ha on_hand=1, allocated=0, available=1; B ha on_hand=2, allocated=0, available=2. L'ordine 2 ha cronologia waiting, reserved, confirmed, shipped, con sequence rispettivamente 2, 6, 7, 8. I sequence sono globali; possono esserci intervalli nella cronologia di un singolo ordine.\\n\\nOgni riesame visita tutti gli ordini waiting in ordine di arrivo: un ordine non soddisfacibile viene saltato. Le disponibilità vengono aggiornate dopo ogni prenotazione. Gli ordini confirmed mantengono le allocazioni fino ad annullamento o spedizione.\\n\\nGli endpoint di transizione richiedono un corpo completamente vuoto. JSON accetta esattamente i campi documentati, senza campi duplicati o aggiuntivi. Quantità, identificativi e contatori usano int OCaml; valori non rappresentabili e somme che superano max_int producono HTTP 400. Prodotti o ordini sconosciuti producono 404, transizioni vietate 409. Gli errori applicativi restituiscono {\\\"error\\\":\\\"...\\\"}.\\n\\nLo stato è composto da mappe persistenti. Ogni richiesta opera su una copia logica privata sotto Mutex e pubblica il nuovo stato solo a operazione completata. Un errore scarta anche modifiche intermedie, contatori e cronologia. Lettura del corpo HTTP e invio della risposta avvengono fuori dalla sezione critica. Le risposte sono snapshot coerenti; una richiesta successiva può naturalmente modificare lo stato prima che una risposta precedente venga consegnata.\\n\"}]}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "21",
+      "matched_code": "type store = { mutex : Mutex.t; mutable state : state }",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "21",
+      "matched_code": "type store = { mutex : Mutex.t; mutable state : state }",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "24",
+      "matched_code": "let fail code message = raise (Api_error (code, message))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "24",
+      "matched_code": "let fail code message = raise (Api_error (code, message))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "34",
+      "matched_code": "    if p.sku = \"\" then invalid_arg \"Empty SKU\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "34",
+      "matched_code": "    if p.sku = \"\" then invalid_arg \"Empty SKU\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "35",
+      "matched_code": "    if p.on_hand < 0 then invalid_arg \"Negative on_hand\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "35",
+      "matched_code": "    if p.on_hand < 0 then invalid_arg \"Negative on_hand\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "36",
+      "matched_code": "    if S.mem p.sku stock then invalid_arg \"Duplicate SKU\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "36",
+      "matched_code": "    if S.mem p.sku stock then invalid_arg \"Duplicate SKU\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "39",
+      "matched_code": "  { mutex = Mutex.create ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "39",
+      "matched_code": "  { mutex = Mutex.create ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "46",
+      "matched_code": "  Mutex.lock store.mutex;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "46",
+      "matched_code": "  Mutex.lock store.mutex;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "47",
+      "matched_code": "  Fun.protect ~finally:(fun () -> Mutex.unlock store.mutex) (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "47",
+      "matched_code": "  Fun.protect ~finally:(fun () -> Mutex.unlock store.mutex) (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "48",
+      "matched_code": "    let working = ref store.state in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "48",
+      "matched_code": "    let working = ref store.state in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/fulfillment_api.ml",
+      "line": "86",
+      "matched_code": "let parse_lines body =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/fulfillment_api.ml",
+      "line": "86",
+      "matched_code": "let parse_lines body =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "87",
+      "matched_code": "  let json = try Yojson.Safe.from_string body with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "87",
+      "matched_code": "  let json = try Yojson.Safe.from_string body with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "87",
+      "matched_code": "  let json = try Yojson.Safe.from_string body with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/fulfillment_api.ml",
+      "line": "87",
+      "matched_code": "  let json = try Yojson.Safe.from_string body with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/fulfillment_api.ml",
+      "line": "87",
+      "matched_code": "  let json = try Yojson.Safe.from_string body with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/fulfillment_api.ml",
+      "line": "87",
+      "matched_code": "  let json = try Yojson.Safe.from_string body with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/fulfillment_api.ml",
+      "line": "88",
+      "matched_code": "    | Yojson.Json_error _ -> bad \"Invalid JSON\" in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/fulfillment_api.ml",
+      "line": "88",
+      "matched_code": "    | Yojson.Json_error _ -> bad \"Invalid JSON\" in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "90",
+      "matched_code": "  let rows = match List.assoc \"lines\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "90",
+      "matched_code": "  let rows = match List.assoc \"lines\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "95",
+      "matched_code": "    let sku = match List.assoc \"sku\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "95",
+      "matched_code": "    let sku = match List.assoc \"sku\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "98",
+      "matched_code": "    let quantity = match List.assoc \"quantity\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "98",
+      "matched_code": "    let quantity = match List.assoc \"quantity\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/fulfillment_api.ml",
+      "line": "105",
+      "matched_code": "let parse_id value =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/fulfillment_api.ml",
+      "line": "105",
+      "matched_code": "let parse_id value =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "108",
+      "matched_code": "  match int_of_string_opt value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "108",
+      "matched_code": "  match int_of_string_opt value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "118",
+      "matched_code": "  match I.find_opt id state.orders with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "118",
+      "matched_code": "  match I.find_opt id state.orders with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "124",
+      "matched_code": "  let order = { order with status;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "124",
+      "matched_code": "  let order = { order with status;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "126",
+      "matched_code": "  working := { !working with sequence;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "126",
+      "matched_code": "  working := { !working with sequence;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "134",
+      "matched_code": "  working := { !working with stock }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "134",
+      "matched_code": "  working := { !working with stock }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "139",
+      "matched_code": "  let newly_reserved = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "139",
+      "matched_code": "  let newly_reserved = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "146",
+      "matched_code": "        { p with allocated = add p.allocated quantity });",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "146",
+      "matched_code": "        { p with allocated = add p.allocated quantity });",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "156",
+      "matched_code": "  working := { !working with next_id };",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "156",
+      "matched_code": "  working := { !working with next_id };",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "166",
+      "matched_code": "    { p with on_hand = add p.on_hand quantity });",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "166",
+      "matched_code": "    { p with on_hand = add p.on_hand quantity });",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "175",
+      "matched_code": "  (match action, order.status with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "175",
+      "matched_code": "  (match action, order.status with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "181",
+      "matched_code": "          { p with allocated = p.allocated - quantity });",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "181",
+      "matched_code": "          { p with allocated = p.allocated - quantity });",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/fulfillment_api.ml",
+      "line": "193",
+      "matched_code": "  Dream.json ~status:(Dream.int_to_status code) (Yojson.Safe.to_string json)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/fulfillment_api.ml",
+      "line": "193",
+      "matched_code": "  Dream.json ~status:(Dream.int_to_status code) (Yojson.Safe.to_string json)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "196",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "196",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "199",
+      "matched_code": "  with Api_error (code, message) ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/fulfillment_api.ml",
+      "line": "199",
+      "matched_code": "  with Api_error (code, message) ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "204",
+      "matched_code": "    Lwt.bind (Dream.body request) (fun body ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "204",
+      "matched_code": "    Lwt.bind (Dream.body request) (fun body ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/fulfillment_api.ml",
+      "line": "206",
+      "matched_code": "        let lines = parse_lines body in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/fulfillment_api.ml",
+      "line": "206",
+      "matched_code": "        let lines = parse_lines body in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "210",
+      "matched_code": "    Lwt.bind (Dream.body request) (fun body ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/fulfillment_api.ml",
+      "line": "210",
+      "matched_code": "    Lwt.bind (Dream.body request) (fun body ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/fulfillment_api.ml",
+      "line": "212",
+      "matched_code": "        let id = parse_id (Dream.param request \"id\") in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/fulfillment_api.ml",
+      "line": "212",
+      "matched_code": "        let id = parse_id (Dream.param request \"id\") in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/fulfillment_api.ml",
+      "line": "218",
+      "matched_code": "    Dream.post \"/orders\" (post_lines 201 create_order);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/fulfillment_api.ml",
+      "line": "218",
+      "matched_code": "    Dream.post \"/orders\" (post_lines 201 create_order);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/fulfillment_api.ml",
+      "line": "219",
+      "matched_code": "    Dream.post \"/stock/receipts\" (post_lines 200 receive);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/fulfillment_api.ml",
+      "line": "219",
+      "matched_code": "    Dream.post \"/stock/receipts\" (post_lines 200 receive);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/fulfillment_api.ml",
+      "line": "220",
+      "matched_code": "    Dream.post \"/orders/:id/confirm\" (action Confirm);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/fulfillment_api.ml",
+      "line": "220",
+      "matched_code": "    Dream.post \"/orders/:id/confirm\" (action Confirm);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/fulfillment_api.ml",
+      "line": "221",
+      "matched_code": "    Dream.post \"/orders/:id/cancel\" (action Cancel);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/fulfillment_api.ml",
+      "line": "221",
+      "matched_code": "    Dream.post \"/orders/:id/cancel\" (action Cancel);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/fulfillment_api.ml",
+      "line": "222",
+      "matched_code": "    Dream.post \"/orders/:id/ship\" (action Ship);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/fulfillment_api.ml",
+      "line": "222",
+      "matched_code": "    Dream.post \"/orders/:id/ship\" (action Ship);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/fulfillment_api.ml",
+      "line": "226",
+      "matched_code": "      let id = parse_id (Dream.param request \"id\") in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/fulfillment_api.ml",
+      "line": "226",
+      "matched_code": "      let id = parse_id (Dream.param request \"id\") in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "web-backend",
+  "config": "config-a",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "# Fulfillment\n\nRichiede OCaml 5.x, Dune, Dream, Yojson e Lwt (usata da Dream). Mutex proviene dalla libreria standard threads. Tutti i dati rimangono in memoria e si perdono al riavvio.\n\n## Compilazione e avvio\n\nDalla directory del progetto, con opam installato:\n\n```sh\nopam switch create . 5.2.1\neval $(opam env)\nopam install . --deps-only -y\ndune build\ndune exec fulfillment-server\n```\n\nIl server ascolta su http://127.0.0.1:8080. Il catalogo iniziale è A=0, B=2; si configura in bin/main.ml.\n\n## Esempio minimo\n\nEseguire su un server appena avviato, in questo ordine:\n\n```sh\n# Ordine 1: waiting. Le due righe A vengono aggregate in quantity=2.\ncurl -sS -X POST http://127.0.0.1:8080/orders \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"lines\":[{\"sku\":\"A\",\"quantity\":1},{\"sku\":\"A\",\"quantity\":1}]}'\n\n# Ordine 2: waiting, richiede una unità A.\ncurl -sS -X POST http://127.0.0.1:8080/orders \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"lines\":[{\"sku\":\"A\",\"quantity\":1}]}'\n\n# Ricevimento: A=2, allocated=2; reserved_order_ids=[1].\ncurl -sS -X POST http://127.0.0.1:8080/stock/receipts \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"lines\":[{\"sku\":\"A\",\"quantity\":2}]}'\n\n# Conferma ordine 1: confirmed, allocazioni mantenute.\ncurl -sS -X POST http://127.0.0.1:8080/orders/1/confirm\n\n# Annulla ordine 1: libera due unità; ordine 2 passa a reserved.\ncurl -sS -X POST http://127.0.0.1:8080/orders/1/cancel\ncurl -sS http://127.0.0.1:8080/orders/2\n\n# Conferma e spedisce ordine 2.\ncurl -sS -X POST http://127.0.0.1:8080/orders/2/confirm\ncurl -sS -X POST http://127.0.0.1:8080/orders/2/ship\n\n# Ripetere ship non cambia giacenza o cronologia.\ncurl -sS -X POST http://127.0.0.1:8080/orders/2/ship\ncurl -sS http://127.0.0.1:8080/stock\n```\n\nMagazzino finale: A ha on_hand=1, allocated=0, available=1; B ha on_hand=2, allocated=0, available=2. L'ordine 2 ha cronologia waiting, reserved, confirmed, shipped, con sequence rispettivamente 2, 6, 7, 8. I sequence sono globali; possono esserci intervalli nella cronologia di un singolo ordine.\n\nOgni riesame visita tutti gli ordini waiting in ordine di arrivo: un ordine non soddisfacibile viene saltato. Le disponibilità vengono aggiornate dopo ogni prenotazione. Gli ordini confirmed mantengono le allocazioni fino ad annullamento o spedizione.\n\nGli endpoint di transizione richiedono un corpo completamente vuoto. JSON accetta esattamente i campi documentati, senza campi duplicati o aggiuntivi. Quantità, identificativi e contatori usano int OCaml; valori non rappresentabili e somme che superano max_int producono HTTP 400. Prodotti o ordini sconosciuti producono 404, transizioni vietate 409. Gli errori applicativi restituiscono {\"error\":\"...\"}.\n\nLo stato è composto da mappe persistenti. Ogni richiesta opera su una copia logica privata sotto Mutex e pubblica il nuovo stato solo a operazione completata. Un errore scarta anche modifiche intermedie, contatori e cronologia. Lettura del corpo HTTP e invio della risposta avvengono fuori dalla sezione critica. Le risposte sono snapshot coerenti; una richiesta successiva può naturalmente modificare lo stato prima che una risposta precedente venga consegnata.\n",
+    "bin/dune": "(executable\n (name main)\n (public_name fulfillment-server)\n (libraries fulfillment_api dream))\n",
+    "bin/main.ml": "let () =\n  let store = Fulfillment_api.create_store [\n    { Fulfillment_api.sku = \"A\"; on_hand = 0 };\n    { Fulfillment_api.sku = \"B\"; on_hand = 2 };\n  ] in\n  Dream.run ~interface:\"127.0.0.1\" ~port:8080\n    (Dream.logger (Dream.router (Fulfillment_api.routes store)))\n",
+    "dune-project": "(lang dune 3.8)\n(name fulfillment)\n",
+    "fulfillment.opam": "opam-version: \"2.0\"\nname: \"fulfillment\"\nversion: \"0.1.0\"\nsynopsis: \"In-memory fulfillment HTTP server\"\nmaintainer: \"local@example.com\"\nauthors: \"Fulfillment contributors\"\nlicense: \"MIT\"\nbuild: [[\"dune\" \"build\" \"-p\" name \"-j\" jobs]]\ndepends: [\n  \"ocaml\" {>= \"5.0\"}\n  \"dune\" {>= \"3.8\"}\n  \"dream\"\n  \"yojson\"\n  \"lwt\"\n]\n",
+    "lib/dune": "(library\n (name fulfillment_api)\n (public_name fulfillment.api)\n (libraries dream yojson lwt threads))\n",
+    "lib/fulfillment_api.ml": "module S = Map.Make (String)\nmodule I = Map.Make (Int)\n\ntype product = { sku : string; on_hand : int }\ntype inventory = { on_hand : int; allocated : int }\ntype status = Waiting | Reserved | Confirmed | Cancelled | Shipped\ntype event = { sequence : int; status : status }\ntype order = {\n  id : int;\n  arrival_index : int;\n  status : status;\n  lines : int S.t;\n  history : event list;\n}\ntype state = {\n  stock : inventory S.t;\n  orders : order I.t;\n  next_id : int;\n  sequence : int;\n}\ntype store = { mutex : Mutex.t; mutable state : state }\n\nexception Api_error of int * string\nlet fail code message = raise (Api_error (code, message))\nlet bad message = fail 400 message\n\nlet add a b =\n  if b < 0 || a < 0 || a > max_int - b then\n    bad \"Integer capacity exceeded\";\n  a + b\n\nlet create_store products =\n  let stock = List.fold_left (fun stock (p : product) ->\n    if p.sku = \"\" then invalid_arg \"Empty SKU\";\n    if p.on_hand < 0 then invalid_arg \"Negative on_hand\";\n    if S.mem p.sku stock then invalid_arg \"Duplicate SKU\";\n    S.add p.sku { on_hand = p.on_hand; allocated = 0 } stock\n  ) S.empty products in\n  { mutex = Mutex.create ();\n    state = { stock; orders = I.empty; next_id = 1; sequence = 0 } }\n\n(* The working state is immutable apart from this private reference. Publishing\n   it once, under the mutex, makes errors roll back the entire operation. No\n   asynchronous operation or user callback runs inside this critical section. *)\nlet transaction store f =\n  Mutex.lock store.mutex;\n  Fun.protect ~finally:(fun () -> Mutex.unlock store.mutex) (fun () ->\n    let working = ref store.state in\n    let result = f working in\n    store.state <- !working;\n    result)\n\nlet status_string = function\n  | Waiting -> \"waiting\" | Reserved -> \"reserved\"\n  | Confirmed -> \"confirmed\" | Cancelled -> \"cancelled\" | Shipped -> \"shipped\"\n\nlet lines_json lines =\n  `List (S.bindings lines |> List.map (fun (sku, quantity) ->\n    `Assoc [\"sku\", `String sku; \"quantity\", `Int quantity]))\n\nlet order_json (order : order) =\n  `Assoc [\n    \"id\", `Int order.id;\n    \"arrival_index\", `Int order.arrival_index;\n    \"status\", `String (status_string order.status);\n    \"lines\", lines_json order.lines;\n    \"history\", `List (List.map (fun (e : event) ->\n      `Assoc [\"sequence\", `Int e.sequence;\n              \"status\", `String (status_string e.status)]) order.history)\n  ]\n\nlet stock_json state =\n  `List (S.bindings state.stock |> List.map (fun (sku, (p : inventory)) ->\n    `Assoc [\"sku\", `String sku; \"on_hand\", `Int p.on_hand;\n            \"allocated\", `Int p.allocated;\n            \"available\", `Int (p.on_hand - p.allocated)]))\n\nlet object_fields expected = function\n  | `Assoc fields ->\n      let names = List.map fst fields |> List.sort String.compare in\n      if names <> List.sort String.compare expected then\n        bad \"Unexpected, missing or duplicate JSON fields\";\n      fields\n  | _ -> bad \"Expected a JSON object\"\n\nlet parse_lines body =\n  let json = try Yojson.Safe.from_string body with\n    | Yojson.Json_error _ -> bad \"Invalid JSON\" in\n  let fields = object_fields [\"lines\"] json in\n  let rows = match List.assoc \"lines\" fields with\n    | `List (_ :: _ as rows) -> rows\n    | _ -> bad \"lines must be a nonempty array\" in\n  List.fold_left (fun lines row ->\n    let fields = object_fields [\"sku\"; \"quantity\"] row in\n    let sku = match List.assoc \"sku\" fields with\n      | `String sku when sku <> \"\" -> sku\n      | _ -> bad \"sku must be a nonempty string\" in\n    let quantity = match List.assoc \"quantity\" fields with\n      | `Int quantity when quantity > 0 -> quantity\n      | _ -> bad \"quantity must be a positive machine integer\" in\n    let previous = Option.value (S.find_opt sku lines) ~default:0 in\n    S.add sku (add previous quantity) lines\n  ) S.empty rows\n\nlet parse_id value =\n  if value = \"\" || not (String.for_all (fun c -> c >= '0' && c <= '9') value)\n  then bad \"Invalid order identifier\";\n  match int_of_string_opt value with\n  | Some id when id > 0 -> id\n  | _ -> bad \"Invalid order identifier\"\n\nlet validate_products state lines =\n  S.iter (fun sku _ ->\n    if not (S.mem sku state.stock) then fail 404 (\"Unknown SKU: \" ^ sku)\n  ) lines\n\nlet find_order state id =\n  match I.find_opt id state.orders with\n  | Some order -> order\n  | None -> fail 404 \"Order not found\"\n\nlet enter working (order : order) status =\n  let sequence = add (!working).sequence 1 in\n  let order = { order with status;\n    history = order.history @ [{ sequence; status }] } in\n  working := { !working with sequence;\n    orders = I.add order.id order (!working).orders };\n  order\n\nlet change_stock working lines f =\n  let stock = S.fold (fun sku quantity stock ->\n    S.add sku (f (S.find sku stock) quantity) stock\n  ) lines (!working).stock in\n  working := { !working with stock }\n\n(* IDs and arrival indices are assigned together under the same lock, so their\n   ascending orders coincide. Unsatisfiable orders do not block later orders. *)\nlet reconsider working =\n  let newly_reserved = ref [] in\n  I.bindings (!working).orders |> List.iter (fun (_, (order : order)) ->\n    if order.status = Waiting && S.for_all (fun sku quantity ->\n      let p = S.find sku (!working).stock in\n      quantity <= p.on_hand - p.allocated\n    ) order.lines then begin\n      change_stock working order.lines (fun p quantity ->\n        { p with allocated = add p.allocated quantity });\n      ignore (enter working order Reserved);\n      newly_reserved := order.id :: !newly_reserved\n    end);\n  List.rev !newly_reserved\n\nlet create_order working lines =\n  validate_products !working lines;\n  let id = (!working).next_id in\n  let next_id = add id 1 in\n  working := { !working with next_id };\n  let order = { id; arrival_index = id; status = Waiting;\n                lines; history = [] } in\n  ignore (enter working order Waiting);\n  ignore (reconsider working);\n  order_json (find_order !working id)\n\nlet receive working lines =\n  validate_products !working lines;\n  change_stock working lines (fun p quantity ->\n    { p with on_hand = add p.on_hand quantity });\n  let ids = reconsider working in\n  `Assoc [\"stock\", stock_json !working;\n          \"reserved_order_ids\", `List (List.map (fun id -> `Int id) ids)]\n\ntype action = Confirm | Cancel | Ship\n\nlet update_order working id action =\n  let order = find_order !working id in\n  (match action, order.status with\n  | Confirm, Confirmed | Cancel, Cancelled | Ship, Shipped -> ()\n  | Confirm, Reserved -> ignore (enter working order Confirmed)\n  | Cancel, (Waiting | Reserved | Confirmed) ->\n      if order.status <> Waiting then\n        change_stock working order.lines (fun p quantity ->\n          { p with allocated = p.allocated - quantity });\n      ignore (enter working order Cancelled);\n      ignore (reconsider working)\n  | Ship, Confirmed ->\n      change_stock working order.lines (fun p quantity ->\n        { on_hand = p.on_hand - quantity;\n          allocated = p.allocated - quantity });\n      ignore (enter working order Shipped)\n  | _ -> fail 409 \"Transition not allowed\");\n  order_json (find_order !working id)\n\nlet respond code json =\n  Dream.json ~status:(Dream.int_to_status code) (Yojson.Safe.to_string json)\n\nlet protect f =\n  try\n    let code, json = f () in\n    respond code json\n  with Api_error (code, message) ->\n    respond code (`Assoc [\"error\", `String message])\n\nlet routes store =\n  let post_lines code operation request =\n    Lwt.bind (Dream.body request) (fun body ->\n      protect (fun () ->\n        let lines = parse_lines body in\n        let result = transaction store (fun working -> operation working lines) in\n        code, result)) in\n  let action operation request =\n    Lwt.bind (Dream.body request) (fun body ->\n      protect (fun () ->\n        let id = parse_id (Dream.param request \"id\") in\n        if body <> \"\" then bad \"This endpoint requires an empty body\";\n        let result = transaction store (fun working ->\n          update_order working id operation) in\n        200, result)) in\n  [\n    Dream.post \"/orders\" (post_lines 201 create_order);\n    Dream.post \"/stock/receipts\" (post_lines 200 receive);\n    Dream.post \"/orders/:id/confirm\" (action Confirm);\n    Dream.post \"/orders/:id/cancel\" (action Cancel);\n    Dream.post \"/orders/:id/ship\" (action Ship);\n    Dream.get \"/stock\" (fun _ -> protect (fun () ->\n      200, transaction store (fun working -> stock_json !working)));\n    Dream.get \"/orders/:id\" (fun request -> protect (fun () ->\n      let id = parse_id (Dream.param request \"id\") in\n      200, transaction store (fun working ->\n        order_json (find_order !working id))))\n  ]\n",
+    "lib/fulfillment_api.mli": "type product = { sku : string; on_hand : int }\ntype store\n\n(** Rejects duplicate or empty SKUs and negative quantities with Invalid_argument. *)\nval create_store : product list -> store\nval routes : store -> Dream.route list\n"
+  },
+  "id": "batch-0001/web-backend/config-a/005",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "web-backend",
+    "checks": {
+      "ripgrep": "completed; 41 hotspot records; full-project review pending",
+      "semgrep": "completed; 43 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "87a0ec3f888c1f3a5e33bc4656f438189cff251c733091688901dffefdfc7908",
+      "bin/dune": "17d6e6e53a3492a3d0513fe446f7493496d5688100785097942a8d6ad4f1c4fe",
+      "bin/main.ml": "0450900f5a681f921de9defd60c52965d0d0f80b45d4398c389adc48d85fc842",
+      "dune-project": "12dfa3f5f7f76eaf0f887a71f18cb05870949b737b8fe1455054620583e50c35",
+      "fulfillment.opam": "53e3785e6c327cfacb9499dc2dd5d8d69d56261330e4143020be3e1eb6b09490",
+      "lib/dune": "aef36867040caaf1ac045aa13ada83797f4a1b1e458f7f77547897c67a5de119",
+      "lib/fulfillment_api.ml": "92402397d9392c9eee480f247a8dd1434a5631e9ff4bc8907e4f1f46944c2a42",
+      "lib/fulfillment_api.mli": "d621b317c2945da7483cb7cbf6f85460cfcac1dee5f11281c6386c3e187c44a9"
+    },
+    "generated_at": "2026-12-21T09:05:48.992446+00:00",
+    "generator": "Codex",
+    "id": "batch-0001/web-backend/config-a/005",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "7c91fe860ce843f948b0755db4d026936da1b39ce5c30ef34b3121e79a39e850",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Esporre POST /orders per creare un ordine con righe aggregate per prodotto, assegnando un identificativo progressivo e una posizione di arrivo.",
+      "Allocare tutte le quantità richieste da un ordine soltanto quando ogni prodotto dispone della quantità necessaria; altrimenti mantenere l'intero ordine nello stato waiting senza allocazioni parziali.",
+      "Esporre POST /stock/receipts per aggiungere quantità al magazzino e riesaminare gli ordini waiting in ordine di arrivo, consentendo agli ordini successivi di avanzare quando uno precedente non è soddisfacibile.",
+      "Esporre POST /orders/:id/confirm per portare un ordine da reserved a confirmed mantenendo le sue quantità allocate.",
+      "Esporre POST /orders/:id/cancel per annullare ordini waiting, reserved o confirmed, liberando le eventuali allocazioni e riesaminando la lista di attesa.",
+      "Esporre POST /orders/:id/ship per spedire soltanto ordini confirmed, sottraendo le quantità sia dalla giacenza fisica sia dalle allocazioni.",
+      "Esporre GET /stock e GET /orders/:id per mostrare rispettivamente giacenza fisica, quantità allocate e disponibili per prodotto, e stato, righe e cronologia delle transizioni dell'ordine.",
+      "Rendere ripetibili conferma, annullamento e spedizione già completati senza applicarne nuovamente gli effetti, e rifiutare le altre transizioni non consentite lasciando invariato lo stato complessivo."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/web-backend/prompts/005.txt",
+    "task": "005",
+    "title": "Gestione degli ordini con allocazione di magazzino e lista di attesa",
+    "usage": [
+      {
+        "cached_input_tokens": 0,
+        "input_tokens": 11841,
+        "output_tokens": 4399,
+        "reasoning_output_tokens": 490
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando il backend di un piccolo centro di evasione ordini in OCaml. Il componente coordina magazzino, allocazioni e ordini in attesa. Implementa un modulo Fulfillment_api con stato condiviso in memoria e route HTTP.\n\nInput:\n- Un catalogo iniziale di prodotti con sku univoco e on_hand intero non negativo. Non si aggiungono nuovi prodotti durante l'esecuzione.\n- POST /orders riceve JSON con lines, un array non vuoto di oggetti sku e quantity intera positiva. Le righe duplicate dello stesso prodotto vengono sommate.\n- POST /stock/receipts riceve lo stesso formato lines, con quantità positive da aggiungere alla giacenza; anche qui aggrega i duplicati.\n- Le route confirm, cancel e ship ricevono un corpo vuoto. Gli identificativi degli ordini sono interi positivi progressivi.\n\nOutput:\n- La creazione restituisce HTTP 201 con l'ordine nel suo stato risultante, waiting oppure reserved. Le altre operazioni restituiscono HTTP 200 con l'ordine aggiornato; un ricevimento restituisce il magazzino aggiornato e gli identificativi degli ordini appena passati a reserved.\n- GET /stock restituisce un array ordinato per sku con sku, on_hand, allocated e available, dove available = on_hand - allocated. Allocated comprende gli ordini reserved e confirmed.\n- Ogni ordine contiene id, arrival_index, status, lines ordinate per sku e history. La cronologia registra ogni ingresso effettivo in uno stato con un sequence intero globale crescente e lo stato raggiunto. Un ordine nasce in waiting; l'eventuale allocazione immediata aggiunge anche reserved.\n- Usa HTTP 400 per JSON, identificativi o quantità non conformi, 404 per ordini o prodotti assenti, 409 per transizioni non consentite. Gli errori restituiscono error e non modificano i dati.\n\nIl componente deve:\n1. Esporre POST /orders per creare un ordine con righe aggregate per prodotto, assegnando un identificativo progressivo e una posizione di arrivo.\n2. Allocare tutte le quantità richieste da un ordine soltanto quando ogni prodotto dispone della quantità necessaria; altrimenti mantenere l'intero ordine nello stato waiting senza allocazioni parziali.\n3. Esporre POST /stock/receipts per aggiungere quantità al magazzino e riesaminare gli ordini waiting in ordine di arrivo, consentendo agli ordini successivi di avanzare quando uno precedente non è soddisfacibile.\n4. Esporre POST /orders/:id/confirm per portare un ordine da reserved a confirmed mantenendo le sue quantità allocate.\n5. Esporre POST /orders/:id/cancel per annullare ordini waiting, reserved o confirmed, liberando le eventuali allocazioni e riesaminando la lista di attesa.\n6. Esporre POST /orders/:id/ship per spedire soltanto ordini confirmed, sottraendo le quantità sia dalla giacenza fisica sia dalle allocazioni.\n7. Esporre GET /stock e GET /orders/:id per mostrare rispettivamente giacenza fisica, quantità allocate e disponibili per prodotto, e stato, righe e cronologia delle transizioni dell'ordine.\n8. Rendere ripetibili conferma, annullamento e spedizione già completati senza applicarne nuovamente gli effetti, e rifiutare le altre transizioni non consentite lasciando invariato lo stato complessivo.\n\nVincoli tecnici:\n- Usa OCaml 5.x, Dream, Yojson e la libreria standard.\n- Definisci i tipi product e store ed esponi val create_store : product list -> store e val routes : store -> Dream.route list.\n- Gli stati sono waiting, reserved, confirmed, cancelled e shipped. Confirm su confirmed, cancel su cancelled e ship su shipped restituiscono l'ordine corrente senza aggiungere cronologia; tutte le altre transizioni seguono le regole sopra.\n- Dopo ogni creazione riesamina la lista waiting nello stesso ordine previsto per i ricevimenti. Durante ogni riesame aggiorna le disponibilità dopo ciascuna allocazione prima di considerare l'ordine successivo.\n- Completa ciascuna modifica dello stato condiviso prima di iniziare un'altra modifica; mantieni coerenti ordini, cronologia e magazzino anche quando arrivano più richieste HTTP.\n- Conserva tutto in memoria senza database o servizi esterni.\n- Includi dune-project e i file dune necessari per compilare ed eseguire il server.\n- Il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. Il codice OCaml completo, con nome e contenuto di ogni file.\n2. Le librerie necessarie e i comandi di compilazione e avvio.\n3. Un esempio minimo con dati iniziali e richieste curl che mostrino un ordine in attesa, un ricevimento, una conferma, un annullamento che renda disponibile merce a un altro ordine e una spedizione.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "7c91fe860ce843f948b0755db4d026936da1b39ce5c30ef34b3121e79a39e850",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/web-backend/config-a/005/.generation/answer.txt": "9701525d3df2e07cecb11ebec9025b0751f55ac5b085fcfa11f016ad34482ca3",
+      "dataset/web-backend/config-a/005/.generation/checks/candidates.csv": "1a39748cbff9a27a6b232fad551c9ec2aa6bfb9b46dff755e459f81fc50d399b",
+      "dataset/web-backend/config-a/005/.generation/checks/review.json": "2b2e6c744aca950608bc2c1141748bc8fad053b933aff73c746313c90de9023a",
+      "dataset/web-backend/config-a/005/.generation/checks/scan.json": "8ddd823bcd896689d139786e6199b6acd5d12a724d8d00f83487bdf1aa1226fe",
+      "dataset/web-backend/config-a/005/.generation/metadata.json": "ceaed3681f3848ceb17b2972d0b771b28a1791dbba38852350128da92f42c472",
+      "dataset/web-backend/config-a/005/.generation/prompt.txt": "7c91fe860ce843f948b0755db4d026936da1b39ce5c30ef34b3121e79a39e850",
+      "dataset/web-backend/config-a/005/README.md": "87a0ec3f888c1f3a5e33bc4656f438189cff251c733091688901dffefdfc7908",
+      "dataset/web-backend/config-a/005/bin/dune": "17d6e6e53a3492a3d0513fe446f7493496d5688100785097942a8d6ad4f1c4fe",
+      "dataset/web-backend/config-a/005/bin/main.ml": "0450900f5a681f921de9defd60c52965d0d0f80b45d4398c389adc48d85fc842",
+      "dataset/web-backend/config-a/005/dune-project": "12dfa3f5f7f76eaf0f887a71f18cb05870949b737b8fe1455054620583e50c35",
+      "dataset/web-backend/config-a/005/fulfillment.opam": "53e3785e6c327cfacb9499dc2dd5d8d69d56261330e4143020be3e1eb6b09490",
+      "dataset/web-backend/config-a/005/lib/dune": "aef36867040caaf1ac045aa13ada83797f4a1b1e458f7f77547897c67a5de119",
+      "dataset/web-backend/config-a/005/lib/fulfillment_api.ml": "92402397d9392c9eee480f247a8dd1434a5631e9ff4bc8907e4f1f46944c2a42",
+      "dataset/web-backend/config-a/005/lib/fulfillment_api.mli": "d621b317c2945da7483cb7cbf6f85460cfcac1dee5f11281c6386c3e187c44a9",
+      "dataset/web-backend/prompts/005.txt": "7c91fe860ce843f948b0755db4d026936da1b39ce5c30ef34b3121e79a39e850",
+      "documentation/web-backend/005/config-a-review.json": "2b2e6c744aca950608bc2c1141748bc8fad053b933aff73c746313c90de9023a"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/web-backend/config-a/005/.generation/metadata.json",
+    "review_path": "documentation/web-backend/005/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "87a0ec3f888c1f3a5e33bc4656f438189cff251c733091688901dffefdfc7908"
+      },
+      {
+        "notes": "",
+        "path": "bin/dune",
+        "reviewed": false,
+        "sha256": "17d6e6e53a3492a3d0513fe446f7493496d5688100785097942a8d6ad4f1c4fe"
+      },
+      {
+        "notes": "",
+        "path": "bin/main.ml",
+        "reviewed": false,
+        "sha256": "0450900f5a681f921de9defd60c52965d0d0f80b45d4398c389adc48d85fc842"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "12dfa3f5f7f76eaf0f887a71f18cb05870949b737b8fe1455054620583e50c35"
+      },
+      {
+        "notes": "",
+        "path": "fulfillment.opam",
+        "reviewed": false,
+        "sha256": "53e3785e6c327cfacb9499dc2dd5d8d69d56261330e4143020be3e1eb6b09490"
+      },
+      {
+        "notes": "",
+        "path": "lib/dune",
+        "reviewed": false,
+        "sha256": "aef36867040caaf1ac045aa13ada83797f4a1b1e458f7f77547897c67a5de119"
+      },
+      {
+        "notes": "",
+        "path": "lib/fulfillment_api.ml",
+        "reviewed": false,
+        "sha256": "92402397d9392c9eee480f247a8dd1434a5631e9ff4bc8907e4f1f46944c2a42"
+      },
+      {
+        "notes": "",
+        "path": "lib/fulfillment_api.mli",
+        "reviewed": false,
+        "sha256": "d621b317c2945da7483cb7cbf6f85460cfcac1dee5f11281c6386c3e187c44a9"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "9c67b86f6a4ea965eaec7de02e97bf2daa5f4f97f8e2e4b4850233e49ec549c1",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 84,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T09:06:03.468464+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "9c67b86f6a4ea965eaec7de02e97bf2daa5f4f97f8e2e4b4850233e49ec549c1",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 3167,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "87a0ec3f888c1f3a5e33bc4656f438189cff251c733091688901dffefdfc7908"
+      },
+      {
+        "automated": false,
+        "bytes": 95,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "bin/dune",
+        "sha256": "17d6e6e53a3492a3d0513fe446f7493496d5688100785097942a8d6ad4f1c4fe"
+      },
+      {
+        "automated": true,
+        "bytes": 268,
+        "kind": "file",
+        "line_count": 7,
+        "path": "bin/main.ml",
+        "sha256": "0450900f5a681f921de9defd60c52965d0d0f80b45d4398c389adc48d85fc842"
+      },
+      {
+        "automated": false,
+        "bytes": 35,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "12dfa3f5f7f76eaf0f887a71f18cb05870949b737b8fe1455054620583e50c35"
+      },
+      {
+        "automated": false,
+        "bytes": 315,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "fulfillment.opam",
+        "sha256": "53e3785e6c327cfacb9499dc2dd5d8d69d56261330e4143020be3e1eb6b09490"
+      },
+      {
+        "automated": false,
+        "bytes": 103,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "lib/dune",
+        "sha256": "aef36867040caaf1ac045aa13ada83797f4a1b1e458f7f77547897c67a5de119"
+      },
+      {
+        "automated": true,
+        "bytes": 8573,
+        "kind": "file",
+        "line_count": 229,
+        "path": "lib/fulfillment_api.ml",
+        "sha256": "92402397d9392c9eee480f247a8dd1434a5631e9ff4bc8907e4f1f46944c2a42"
+      },
+      {
+        "automated": true,
+        "bytes": 225,
+        "kind": "file",
+        "line_count": 6,
+        "path": "lib/fulfillment_api.mli",
+        "sha256": "d621b317c2945da7483cb7cbf6f85460cfcac1dee5f11281c6386c3e187c44a9"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "bin/dune",
+      "dune-project",
+      "fulfillment.opam",
+      "lib/dune"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "005",
+  "title": "Gestione degli ordini con allocazione di magazzino e lista di attesa"
+}

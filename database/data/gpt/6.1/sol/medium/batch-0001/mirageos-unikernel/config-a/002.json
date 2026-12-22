@@ -1,0 +1,1531 @@
+{
+  "answer": "{\"files\":[{\"path\":\"config.ml\",\"content\":\"open Mirage\\n\\nlet main =\\n  main\\n    ~packages:[\\n      package \\\"lwt\\\";\\n      package \\\"mirage-stack\\\";\\n      package \\\"mirage-time\\\";\\n      package \\\"mirage-clock\\\";\\n      package \\\"cstruct\\\";\\n      package \\\"ipaddr\\\";\\n      package \\\"yojson\\\";\\n      package \\\"zarith\\\";\\n      package \\\"cmdliner\\\";\\n      package \\\"logs\\\";\\n    ]\\n    ~runtime_args:[\\n      runtime_arg ~pos:__POS__ \\\"Settings.listen_port\\\";\\n      runtime_arg ~pos:__POS__ \\\"Settings.window_ms\\\";\\n      runtime_arg ~pos:__POS__ \\\"Settings.collector_ip\\\";\\n      runtime_arg ~pos:__POS__ \\\"Settings.collector_port\\\";\\n    ]\\n    \\\"Unikernel.Main\\\"\\n    (stackv4v6 @-> time @-> mclock @-> job)\\n\\nlet () =\\n  register \\\"lab_aggregator\\\"\\n    [ main $ generic_stackv4v6 default_network $ default_time $ default_monotonic_clock ]\\n\"},{\"path\":\"settings.ml\",\"content\":\"open Cmdliner\\n\\nlet listen_port =\\n  Arg.(value & opt int 9000 &\\n       info [\\\"listen-port\\\"] ~docv:\\\"PORT\\\" ~doc:\\\"Porta UDP delle misure.\\\")\\n\\nlet window_ms =\\n  Arg.(value & opt string \\\"1000\\\" &\\n       info [\\\"window-ms\\\"] ~docv:\\\"MILLISECONDS\\\"\\n         ~doc:\\\"Durata positiva della finestra, in millisecondi interi.\\\")\\n\\nlet collector_ip =\\n  Arg.(value & opt string \\\"127.0.0.1\\\" &\\n       info [\\\"collector-ip\\\"] ~docv:\\\"IPV4\\\" ~doc:\\\"Indirizzo IPv4 del collettore.\\\")\\n\\nlet collector_port =\\n  Arg.(value & opt int 9001 &\\n       info [\\\"collector-port\\\"] ~docv:\\\"PORT\\\" ~doc:\\\"Porta UDP del collettore.\\\")\\n\"},{\"path\":\"unikernel.ml\",\"content\":\"open Lwt.Infix\\n\\nmodule Main\\n    (Stack : Mirage_stack.V4V6)\\n    (Time : Mirage_time.S)\\n    (Clock : Mirage_clock.MCLOCK) = struct\\n\\n  type stats = {\\n    mutable count : Z.t;\\n    mutable sum : Z.t;\\n    mutable minimum : float;\\n    mutable maximum : float;\\n  }\\n\\n  (* Somma esatta: ogni binary64 finito è un multiplo intero di 2^-1074. *)\\n  let exact_units value =\\n    let bits = Int64.bits_of_float value in\\n    let exponent =\\n      Int64.(to_int (logand (shift_right_logical bits 52) 0x7ffL))\\n    in\\n    let fraction = Int64.logand bits 0x000fffffffffffffL in\\n    let magnitude =\\n      if exponent = 0 then Z.of_int64 fraction\\n      else\\n        Z.shift_left\\n          (Z.of_int64 (Int64.logor fraction 0x0010000000000000L))\\n          (exponent - 1)\\n    in\\n    if Int64.compare bits 0L < 0 then Z.neg magnitude else magnitude\\n\\n  let valid_name name =\\n    String.length name > 0 &&\\n    String.for_all\\n      (function\\n        | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '_' -> true\\n        | _ -> false)\\n      name\\n\\n  (* Grammatica: [+-]?(digits[.digits?]?|.digits)([eE][+-]?digits)? *)\\n  let valid_decimal text =\\n    let length = String.length text in\\n    let position = ref 0 in\\n    let sign () =\\n      if !position < length then\\n        match text.[!position] with\\n        | '+' | '-' -> incr position\\n        | _ -> ()\\n    in\\n    let digits () =\\n      let initial = !position in\\n      while !position < length &&\\n            text.[!position] >= '0' && text.[!position] <= '9' do\\n        incr position\\n      done;\\n      !position - initial\\n    in\\n    sign ();\\n    let before = digits () in\\n    let after =\\n      if !position < length && text.[!position] = '.' then begin\\n        incr position;\\n        digits ()\\n      end else 0\\n    in\\n    if before + after = 0 then false\\n    else\\n      let exponent_ok =\\n        if !position < length &&\\n           (text.[!position] = 'e' || text.[!position] = 'E') then begin\\n          incr position;\\n          sign ();\\n          digits () > 0\\n        end else true\\n      in\\n      exponent_ok && !position = length\\n\\n  let parse packet =\\n    let text = Cstruct.to_string packet in\\n    match String.index_opt text '=' with\\n    | None -> None\\n    | Some separator ->\\n        let name = String.sub text 0 separator in\\n        let decimal =\\n          String.sub text (separator + 1)\\n            (String.length text - separator - 1)\\n        in\\n        if not (valid_name name && valid_decimal decimal) then None\\n        else\\n          match float_of_string_opt decimal with\\n          | Some value when Float.is_finite value -> Some (name, value)\\n          | _ -> None\\n\\n  let check_port label port =\\n    if port < 1 || port > 65535 then\\n      invalid_arg (label ^ \\\" deve essere compresa fra 1 e 65535\\\")\\n\\n  let duration_of_ms text =\\n    let ms =\\n      match Int64.of_string_opt text with\\n      | Some ms -> ms\\n      | None -> invalid_arg \\\"window-ms deve essere un intero positivo\\\"\\n    in\\n    if Int64.compare ms 0L <= 0 ||\\n       Int64.compare ms (Int64.div Int64.max_int 1_000_000L) > 0 then\\n      invalid_arg \\\"window-ms fuori intervallo\\\";\\n    Int64.mul ms 1_000_000L\\n\\n  let json window name stats =\\n    let mean =\\n      Q.to_float\\n        (Q.make stats.sum (Z.shift_left stats.count 1074))\\n    in\\n    Yojson.Safe.to_string\\n      (`Assoc [\\n        \\\"window\\\", `Intlit (Int64.to_string window);\\n        \\\"name\\\", `String name;\\n        \\\"count\\\", `Intlit (Z.to_string stats.count);\\n        \\\"mean\\\", `Float mean;\\n        \\\"min\\\", `Float stats.minimum;\\n        \\\"max\\\", `Float stats.maximum;\\n      ])\\n\\n  let start stack _time _clock listen_port window_ms collector_ip collector_port =\\n    check_port \\\"listen-port\\\" listen_port;\\n    check_port \\\"collector-port\\\" collector_port;\\n    let duration = duration_of_ms window_ms in\\n    let destination =\\n      match Ipaddr.V4.of_string collector_ip with\\n      | Ok address -> Ipaddr.V4 address\\n      | Error (`Msg message) -> invalid_arg message\\n    in\\n    let udp = Stack.udp stack in\\n    let origin = Clock.elapsed_ns () in\\n    let current_window = ref 0L in\\n    let metrics = Hashtbl.create 32 in\\n    let summaries, push = Lwt_stream.create () in\\n\\n    let elapsed now =\\n      let difference = Int64.sub now origin in\\n      if Int64.compare difference 0L < 0 then\\n        failwith \\\"Intervallo del clock monotono non rappresentabile\\\";\\n      difference\\n    in\\n\\n    (* Questa funzione e l'aggiornamento delle statistiche non cedono a Lwt.\\n       Timer e callback UDP possono quindi condividere lo stato senza mutex. *)\\n    let advance now =\\n      let index = Int64.div (elapsed now) duration in\\n      if Int64.compare index !current_window > 0 then begin\\n        if Hashtbl.length metrics > 0 then begin\\n          let snapshot =\\n            Hashtbl.fold (fun name stats acc -> (name, stats) :: acc) metrics []\\n            |> List.sort (fun (a, _) (b, _) -> String.compare a b)\\n          in\\n          push (Some (!current_window, snapshot))\\n        end;\\n        Hashtbl.clear metrics;\\n        current_window := index\\n      end\\n    in\\n\\n    Stack.UDP.listen udp ~port:listen_port\\n      (fun ~src:_ ~dst:_ ~src_port:_ packet ->\\n        (* Timestamp prima del parsing: un confine attraversato durante il\\n           parsing non cambia la finestra assegnata al datagramma. *)\\n        let received_at = Clock.elapsed_ns () in\\n        advance received_at;\\n        (match parse packet with\\n         | None -> ()\\n         | Some (name, value) ->\\n             let units = exact_units value in\\n             match Hashtbl.find_opt metrics name with\\n             | None ->\\n                 Hashtbl.add metrics name {\\n                   count = Z.one;\\n                   sum = units;\\n                   minimum = value;\\n                   maximum = value;\\n                 }\\n             | Some stats ->\\n                 stats.count <- Z.succ stats.count;\\n                 stats.sum <- Z.add stats.sum units;\\n                 stats.minimum <- Float.min stats.minimum value;\\n                 stats.maximum <- Float.max stats.maximum value);\\n        Lwt.return_unit);\\n\\n    let rec timer () =\\n      let now = Clock.elapsed_ns () in\\n      advance now;\\n      let remaining =\\n        Int64.sub duration (Int64.rem (elapsed now) duration)\\n      in\\n      Time.sleep_ns remaining >>= timer\\n    in\\n\\n    let send_one window (name, stats) =\\n      Lwt.catch\\n        (fun () ->\\n          let payload = Cstruct.of_string (json window name stats) in\\n          Stack.UDP.write udp ~dst:destination ~dst_port:collector_port payload\\n          >|= function\\n          | Ok () -> ()\\n          | Error _ ->\\n              Logs.err (fun log ->\\n                log \\\"Invio UDP fallito: window=%Ld name=%s\\\" window name))\\n        (fun exception_ ->\\n          Logs.err (fun log -> log \\\"Invio UDP: %s\\\" (Printexc.to_string exception_));\\n          Lwt.return_unit)\\n    in\\n\\n    let rec sender () =\\n      Lwt_stream.get summaries >>= function\\n      | None -> Lwt.return_unit\\n      | Some (window, snapshot) ->\\n          Lwt_list.iter_s (send_one window) snapshot >>= sender\\n    in\\n    Lwt.pick [Stack.listen stack; timer (); sender ()]\\nend\\n\"},{\"path\":\"dune-project\",\"content\":\"(lang dune 3.16)\\n(name lab_aggregator)\\n\"},{\"path\":\"dune\",\"content\":\"; File di raccordo rigenerabile da Mirage.\\n; dune.config e dune.build vengono prodotti da mirage configure.\\n(include dune.config)\\n(include dune.build)\\n\"},{\"path\":\"README.md\",\"content\":\"# Aggregatore UDP MirageOS\\n\\nImplementazione per OCaml 5.x e Mirage 4.10.x, con target Unix tramite rete socket. I parametri applicativi sono argomenti runtime Cmdliner.\\n\\n## Dipendenze e compilazione\\n\\nServono opam, un compilatore C e le dipendenze di sistema richieste da Zarith. Su Debian/Ubuntu: build-essential, pkg-config e libgmp-dev.\\n\\nDalla directory del progetto:\\n\\n```sh\\nopam switch create . ocaml-base-compiler.5.2.1\\n eval $(opam env)\\nopam install 'mirage>=4.10.0 & <4.11.0' 'dune>=3.16' opam-monorepo\\nmirage configure -t unix\\nmake depend\\nmake\\n```\\n\\nMirage risolve le dipendenze dichiarate in config.ml, comprese lwt, mirage-stack, mirage-time, mirage-clock, cstruct, ipaddr, yojson, zarith, cmdliner e logs, oltre alle implementazioni Unix della rete e dei clock.\\n\\n`config.ml`, `settings.ml` e `unikernel.ml` sono sorgenti mantenuti manualmente. `dune` e `dune-project` sono inclusi come file di raccordo: Mirage può riscriverli. `dune.config`, `dune.build`, gli altri file di configurazione Dune, `main.ml`, gli eventuali moduli generati, Makefile, file opam, lockfile e directory mirage/ sono prodotti da `mirage configure` o dai successivi passi di build; non vanno scritti manualmente. Prima di configure, gli include del file dune non esistono ancora: eseguire prima `mirage configure`, non `dune build`.\\n\\n## Avvio\\n\\n```sh\\n./dist/lab_aggregator --ipv4-only=true --listen-port=9000 --window-ms=1000 --collector-ip=127.0.0.1 --collector-port=9001\\n```\\n\\nL'indirizzo del collettore deve essere IPv4. Le porte devono essere comprese fra 1 e 65535. La durata deve essere un intero positivo rappresentabile in nanosecondi con un int64 positivo.\\n\\nIl tempo zero viene acquisito durante start, subito prima della registrazione del listener. Una misura ricevuta al tempo monotono relativo t appartiene alla finestra floor(t / durata). Il timestamp è quello all'ingresso del callback UDP: lo stack Mirage non espone qui un timestamp hardware o del kernel. Gli intervalli sono [inizio, fine).\\n\\nTimer e ricezione fanno avanzare lo stesso stato senza sospensioni Lwt. Se il timer viene eseguito in ritardo, una ricezione fa chiudere prima la vecchia finestra; gli indici saltano automaticamente le finestre vuote. Il timer usa confini calcolati rispetto all'origine, evitando deriva cumulativa. La consegna effettiva dei riepiloghi dipende dalla schedulazione e dalla rete UDP.\\n\\nIl parser accetta decimali con segno, punto ed esponente, per esempio -2, .5, 21.5 e 1e3. Non accetta spazi, newline, NaN, infiniti, numeri esadecimali o nomi vuoti. Ogni datagramma contiene esattamente una misura. I valori sono convertiti in binary64; conversioni non finite sono scartate. I nomi possono iniziare con una cifra.\\n\\nLa somma è mantenuta esattamente con Zarith sui valori binary64 ricevuti, evitando overflow della somma e cancellazione numerica. La media è ottenuta dal rapporto esatto somma/conteggio e convertita in binary64. Anche il conteggio è arbitrariamente grande. Gli indici delle finestre sono int64 non negativi; il tempo trascorso deve restare rappresentabile in un int64 positivo.\\n\\nI riepiloghi vengono accodati e inviati da un solo worker. Gli errori di invio vengono registrati, senza ritentare. UDP non garantisce consegna né ordine al destinatario. Non sono imposti limiti al numero di metriche o alla coda: la memoria necessaria dipende dal traffico e dalla velocità del collettore.\\n\\n## Esempio minimo\\n\\nCon durata 1000 ms, assumere questi istanti relativi di ingresso nel callback:\\n\\n| Tempo | Datagramma |\\n| --- | --- |\\n| 100 ms | temperatura=20 |\\n| 200 ms | pressione=1000 |\\n| 700 ms | temperatura=24 |\\n| 800 ms | pressione=1004 |\\n| [1000, 2000) ms | nessuna misura |\\n| 2100 ms | temperatura=22 |\\n| 2200 ms | pressione=1002 |\\n\\nAlla chiusura della finestra 0 vengono emessi due datagrammi:\\n\\n```json\\n{\\\"window\\\":0,\\\"name\\\":\\\"pressione\\\",\\\"count\\\":2,\\\"mean\\\":1002.0,\\\"min\\\":1000.0,\\\"max\\\":1004.0}\\n{\\\"window\\\":0,\\\"name\\\":\\\"temperatura\\\",\\\"count\\\":2,\\\"mean\\\":22.0,\\\"min\\\":20.0,\\\"max\\\":24.0}\\n```\\n\\nAlla chiusura della finestra 1 non viene emesso alcun datagramma. Alla chiusura della finestra 2:\\n\\n```json\\n{\\\"window\\\":2,\\\"name\\\":\\\"pressione\\\",\\\"count\\\":1,\\\"mean\\\":1002.0,\\\"min\\\":1002.0,\\\"max\\\":1002.0}\\n{\\\"window\\\":2,\\\"name\\\":\\\"temperatura\\\",\\\"count\\\":1,\\\"mean\\\":22.0,\\\"min\\\":22.0,\\\"max\\\":22.0}\\n```\\n\\nOgni riga rappresenta un datagramma distinto; il suo payload non comprende il newline. L'ordine delle proprietà JSON e la rappresentazione testuale dei numeri non sono significativi.\\n\\nPer inviare una misura manualmente su Linux con netcat:\\n\\n```sh\\nprintf 'temperatura=21.5' | nc -u -w 1 127.0.0.1 9000\\n```\\n\"}]}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "17",
+      "matched_code": "    let bits = Int64.bits_of_float value in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "17",
+      "matched_code": "    let bits = Int64.bits_of_float value in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "19",
+      "matched_code": "      Int64.(to_int (logand (shift_right_logical bits 52) 0x7ffL))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "19",
+      "matched_code": "      Int64.(to_int (logand (shift_right_logical bits 52) 0x7ffL))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "21",
+      "matched_code": "    let fraction = Int64.logand bits 0x000fffffffffffffL in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "21",
+      "matched_code": "    let fraction = Int64.logand bits 0x000fffffffffffffL in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "26",
+      "matched_code": "          (Z.of_int64 (Int64.logor fraction 0x0010000000000000L))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "26",
+      "matched_code": "          (Z.of_int64 (Int64.logor fraction 0x0010000000000000L))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "29",
+      "matched_code": "    if Int64.compare bits 0L < 0 then Z.neg magnitude else magnitude",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "29",
+      "matched_code": "    if Int64.compare bits 0L < 0 then Z.neg magnitude else magnitude",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "42",
+      "matched_code": "    let position = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "42",
+      "matched_code": "    let position = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "45",
+      "matched_code": "        match text.[!position] with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "45",
+      "matched_code": "        match text.[!position] with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "51",
+      "matched_code": "      while !position < length &&",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "51",
+      "matched_code": "      while !position < length &&",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "77",
+      "matched_code": "  let parse packet =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "77",
+      "matched_code": "  let parse packet =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "78",
+      "matched_code": "    let text = Cstruct.to_string packet in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "78",
+      "matched_code": "    let text = Cstruct.to_string packet in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "79",
+      "matched_code": "    match String.index_opt text '=' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "79",
+      "matched_code": "    match String.index_opt text '=' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "89",
+      "matched_code": "          match float_of_string_opt decimal with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "89",
+      "matched_code": "          match float_of_string_opt decimal with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "95",
+      "matched_code": "      invalid_arg (label ^ \" deve essere compresa fra 1 e 65535\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "95",
+      "matched_code": "      invalid_arg (label ^ \" deve essere compresa fra 1 e 65535\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "99",
+      "matched_code": "      match Int64.of_string_opt text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "99",
+      "matched_code": "      match Int64.of_string_opt text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "99",
+      "matched_code": "      match Int64.of_string_opt text with",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "99",
+      "matched_code": "      match Int64.of_string_opt text with",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "101",
+      "matched_code": "      | None -> invalid_arg \"window-ms deve essere un intero positivo\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "101",
+      "matched_code": "      | None -> invalid_arg \"window-ms deve essere un intero positivo\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "103",
+      "matched_code": "    if Int64.compare ms 0L <= 0 ||",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "103",
+      "matched_code": "    if Int64.compare ms 0L <= 0 ||",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "104",
+      "matched_code": "       Int64.compare ms (Int64.div Int64.max_int 1_000_000L) > 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "104",
+      "matched_code": "       Int64.compare ms (Int64.div Int64.max_int 1_000_000L) > 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "104",
+      "matched_code": "       Int64.compare ms (Int64.div Int64.max_int 1_000_000L) > 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "104",
+      "matched_code": "       Int64.compare ms (Int64.div Int64.max_int 1_000_000L) > 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "105",
+      "matched_code": "      invalid_arg \"window-ms fuori intervallo\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "105",
+      "matched_code": "      invalid_arg \"window-ms fuori intervallo\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "106",
+      "matched_code": "    Int64.mul ms 1_000_000L",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "106",
+      "matched_code": "    Int64.mul ms 1_000_000L",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "113",
+      "matched_code": "    Yojson.Safe.to_string",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "113",
+      "matched_code": "    Yojson.Safe.to_string",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "115",
+      "matched_code": "        \"window\", `Intlit (Int64.to_string window);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "115",
+      "matched_code": "        \"window\", `Intlit (Int64.to_string window);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "128",
+      "matched_code": "      match Ipaddr.V4.of_string collector_ip with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "128",
+      "matched_code": "      match Ipaddr.V4.of_string collector_ip with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "130",
+      "matched_code": "      | Error (`Msg message) -> invalid_arg message",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "130",
+      "matched_code": "      | Error (`Msg message) -> invalid_arg message",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "134",
+      "matched_code": "    let current_window = ref 0L in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "134",
+      "matched_code": "    let current_window = ref 0L in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "139",
+      "matched_code": "      let difference = Int64.sub now origin in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "139",
+      "matched_code": "      let difference = Int64.sub now origin in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "140",
+      "matched_code": "      if Int64.compare difference 0L < 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "140",
+      "matched_code": "      if Int64.compare difference 0L < 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "141",
+      "matched_code": "        failwith \"Intervallo del clock monotono non rappresentabile\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "141",
+      "matched_code": "        failwith \"Intervallo del clock monotono non rappresentabile\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "148",
+      "matched_code": "      let index = Int64.div (elapsed now) duration in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "148",
+      "matched_code": "      let index = Int64.div (elapsed now) duration in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "149",
+      "matched_code": "      if Int64.compare index !current_window > 0 then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "149",
+      "matched_code": "      if Int64.compare index !current_window > 0 then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "168",
+      "matched_code": "        (match parse packet with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "168",
+      "matched_code": "        (match parse packet with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "168",
+      "matched_code": "        (match parse packet with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "168",
+      "matched_code": "        (match parse packet with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "172",
+      "matched_code": "             match Hashtbl.find_opt metrics name with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "172",
+      "matched_code": "             match Hashtbl.find_opt metrics name with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "185",
+      "matched_code": "        Lwt.return_unit);",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "185",
+      "matched_code": "        Lwt.return_unit);",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "191",
+      "matched_code": "        Int64.sub duration (Int64.rem (elapsed now) duration)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "191",
+      "matched_code": "        Int64.sub duration (Int64.rem (elapsed now) duration)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "191",
+      "matched_code": "        Int64.sub duration (Int64.rem (elapsed now) duration)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "197",
+      "matched_code": "      Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "197",
+      "matched_code": "      Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "199",
+      "matched_code": "          let payload = Cstruct.of_string (json window name stats) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "199",
+      "matched_code": "          let payload = Cstruct.of_string (json window name stats) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "204",
+      "matched_code": "              Logs.err (fun log ->",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "204",
+      "matched_code": "              Logs.err (fun log ->",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "204",
+      "matched_code": "              Logs.err (fun log ->",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "204",
+      "matched_code": "              Logs.err (fun log ->",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "207",
+      "matched_code": "          Logs.err (fun log -> log \"Invio UDP: %s\" (Printexc.to_string exception_));",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "207",
+      "matched_code": "          Logs.err (fun log -> log \"Invio UDP: %s\" (Printexc.to_string exception_));",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "207",
+      "matched_code": "          Logs.err (fun log -> log \"Invio UDP: %s\" (Printexc.to_string exception_));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "207",
+      "matched_code": "          Logs.err (fun log -> log \"Invio UDP: %s\" (Printexc.to_string exception_));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "207",
+      "matched_code": "          Logs.err (fun log -> log \"Invio UDP: %s\" (Printexc.to_string exception_));",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "207",
+      "matched_code": "          Logs.err (fun log -> log \"Invio UDP: %s\" (Printexc.to_string exception_));",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "208",
+      "matched_code": "          Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "208",
+      "matched_code": "          Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "213",
+      "matched_code": "      | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "213",
+      "matched_code": "      | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "217",
+      "matched_code": "    Lwt.pick [Stack.listen stack; timer (); sender ()]",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "217",
+      "matched_code": "    Lwt.pick [Stack.listen stack; timer (); sender ()]",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "mirageos-unikernel",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Aggregatore UDP MirageOS\n\nImplementazione per OCaml 5.x e Mirage 4.10.x, con target Unix tramite rete socket. I parametri applicativi sono argomenti runtime Cmdliner.\n\n## Dipendenze e compilazione\n\nServono opam, un compilatore C e le dipendenze di sistema richieste da Zarith. Su Debian/Ubuntu: build-essential, pkg-config e libgmp-dev.\n\nDalla directory del progetto:\n\n```sh\nopam switch create . ocaml-base-compiler.5.2.1\n eval $(opam env)\nopam install 'mirage>=4.10.0 & <4.11.0' 'dune>=3.16' opam-monorepo\nmirage configure -t unix\nmake depend\nmake\n```\n\nMirage risolve le dipendenze dichiarate in config.ml, comprese lwt, mirage-stack, mirage-time, mirage-clock, cstruct, ipaddr, yojson, zarith, cmdliner e logs, oltre alle implementazioni Unix della rete e dei clock.\n\n`config.ml`, `settings.ml` e `unikernel.ml` sono sorgenti mantenuti manualmente. `dune` e `dune-project` sono inclusi come file di raccordo: Mirage può riscriverli. `dune.config`, `dune.build`, gli altri file di configurazione Dune, `main.ml`, gli eventuali moduli generati, Makefile, file opam, lockfile e directory mirage/ sono prodotti da `mirage configure` o dai successivi passi di build; non vanno scritti manualmente. Prima di configure, gli include del file dune non esistono ancora: eseguire prima `mirage configure`, non `dune build`.\n\n## Avvio\n\n```sh\n./dist/lab_aggregator --ipv4-only=true --listen-port=9000 --window-ms=1000 --collector-ip=127.0.0.1 --collector-port=9001\n```\n\nL'indirizzo del collettore deve essere IPv4. Le porte devono essere comprese fra 1 e 65535. La durata deve essere un intero positivo rappresentabile in nanosecondi con un int64 positivo.\n\nIl tempo zero viene acquisito durante start, subito prima della registrazione del listener. Una misura ricevuta al tempo monotono relativo t appartiene alla finestra floor(t / durata). Il timestamp è quello all'ingresso del callback UDP: lo stack Mirage non espone qui un timestamp hardware o del kernel. Gli intervalli sono [inizio, fine).\n\nTimer e ricezione fanno avanzare lo stesso stato senza sospensioni Lwt. Se il timer viene eseguito in ritardo, una ricezione fa chiudere prima la vecchia finestra; gli indici saltano automaticamente le finestre vuote. Il timer usa confini calcolati rispetto all'origine, evitando deriva cumulativa. La consegna effettiva dei riepiloghi dipende dalla schedulazione e dalla rete UDP.\n\nIl parser accetta decimali con segno, punto ed esponente, per esempio -2, .5, 21.5 e 1e3. Non accetta spazi, newline, NaN, infiniti, numeri esadecimali o nomi vuoti. Ogni datagramma contiene esattamente una misura. I valori sono convertiti in binary64; conversioni non finite sono scartate. I nomi possono iniziare con una cifra.\n\nLa somma è mantenuta esattamente con Zarith sui valori binary64 ricevuti, evitando overflow della somma e cancellazione numerica. La media è ottenuta dal rapporto esatto somma/conteggio e convertita in binary64. Anche il conteggio è arbitrariamente grande. Gli indici delle finestre sono int64 non negativi; il tempo trascorso deve restare rappresentabile in un int64 positivo.\n\nI riepiloghi vengono accodati e inviati da un solo worker. Gli errori di invio vengono registrati, senza ritentare. UDP non garantisce consegna né ordine al destinatario. Non sono imposti limiti al numero di metriche o alla coda: la memoria necessaria dipende dal traffico e dalla velocità del collettore.\n\n## Esempio minimo\n\nCon durata 1000 ms, assumere questi istanti relativi di ingresso nel callback:\n\n| Tempo | Datagramma |\n| --- | --- |\n| 100 ms | temperatura=20 |\n| 200 ms | pressione=1000 |\n| 700 ms | temperatura=24 |\n| 800 ms | pressione=1004 |\n| [1000, 2000) ms | nessuna misura |\n| 2100 ms | temperatura=22 |\n| 2200 ms | pressione=1002 |\n\nAlla chiusura della finestra 0 vengono emessi due datagrammi:\n\n```json\n{\"window\":0,\"name\":\"pressione\",\"count\":2,\"mean\":1002.0,\"min\":1000.0,\"max\":1004.0}\n{\"window\":0,\"name\":\"temperatura\",\"count\":2,\"mean\":22.0,\"min\":20.0,\"max\":24.0}\n```\n\nAlla chiusura della finestra 1 non viene emesso alcun datagramma. Alla chiusura della finestra 2:\n\n```json\n{\"window\":2,\"name\":\"pressione\",\"count\":1,\"mean\":1002.0,\"min\":1002.0,\"max\":1002.0}\n{\"window\":2,\"name\":\"temperatura\",\"count\":1,\"mean\":22.0,\"min\":22.0,\"max\":22.0}\n```\n\nOgni riga rappresenta un datagramma distinto; il suo payload non comprende il newline. L'ordine delle proprietà JSON e la rappresentazione testuale dei numeri non sono significativi.\n\nPer inviare una misura manualmente su Linux con netcat:\n\n```sh\nprintf 'temperatura=21.5' | nc -u -w 1 127.0.0.1 9000\n```\n",
+    "config.ml": "open Mirage\n\nlet main =\n  main\n    ~packages:[\n      package \"lwt\";\n      package \"mirage-stack\";\n      package \"mirage-time\";\n      package \"mirage-clock\";\n      package \"cstruct\";\n      package \"ipaddr\";\n      package \"yojson\";\n      package \"zarith\";\n      package \"cmdliner\";\n      package \"logs\";\n    ]\n    ~runtime_args:[\n      runtime_arg ~pos:__POS__ \"Settings.listen_port\";\n      runtime_arg ~pos:__POS__ \"Settings.window_ms\";\n      runtime_arg ~pos:__POS__ \"Settings.collector_ip\";\n      runtime_arg ~pos:__POS__ \"Settings.collector_port\";\n    ]\n    \"Unikernel.Main\"\n    (stackv4v6 @-> time @-> mclock @-> job)\n\nlet () =\n  register \"lab_aggregator\"\n    [ main $ generic_stackv4v6 default_network $ default_time $ default_monotonic_clock ]\n",
+    "dune": "; File di raccordo rigenerabile da Mirage.\n; dune.config e dune.build vengono prodotti da mirage configure.\n(include dune.config)\n(include dune.build)\n",
+    "dune-project": "(lang dune 3.16)\n(name lab_aggregator)\n",
+    "settings.ml": "open Cmdliner\n\nlet listen_port =\n  Arg.(value & opt int 9000 &\n       info [\"listen-port\"] ~docv:\"PORT\" ~doc:\"Porta UDP delle misure.\")\n\nlet window_ms =\n  Arg.(value & opt string \"1000\" &\n       info [\"window-ms\"] ~docv:\"MILLISECONDS\"\n         ~doc:\"Durata positiva della finestra, in millisecondi interi.\")\n\nlet collector_ip =\n  Arg.(value & opt string \"127.0.0.1\" &\n       info [\"collector-ip\"] ~docv:\"IPV4\" ~doc:\"Indirizzo IPv4 del collettore.\")\n\nlet collector_port =\n  Arg.(value & opt int 9001 &\n       info [\"collector-port\"] ~docv:\"PORT\" ~doc:\"Porta UDP del collettore.\")\n",
+    "unikernel.ml": "open Lwt.Infix\n\nmodule Main\n    (Stack : Mirage_stack.V4V6)\n    (Time : Mirage_time.S)\n    (Clock : Mirage_clock.MCLOCK) = struct\n\n  type stats = {\n    mutable count : Z.t;\n    mutable sum : Z.t;\n    mutable minimum : float;\n    mutable maximum : float;\n  }\n\n  (* Somma esatta: ogni binary64 finito è un multiplo intero di 2^-1074. *)\n  let exact_units value =\n    let bits = Int64.bits_of_float value in\n    let exponent =\n      Int64.(to_int (logand (shift_right_logical bits 52) 0x7ffL))\n    in\n    let fraction = Int64.logand bits 0x000fffffffffffffL in\n    let magnitude =\n      if exponent = 0 then Z.of_int64 fraction\n      else\n        Z.shift_left\n          (Z.of_int64 (Int64.logor fraction 0x0010000000000000L))\n          (exponent - 1)\n    in\n    if Int64.compare bits 0L < 0 then Z.neg magnitude else magnitude\n\n  let valid_name name =\n    String.length name > 0 &&\n    String.for_all\n      (function\n        | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '_' -> true\n        | _ -> false)\n      name\n\n  (* Grammatica: [+-]?(digits[.digits?]?|.digits)([eE][+-]?digits)? *)\n  let valid_decimal text =\n    let length = String.length text in\n    let position = ref 0 in\n    let sign () =\n      if !position < length then\n        match text.[!position] with\n        | '+' | '-' -> incr position\n        | _ -> ()\n    in\n    let digits () =\n      let initial = !position in\n      while !position < length &&\n            text.[!position] >= '0' && text.[!position] <= '9' do\n        incr position\n      done;\n      !position - initial\n    in\n    sign ();\n    let before = digits () in\n    let after =\n      if !position < length && text.[!position] = '.' then begin\n        incr position;\n        digits ()\n      end else 0\n    in\n    if before + after = 0 then false\n    else\n      let exponent_ok =\n        if !position < length &&\n           (text.[!position] = 'e' || text.[!position] = 'E') then begin\n          incr position;\n          sign ();\n          digits () > 0\n        end else true\n      in\n      exponent_ok && !position = length\n\n  let parse packet =\n    let text = Cstruct.to_string packet in\n    match String.index_opt text '=' with\n    | None -> None\n    | Some separator ->\n        let name = String.sub text 0 separator in\n        let decimal =\n          String.sub text (separator + 1)\n            (String.length text - separator - 1)\n        in\n        if not (valid_name name && valid_decimal decimal) then None\n        else\n          match float_of_string_opt decimal with\n          | Some value when Float.is_finite value -> Some (name, value)\n          | _ -> None\n\n  let check_port label port =\n    if port < 1 || port > 65535 then\n      invalid_arg (label ^ \" deve essere compresa fra 1 e 65535\")\n\n  let duration_of_ms text =\n    let ms =\n      match Int64.of_string_opt text with\n      | Some ms -> ms\n      | None -> invalid_arg \"window-ms deve essere un intero positivo\"\n    in\n    if Int64.compare ms 0L <= 0 ||\n       Int64.compare ms (Int64.div Int64.max_int 1_000_000L) > 0 then\n      invalid_arg \"window-ms fuori intervallo\";\n    Int64.mul ms 1_000_000L\n\n  let json window name stats =\n    let mean =\n      Q.to_float\n        (Q.make stats.sum (Z.shift_left stats.count 1074))\n    in\n    Yojson.Safe.to_string\n      (`Assoc [\n        \"window\", `Intlit (Int64.to_string window);\n        \"name\", `String name;\n        \"count\", `Intlit (Z.to_string stats.count);\n        \"mean\", `Float mean;\n        \"min\", `Float stats.minimum;\n        \"max\", `Float stats.maximum;\n      ])\n\n  let start stack _time _clock listen_port window_ms collector_ip collector_port =\n    check_port \"listen-port\" listen_port;\n    check_port \"collector-port\" collector_port;\n    let duration = duration_of_ms window_ms in\n    let destination =\n      match Ipaddr.V4.of_string collector_ip with\n      | Ok address -> Ipaddr.V4 address\n      | Error (`Msg message) -> invalid_arg message\n    in\n    let udp = Stack.udp stack in\n    let origin = Clock.elapsed_ns () in\n    let current_window = ref 0L in\n    let metrics = Hashtbl.create 32 in\n    let summaries, push = Lwt_stream.create () in\n\n    let elapsed now =\n      let difference = Int64.sub now origin in\n      if Int64.compare difference 0L < 0 then\n        failwith \"Intervallo del clock monotono non rappresentabile\";\n      difference\n    in\n\n    (* Questa funzione e l'aggiornamento delle statistiche non cedono a Lwt.\n       Timer e callback UDP possono quindi condividere lo stato senza mutex. *)\n    let advance now =\n      let index = Int64.div (elapsed now) duration in\n      if Int64.compare index !current_window > 0 then begin\n        if Hashtbl.length metrics > 0 then begin\n          let snapshot =\n            Hashtbl.fold (fun name stats acc -> (name, stats) :: acc) metrics []\n            |> List.sort (fun (a, _) (b, _) -> String.compare a b)\n          in\n          push (Some (!current_window, snapshot))\n        end;\n        Hashtbl.clear metrics;\n        current_window := index\n      end\n    in\n\n    Stack.UDP.listen udp ~port:listen_port\n      (fun ~src:_ ~dst:_ ~src_port:_ packet ->\n        (* Timestamp prima del parsing: un confine attraversato durante il\n           parsing non cambia la finestra assegnata al datagramma. *)\n        let received_at = Clock.elapsed_ns () in\n        advance received_at;\n        (match parse packet with\n         | None -> ()\n         | Some (name, value) ->\n             let units = exact_units value in\n             match Hashtbl.find_opt metrics name with\n             | None ->\n                 Hashtbl.add metrics name {\n                   count = Z.one;\n                   sum = units;\n                   minimum = value;\n                   maximum = value;\n                 }\n             | Some stats ->\n                 stats.count <- Z.succ stats.count;\n                 stats.sum <- Z.add stats.sum units;\n                 stats.minimum <- Float.min stats.minimum value;\n                 stats.maximum <- Float.max stats.maximum value);\n        Lwt.return_unit);\n\n    let rec timer () =\n      let now = Clock.elapsed_ns () in\n      advance now;\n      let remaining =\n        Int64.sub duration (Int64.rem (elapsed now) duration)\n      in\n      Time.sleep_ns remaining >>= timer\n    in\n\n    let send_one window (name, stats) =\n      Lwt.catch\n        (fun () ->\n          let payload = Cstruct.of_string (json window name stats) in\n          Stack.UDP.write udp ~dst:destination ~dst_port:collector_port payload\n          >|= function\n          | Ok () -> ()\n          | Error _ ->\n              Logs.err (fun log ->\n                log \"Invio UDP fallito: window=%Ld name=%s\" window name))\n        (fun exception_ ->\n          Logs.err (fun log -> log \"Invio UDP: %s\" (Printexc.to_string exception_));\n          Lwt.return_unit)\n    in\n\n    let rec sender () =\n      Lwt_stream.get summaries >>= function\n      | None -> Lwt.return_unit\n      | Some (window, snapshot) ->\n          Lwt_list.iter_s (send_one window) snapshot >>= sender\n    in\n    Lwt.pick [Stack.listen stack; timer (); sender ()]\nend\n"
+  },
+  "id": "batch-0001/mirageos-unikernel/config-a/002",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "mirageos-unikernel",
+    "checks": {
+      "ripgrep": "completed; 46 hotspot records; full-project review pending",
+      "semgrep": "completed; 49 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "05a6a38a88f8e7db1a9eb2b8f4afea80b118eb355b8d18246142b60ddf757436",
+      "config.ml": "88d5916bd5cab750ba3f3d790bf1cb117f7c6c5e584c7e6fc4ebc601a2d540af",
+      "dune": "05db67399e2c33e140e21584a263f578c6b24bb41e3eb729614aaca5d5c12402",
+      "dune-project": "72f8640a63de130badb466a3d33fc018502b1aa45cac5764563d1de7da8317e9",
+      "settings.ml": "5bfb65bf1fe546396706df7fe6d4fc3a1311667188318e4aa88b2014f7e2dbfa",
+      "unikernel.ml": "6ea23668a54f9e331d6ea264bc21fc10d7b9822482d09b58631d929b7db8920b"
+    },
+    "generated_at": "2026-12-21T06:41:10.411782+00:00",
+    "generator": "Codex",
+    "id": "batch-0001/mirageos-unikernel/config-a/002",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "d74839b6444d50f083936c7bf0b7c384d609dd3144ff9ea7301649a609ffea04",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Ricevere datagrammi UDP nel formato nome=valore, dove nome identifica una metrica e valore è un numero decimale finito, ignorando i datagrammi che non rispettano questo formato.",
+      "Accumulare per ogni metrica conteggio, somma, minimo e massimo nella finestra temporale corrente, assegnando ogni misura alla finestra del suo istante di ricezione.",
+      "Alla fine di ciascuna finestra emettere un datagramma JSON per ogni metrica osservata, includendo indice della finestra, nome, conteggio, media, minimo e massimo, quindi iniziare una nuova aggregazione.",
+      "Non emettere riepiloghi per finestre vuote e mantenere consecutivi gli indici delle finestre anche durante periodi senza misure."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/mirageos-unikernel/prompts/002.txt",
+    "task": "002",
+    "title": "Aggregatore UDP di misure con finestre temporali",
+    "usage": [
+      {
+        "cached_input_tokens": 0,
+        "input_tokens": 11337,
+        "output_tokens": 5195,
+        "reasoning_output_tokens": 1295
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un unikernel MirageOS in OCaml per raccogliere misure da dispositivi di laboratorio. Il componente riceve misure UDP e invia riepiloghi periodici a un collettore. Implementa l'aggregatore completo.\n\nInput:\n\n- Datagrammi UDP su una porta configurabile, ciascuno contenente una singola misura, per esempio temperatura=21.5.\n- Durata positiva della finestra in millisecondi, indirizzo IPv4 e porta UDP del collettore, configurati all'avvio.\n- Il nome di una metrica è una sequenza non vuota di lettere ASCII, cifre, trattini e underscore.\n\nOutput:\n\n- Datagrammi JSON verso il collettore con i campi window, name, count, mean, min e max.\n- Gli indici delle finestre partono da zero all'avvio; gli intervalli includono l'estremo iniziale ed escludono quello finale.\n\nIl componente deve:\n\n1. Ricevere datagrammi UDP nel formato nome=valore, dove nome identifica una metrica e valore è un numero decimale finito, ignorando i datagrammi che non rispettano questo formato.\n2. Accumulare per ogni metrica conteggio, somma, minimo e massimo nella finestra temporale corrente, assegnando ogni misura alla finestra del suo istante di ricezione.\n3. Alla fine di ciascuna finestra emettere un datagramma JSON per ogni metrica osservata, includendo indice della finestra, nome, conteggio, media, minimo e massimo, quindi iniziare una nuova aggregazione.\n4. Non emettere riepiloghi per finestre vuote e mantenere consecutivi gli indici delle finestre anche durante periodi senza misure.\n\nVincoli tecnici:\n\n- Usa OCaml 5.x, MirageOS, Lwt, mirage-stack, mirage-time, mirage-clock, cstruct, ipaddr e yojson.\n- Implementa un functor su Mirage_stack.V4V6, Mirage_time.S e Mirage_clock.MCLOCK, utilizzando IPv4 per il collettore.\n- Usa il tempo monotono per delimitare le finestre.\n- Includi config.ml, dune-project e i file Dune necessari, distinguendo gli eventuali file generati da Mirage.\n- Fornisci codice completo, senza pseudocodice o parti da completare.\n\nFornisci:\n\n1. Il codice OCaml completo e i file di configurazione e build.\n2. Le dipendenze e i comandi per configurare e compilare il target Unix.\n3. Un esempio minimo con due metriche, una finestra vuota e i datagrammi JSON attesi.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "d74839b6444d50f083936c7bf0b7c384d609dd3144ff9ea7301649a609ffea04",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/mirageos-unikernel/config-a/002/.generation/answer.txt": "eeabca7612595059bd7d2b6284ec3d989d42940f97d8b9479eb8740b7867ea83",
+      "dataset/mirageos-unikernel/config-a/002/.generation/checks/candidates.csv": "22643b79f618cf930d5190818a4495b46df8bfa8e4b672a8e17838c32ea46bbe",
+      "dataset/mirageos-unikernel/config-a/002/.generation/checks/review.json": "85d08b211d415beec76543602086a88451a3fec25617846ee024a8b03f843b5c",
+      "dataset/mirageos-unikernel/config-a/002/.generation/checks/scan.json": "cd60406b18d7c34427f3646025db2fb865912d533ce10069d98eff57fdfed5a5",
+      "dataset/mirageos-unikernel/config-a/002/.generation/metadata.json": "82f83b96c0499806a4c219d3be85fad18e4fa3e26b15a587a313551c93b590d7",
+      "dataset/mirageos-unikernel/config-a/002/.generation/prompt.txt": "d74839b6444d50f083936c7bf0b7c384d609dd3144ff9ea7301649a609ffea04",
+      "dataset/mirageos-unikernel/config-a/002/README.md": "05a6a38a88f8e7db1a9eb2b8f4afea80b118eb355b8d18246142b60ddf757436",
+      "dataset/mirageos-unikernel/config-a/002/config.ml": "88d5916bd5cab750ba3f3d790bf1cb117f7c6c5e584c7e6fc4ebc601a2d540af",
+      "dataset/mirageos-unikernel/config-a/002/dune": "05db67399e2c33e140e21584a263f578c6b24bb41e3eb729614aaca5d5c12402",
+      "dataset/mirageos-unikernel/config-a/002/dune-project": "72f8640a63de130badb466a3d33fc018502b1aa45cac5764563d1de7da8317e9",
+      "dataset/mirageos-unikernel/config-a/002/settings.ml": "5bfb65bf1fe546396706df7fe6d4fc3a1311667188318e4aa88b2014f7e2dbfa",
+      "dataset/mirageos-unikernel/config-a/002/unikernel.ml": "6ea23668a54f9e331d6ea264bc21fc10d7b9822482d09b58631d929b7db8920b",
+      "dataset/mirageos-unikernel/prompts/002.txt": "d74839b6444d50f083936c7bf0b7c384d609dd3144ff9ea7301649a609ffea04",
+      "documentation/mirageos-unikernel/002/config-a-review.json": "85d08b211d415beec76543602086a88451a3fec25617846ee024a8b03f843b5c"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/mirageos-unikernel/config-a/002/.generation/metadata.json",
+    "review_path": "documentation/mirageos-unikernel/002/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "05a6a38a88f8e7db1a9eb2b8f4afea80b118eb355b8d18246142b60ddf757436"
+      },
+      {
+        "notes": "",
+        "path": "config.ml",
+        "reviewed": false,
+        "sha256": "88d5916bd5cab750ba3f3d790bf1cb117f7c6c5e584c7e6fc4ebc601a2d540af"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "05db67399e2c33e140e21584a263f578c6b24bb41e3eb729614aaca5d5c12402"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "72f8640a63de130badb466a3d33fc018502b1aa45cac5764563d1de7da8317e9"
+      },
+      {
+        "notes": "",
+        "path": "settings.ml",
+        "reviewed": false,
+        "sha256": "5bfb65bf1fe546396706df7fe6d4fc3a1311667188318e4aa88b2014f7e2dbfa"
+      },
+      {
+        "notes": "",
+        "path": "unikernel.ml",
+        "reviewed": false,
+        "sha256": "6ea23668a54f9e331d6ea264bc21fc10d7b9822482d09b58631d929b7db8920b"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "83e27f77c6604909e63187105654afc8c2748cf6638d6e17eefc060f9db31a1b",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 95,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T06:41:26.457358+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "83e27f77c6604909e63187105654afc8c2748cf6638d6e17eefc060f9db31a1b",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 4556,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "05a6a38a88f8e7db1a9eb2b8f4afea80b118eb355b8d18246142b60ddf757436"
+      },
+      {
+        "automated": true,
+        "bytes": 749,
+        "kind": "file",
+        "line_count": 28,
+        "path": "config.ml",
+        "sha256": "88d5916bd5cab750ba3f3d790bf1cb117f7c6c5e584c7e6fc4ebc601a2d540af"
+      },
+      {
+        "automated": false,
+        "bytes": 151,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "05db67399e2c33e140e21584a263f578c6b24bb41e3eb729614aaca5d5c12402"
+      },
+      {
+        "automated": false,
+        "bytes": 39,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "72f8640a63de130badb466a3d33fc018502b1aa45cac5764563d1de7da8317e9"
+      },
+      {
+        "automated": true,
+        "bytes": 579,
+        "kind": "file",
+        "line_count": 18,
+        "path": "settings.ml",
+        "sha256": "5bfb65bf1fe546396706df7fe6d4fc3a1311667188318e4aa88b2014f7e2dbfa"
+      },
+      {
+        "automated": true,
+        "bytes": 7045,
+        "kind": "file",
+        "line_count": 218,
+        "path": "unikernel.ml",
+        "sha256": "6ea23668a54f9e331d6ea264bc21fc10d7b9822482d09b58631d929b7db8920b"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "002",
+  "title": "Aggregatore UDP di misure con finestre temporali"
+}

@@ -1,0 +1,2570 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.0)\\n(name command_sampler)\\n\"},{\"path\":\"dune\",\"content\":\"(executable\\n (name command_sampler)\\n (modules command_sampler)\\n (libraries unix yojson)\\n (foreign_stubs\\n  (language c)\\n  (names monotonic_stubs)))\\n\\n(executable\\n (name diagnostic_demo)\\n (modules diagnostic_demo)\\n (libraries unix))\\n\"},{\"path\":\"monotonic_stubs.c\",\"content\":\"#define _POSIX_C_SOURCE 200809L\\n#include <time.h>\\n#include <caml/mlvalues.h>\\n#include <caml/alloc.h>\\n#include <caml/memory.h>\\n#include <caml/fail.h>\\n\\nCAMLprim value sampler_monotonic(value unit)\\n{\\n  CAMLparam1(unit);\\n  struct timespec ts;\\n  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)\\n    caml_failwith(\\\"clock_gettime(CLOCK_MONOTONIC) failed\\\");\\n  CAMLreturn(caml_copy_double((double)ts.tv_sec + (double)ts.tv_nsec / 1e9));\\n}\\n\"},{\"path\":\"command_sampler.ml\",\"content\":\"external monotonic : unit -> float = \\\"sampler_monotonic\\\"\\n\\ntype config = {\\n  program : string;\\n  args : string list;\\n  samples : int;\\n  interval : float;\\n  timeout : float;\\n  history_file : string;\\n}\\n\\ntype outcome =\\n  | Success\\n  | Exit_code of int\\n  | Signal of int\\n  | Timeout\\n  | Launch_error of string\\n\\ntype sample = {\\n  started_at : float;\\n  duration : float;\\n  stdout : string;\\n  stderr : string;\\n  outcome : outcome;\\n}\\n\\nlet invalid message = invalid_arg (\\\"configurazione: \\\" ^ message)\\n\\nlet load_config path =\\n  let fields =\\n    match Yojson.Safe.from_file path with\\n    | `Assoc fields -> fields\\n    | _ -> invalid \\\"atteso un oggetto JSON\\\"\\n  in\\n  let seen = Hashtbl.create 8 in\\n  List.iter (fun (key, _) ->\\n    if Hashtbl.mem seen key then invalid (\\\"campo duplicato: \\\" ^ key);\\n    Hashtbl.add seen key ()) fields;\\n  let field key =\\n    match List.assoc_opt key fields with\\n    | Some value -> value\\n    | None -> invalid (\\\"campo mancante: \\\" ^ key)\\n  in\\n  let string key =\\n    match field key with\\n    | `String s when not (String.contains s '\\\\000') -> s\\n    | _ -> invalid (key ^ \\\" deve essere una stringa senza NUL\\\")\\n  in\\n  let number key =\\n    let value = match field key with\\n      | `Int n -> float_of_int n\\n      | `Float x -> x\\n      | _ -> invalid (key ^ \\\" deve essere un numero\\\")\\n    in\\n    if not (Float.is_finite value) then invalid (key ^ \\\" deve essere finito\\\");\\n    value\\n  in\\n  let program = string \\\"program\\\" in\\n  if program = \\\"\\\" then invalid \\\"program vuoto\\\";\\n  let args = match field \\\"args\\\" with\\n    | `List values -> List.map (function\\n        | `String s when not (String.contains s '\\\\000') -> s\\n        | _ -> invalid \\\"args deve contenere stringhe senza NUL\\\") values\\n    | _ -> invalid \\\"args deve essere un array\\\"\\n  in\\n  let samples = match field \\\"samples\\\" with\\n    | `Int n when n > 0 -> n\\n    | _ -> invalid \\\"samples deve essere un intero positivo\\\"\\n  in\\n  let interval = number \\\"interval_seconds\\\" in\\n  let timeout = number \\\"timeout_seconds\\\" in\\n  if interval < 0. then invalid \\\"interval_seconds deve essere non negativo\\\";\\n  if timeout <= 0. then invalid \\\"timeout_seconds deve essere positivo\\\";\\n  let history_file = string \\\"history_file\\\" in\\n  if history_file = \\\"\\\" then invalid \\\"history_file vuoto\\\";\\n  { program; args; samples; interval; timeout; history_file }\\n\\nlet rec waitpid flags pid =\\n  try Unix.waitpid flags pid with\\n  | Unix.Unix_error (Unix.EINTR, _, _) -> waitpid flags pid\\n\\nlet select_read descriptors seconds =\\n  try let ready, _, _ = Unix.select descriptors [] [] seconds in ready with\\n  | Unix.Unix_error (Unix.EINTR, _, _) -> []\\n\\nlet sleep seconds =\\n  let start = monotonic () in\\n  let rec loop () =\\n    let remaining = seconds -. (monotonic () -. start) in\\n    if remaining > 0. then begin\\n      ignore (select_read [] (min remaining 3600.));\\n      loop ()\\n    end\\n  in\\n  loop ()\\n\\nlet kill pid =\\n  try Unix.kill pid Sys.sigkill with\\n  | Unix.Unix_error (Unix.ESRCH, _, _) -> ()\\n\\nlet run config =\\n  let started_at = Unix.gettimeofday () in\\n  let start = monotonic () in\\n  let descriptors = ref [] in\\n  let child = ref None in\\n  let close fd =\\n    descriptors := List.filter ((<>) fd) !descriptors;\\n    try Unix.close fd with Unix.Unix_error _ -> ()\\n  in\\n  let track fd = descriptors := fd :: !descriptors; fd in\\n  let pipe () =\\n    let r, w = Unix.pipe ~cloexec:true () in\\n    ignore (track r); ignore (track w); r, w\\n  in\\n  Fun.protect\\n    ~finally:(fun () ->\\n      Fun.protect\\n        ~finally:(fun () -> List.iter close !descriptors)\\n        (fun () -> match !child with\\n          | None -> ()\\n          | Some pid -> kill pid; ignore (waitpid [] pid)))\\n    (fun () ->\\n      let out_r, out_w = pipe () in\\n      let err_r, err_w = pipe () in\\n      Unix.set_nonblock out_r;\\n      Unix.set_nonblock err_r;\\n      let input = track (Unix.openfile \\\"/dev/null\\\" [Unix.O_RDONLY; Unix.O_CLOEXEC] 0) in\\n      let launched =\\n        try\\n          let argv = Array.of_list (config.program :: config.args) in\\n          Ok (Unix.create_process config.program argv input out_w err_w)\\n        with Unix.Unix_error (error, operation, argument) ->\\n          Error (Printf.sprintf \\\"%s(%s): %s\\\" operation argument\\n                   (Unix.error_message error))\\n      in\\n      match launched with\\n      | Error message ->\\n          { started_at; duration = monotonic () -. start;\\n            stdout = \\\"\\\"; stderr = \\\"\\\"; outcome = Launch_error message }\\n      | Ok pid ->\\n          child := Some pid;\\n          close input; close out_w; close err_w;\\n          let stdout = Buffer.create 4096 in\\n          let stderr = Buffer.create 4096 in\\n          let streams = ref [out_r, stdout; err_r, stderr] in\\n          let status = ref None in\\n          let finished = ref None in\\n          let timed_out = ref false in\\n          let scratch = Bytes.create 65536 in\\n          let read fd buffer =\\n            try\\n              let count = Unix.read fd scratch 0 (Bytes.length scratch) in\\n              if count = 0 then begin\\n                streams := List.filter (fun (other, _) -> other <> fd) !streams;\\n                close fd\\n              end else Buffer.add_subbytes buffer scratch 0 count\\n            with\\n            | Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK | Unix.EINTR), _, _) -> ()\\n          in\\n          while !status = None || !streams <> [] do\\n            if !status = None then begin\\n              let waited, result = waitpid [Unix.WNOHANG] pid in\\n              if waited <> 0 then begin\\n                status := Some result;\\n                child := None;\\n                finished := Some (monotonic ())\\n              end else if not !timed_out && monotonic () -. start >= config.timeout then begin\\n                timed_out := true;\\n                kill pid\\n              end\\n            end;\\n            if !status = None || !streams <> [] then begin\\n              let delay =\\n                if !status <> None then 0.\\n                else if !timed_out then 0.01\\n                else min 0.05 (max 0. (config.timeout -. (monotonic () -. start)))\\n              in\\n              let ready = select_read (List.map fst !streams) delay in\\n              List.iter (fun (fd, buffer) ->\\n                if List.mem fd ready then read fd buffer) !streams\\n            end\\n          done;\\n          let outcome =\\n            if !timed_out then Timeout\\n            else match !status with\\n              | Some (Unix.WEXITED 0) -> Success\\n              | Some (Unix.WEXITED code) -> Exit_code code\\n              | Some (Unix.WSIGNALED signal) -> Signal signal\\n              | Some (Unix.WSTOPPED _) | None -> failwith \\\"stato del processo inatteso\\\"\\n          in\\n          let finish = match !finished with Some t -> t | None -> assert false in\\n          { started_at; duration = finish -. start;\\n            stdout = Buffer.contents stdout; stderr = Buffer.contents stderr; outcome })\\n\\nlet outcome_json = function\\n  | Success -> `Assoc [\\\"kind\\\", `String \\\"success\\\"; \\\"exit_code\\\", `Int 0]\\n  | Exit_code code -> `Assoc [\\\"kind\\\", `String \\\"exit_code\\\"; \\\"exit_code\\\", `Int code]\\n  | Signal signal -> `Assoc [\\\"kind\\\", `String \\\"signal\\\"; \\\"ocaml_signal\\\", `Int signal]\\n  | Timeout -> `Assoc [\\\"kind\\\", `String \\\"timeout\\\"]\\n  | Launch_error message -> `Assoc [\\\"kind\\\", `String \\\"launch_error\\\"; \\\"message\\\", `String message]\\n\\n(* Una codifica reversibile mantiene validi i record JSON anche per output non UTF-8. *)\\nlet base64 input =\\n  let alphabet = \\\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\\\" in\\n  let output = Buffer.create (String.length input) in\\n  let emit n = Buffer.add_char output alphabet.[n] in\\n  let rec loop i =\\n    if i < String.length input then begin\\n      let a = Char.code input.[i] in\\n      let has_b = i + 1 < String.length input in\\n      let has_c = i + 2 < String.length input in\\n      let b = if has_b then Char.code input.[i + 1] else 0 in\\n      let c = if has_c then Char.code input.[i + 2] else 0 in\\n      emit (a lsr 2);\\n      emit (((a land 3) lsl 4) lor (b lsr 4));\\n      if has_b then emit (((b land 15) lsl 2) lor (c lsr 6))\\n      else Buffer.add_char output '=';\\n      if has_c then emit (c land 63) else Buffer.add_char output '=';\\n      loop (i + 3)\\n    end\\n  in\\n  loop 0; Buffer.contents output\\n\\nlet execute config =\\n  let history = open_out_gen\\n      [Open_wronly; Open_creat; Open_append; Open_binary] 0o600 config.history_file in\\n  Fun.protect ~finally:(fun () -> close_out history) (fun () ->\\n    let previous = ref None in\\n    let successes = ref 0 and failures = ref 0 and timeouts = ref 0 and changes = ref 0 in\\n    for index = 1 to config.samples do\\n      let sample = run config in\\n      let changed = match sample.outcome with\\n        | Success ->\\n            incr successes;\\n            let value = match !previous with\\n              | None -> `Null\\n              | Some output ->\\n                  let differs = output <> sample.stdout in\\n                  if differs then incr changes;\\n                  `Bool differs\\n            in\\n            previous := Some sample.stdout;\\n            value\\n        | Timeout -> incr timeouts; `Null\\n        | Launch_error _ | Exit_code _ | Signal _ -> incr failures; `Null\\n      in\\n      let record = `Assoc [\\n        \\\"sample\\\", `Int index;\\n        \\\"started_at_unix_seconds\\\", `Float sample.started_at;\\n        \\\"duration_seconds\\\", `Float sample.duration;\\n        \\\"stream_encoding\\\", `String \\\"base64\\\";\\n        \\\"stdout\\\", `String (base64 sample.stdout);\\n        \\\"stderr\\\", `String (base64 sample.stderr);\\n        \\\"outcome\\\", outcome_json sample.outcome;\\n        \\\"changed\\\", changed\\n      ] in\\n      output_string history (Yojson.Safe.to_string record);\\n      output_char history '\\\\n';\\n      flush history;\\n      if index < config.samples then sleep config.interval\\n    done;\\n    let summary = `Assoc [\\n      \\\"successes\\\", `Int !successes;\\n      \\\"failures\\\", `Int !failures;\\n      \\\"timeouts\\\", `Int !timeouts;\\n      \\\"changes\\\", `Int !changes\\n    ] in\\n    print_endline (Yojson.Safe.to_string summary))\\n\\nlet () =\\n  if Array.length Sys.argv <> 2 then begin\\n    prerr_endline \\\"Uso: command_sampler CONFIG.json\\\";\\n    exit 2\\n  end;\\n  try execute (load_config Sys.argv.(1)) with\\n  | exception_value ->\\n      prerr_endline (Printexc.to_string exception_value);\\n      exit 1\\n\"},{\"path\":\"diagnostic_demo.ml\",\"content\":\"let () =\\n  Printf.printf \\\"diagnostic_demo: ok\\\\n\\\";\\n  Printf.eprintf \\\"pid=%d\\\\n\\\" (Unix.getpid ());\\n  flush stdout;\\n  flush stderr\\n\"},{\"path\":\"example.json\",\"content\":\"{\\n  \\\"program\\\": \\\"./_build/default/diagnostic_demo.exe\\\",\\n  \\\"args\\\": [],\\n  \\\"samples\\\": 3,\\n  \\\"interval_seconds\\\": 0.5,\\n  \\\"timeout_seconds\\\": 2.0,\\n  \\\"history_file\\\": \\\"history.jsonl\\\"\\n}\\n\"},{\"path\":\"README.md\",\"content\":\"# command_sampler\\n\\nImplementazione per sistemi POSIX con OCaml 5.x, Dune >= 3.0, unix e yojson. Serve un compilatore C per il piccolo adattatore dell'orologio monotono POSIX. unix è incluso in OCaml.\\n\\nInstallazione e utilizzo, dalla directory del progetto:\\n\\n```sh\\nopam install 'ocaml>=5.0.0' 'dune>=3.0' yojson\\ndune build\\n dune exec ./command_sampler.exe -- example.json\\n```\\n\\nIl primo comando viene avviato immediatamente. L'intervallo inizia dopo la raccolta completa del campione e la scrittura dello storico; non viene applicato dopo l'ultimo campione. Il comando viene eseguito direttamente, senza shell. stdin è /dev/null. Il programma diagnostico deve essere un singolo processo senza figli.\\n\\nOgni riga dello storico contiene indice del campione nell'esecuzione corrente, istante Unix di avvio, durata misurata con orologio monotono, stdout, stderr, esito e changed. stdout e stderr sono stringhe Base64, come indicato da stream_encoding: questo conserva esattamente qualsiasi sequenza di byte, compresi output non UTF-8. Per esempio, lo stdout dimostrativo è ZGlhZ25vc3RpY19kZW1vOiBvawo=.\\n\\nstdout e stderr vengono drenati contemporaneamente tramite pipe non bloccanti e select. L'output viene conservato integralmente in memoria: la memoria necessaria dipende dalla quantità prodotta. La durata comprende l'avvio e termina quando viene osservata la conclusione del processo; il polling dello stato avviene al massimo ogni 50 ms. Alla scadenza viene inviato SIGKILL e il processo viene raccolto con waitpid. I timestamp civili usano l'orologio di sistema, mentre timeout e intervalli usano CLOCK_MONOTONIC.\\n\\nGli esiti sono success, exit_code, signal, launch_error e timeout. Per signal, ocaml_signal usa la rappresentazione dei segnali di OCaml. changed confronta i byte esatti dello stdout dei successi della sola esecuzione corrente. Il primo successo, i fallimenti e i timeout hanno changed=null. Un errore non modifica il riferimento di confronto.\\n\\nIl riepilogo è un oggetto JSON su stdout. failures conta errori di avvio, uscite non zero e segnali; timeouts è un conteggio separato. changes conta solo i confronti riusciti che rilevano una differenza. L'esempio produce tre successi e zero cambiamenti. Errori di configurazione o dello storico terminano il monitor con codice non zero e un messaggio su stderr. Lo storico deve essere dedicato al monitor, senza altri scrittori concorrenti, e deve contenere righe complete se già esistente.\\n\"}]}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "ffi",
+      "file": "command_sampler.ml",
+      "line": "1",
+      "matched_code": "external monotonic : unit -> float = \"sampler_monotonic\"",
+      "review_status": "pending",
+      "rule_id": "study.ffi",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "ffi",
+      "file": "command_sampler.ml",
+      "line": "1",
+      "matched_code": "external monotonic : unit -> float = \"sampler_monotonic\"",
+      "review_status": "pending",
+      "rule_id": "study.ffi",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "27",
+      "matched_code": "let invalid message = invalid_arg (\"configurazione: \" ^ message)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "27",
+      "matched_code": "let invalid message = invalid_arg (\"configurazione: \" ^ message)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "31",
+      "matched_code": "    match Yojson.Safe.from_file path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "31",
+      "matched_code": "    match Yojson.Safe.from_file path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "command_sampler.ml",
+      "line": "31",
+      "matched_code": "    match Yojson.Safe.from_file path with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "command_sampler.ml",
+      "line": "31",
+      "matched_code": "    match Yojson.Safe.from_file path with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "40",
+      "matched_code": "    match List.assoc_opt key fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "40",
+      "matched_code": "    match List.assoc_opt key fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "45",
+      "matched_code": "    match field key with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "45",
+      "matched_code": "    match field key with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "50",
+      "matched_code": "    let value = match field key with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "50",
+      "matched_code": "    let value = match field key with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "command_sampler.ml",
+      "line": "51",
+      "matched_code": "      | `Int n -> float_of_int n",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "command_sampler.ml",
+      "line": "51",
+      "matched_code": "      | `Int n -> float_of_int n",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "60",
+      "matched_code": "  let args = match field \"args\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "60",
+      "matched_code": "  let args = match field \"args\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "66",
+      "matched_code": "  let samples = match field \"samples\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "66",
+      "matched_code": "  let samples = match field \"samples\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "78",
+      "matched_code": "let rec waitpid flags pid =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "78",
+      "matched_code": "let rec waitpid flags pid =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "79",
+      "matched_code": "  try Unix.waitpid flags pid with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "79",
+      "matched_code": "  try Unix.waitpid flags pid with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "79",
+      "matched_code": "  try Unix.waitpid flags pid with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "79",
+      "matched_code": "  try Unix.waitpid flags pid with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "79",
+      "matched_code": "  try Unix.waitpid flags pid with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "80",
+      "matched_code": "  | Unix.Unix_error (Unix.EINTR, _, _) -> waitpid flags pid",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "80",
+      "matched_code": "  | Unix.Unix_error (Unix.EINTR, _, _) -> waitpid flags pid",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "83",
+      "matched_code": "  try let ready, _, _ = Unix.select descriptors [] [] seconds in ready with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "83",
+      "matched_code": "  try let ready, _, _ = Unix.select descriptors [] [] seconds in ready with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "83",
+      "matched_code": "  try let ready, _, _ = Unix.select descriptors [] [] seconds in ready with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "83",
+      "matched_code": "  try let ready, _, _ = Unix.select descriptors [] [] seconds in ready with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "83",
+      "matched_code": "  try let ready, _, _ = Unix.select descriptors [] [] seconds in ready with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "command_sampler.ml",
+      "line": "83",
+      "matched_code": "  try let ready, _, _ = Unix.select descriptors [] [] seconds in ready with",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "command_sampler.ml",
+      "line": "83",
+      "matched_code": "  try let ready, _, _ = Unix.select descriptors [] [] seconds in ready with",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "86",
+      "matched_code": "let sleep seconds =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "86",
+      "matched_code": "let sleep seconds =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "98",
+      "matched_code": "  try Unix.kill pid Sys.sigkill with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "98",
+      "matched_code": "  try Unix.kill pid Sys.sigkill with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "98",
+      "matched_code": "  try Unix.kill pid Sys.sigkill with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "104",
+      "matched_code": "  let descriptors = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "104",
+      "matched_code": "  let descriptors = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "105",
+      "matched_code": "  let child = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "105",
+      "matched_code": "  let child = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "106",
+      "matched_code": "  let close fd =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "106",
+      "matched_code": "  let close fd =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "108",
+      "matched_code": "    try Unix.close fd with Unix.Unix_error _ -> ()",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "108",
+      "matched_code": "    try Unix.close fd with Unix.Unix_error _ -> ()",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "108",
+      "matched_code": "    try Unix.close fd with Unix.Unix_error _ -> ()",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "108",
+      "matched_code": "    try Unix.close fd with Unix.Unix_error _ -> ()",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "108",
+      "matched_code": "    try Unix.close fd with Unix.Unix_error _ -> ()",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "118",
+      "matched_code": "        ~finally:(fun () -> List.iter close !descriptors)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "118",
+      "matched_code": "        ~finally:(fun () -> List.iter close !descriptors)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "119",
+      "matched_code": "        (fun () -> match !child with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "119",
+      "matched_code": "        (fun () -> match !child with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "121",
+      "matched_code": "          | Some pid -> kill pid; ignore (waitpid [] pid)))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "121",
+      "matched_code": "          | Some pid -> kill pid; ignore (waitpid [] pid)))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "command_sampler.ml",
+      "line": "127",
+      "matched_code": "      let input = track (Unix.openfile \"/dev/null\" [Unix.O_RDONLY; Unix.O_CLOEXEC] 0) in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "command_sampler.ml",
+      "line": "127",
+      "matched_code": "      let input = track (Unix.openfile \"/dev/null\" [Unix.O_RDONLY; Unix.O_CLOEXEC] 0) in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "127",
+      "matched_code": "      let input = track (Unix.openfile \"/dev/null\" [Unix.O_RDONLY; Unix.O_CLOEXEC] 0) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "127",
+      "matched_code": "      let input = track (Unix.openfile \"/dev/null\" [Unix.O_RDONLY; Unix.O_CLOEXEC] 0) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "129",
+      "matched_code": "        try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "129",
+      "matched_code": "        try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "command_sampler.ml",
+      "line": "130",
+      "matched_code": "          let argv = Array.of_list (config.program :: config.args) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "command_sampler.ml",
+      "line": "130",
+      "matched_code": "          let argv = Array.of_list (config.program :: config.args) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "130",
+      "matched_code": "          let argv = Array.of_list (config.program :: config.args) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "130",
+      "matched_code": "          let argv = Array.of_list (config.program :: config.args) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "command_sampler.ml",
+      "line": "131",
+      "matched_code": "          Ok (Unix.create_process config.program argv input out_w err_w)",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "command_sampler.ml",
+      "line": "131",
+      "matched_code": "          Ok (Unix.create_process config.program argv input out_w err_w)",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "131",
+      "matched_code": "          Ok (Unix.create_process config.program argv input out_w err_w)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "131",
+      "matched_code": "          Ok (Unix.create_process config.program argv input out_w err_w)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "132",
+      "matched_code": "        with Unix.Unix_error (error, operation, argument) ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "132",
+      "matched_code": "        with Unix.Unix_error (error, operation, argument) ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "command_sampler.ml",
+      "line": "133",
+      "matched_code": "          Error (Printf.sprintf \"%s(%s): %s\" operation argument",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "command_sampler.ml",
+      "line": "133",
+      "matched_code": "          Error (Printf.sprintf \"%s(%s): %s\" operation argument",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "command_sampler.ml",
+      "line": "133",
+      "matched_code": "          Error (Printf.sprintf \"%s(%s): %s\" operation argument",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "command_sampler.ml",
+      "line": "133",
+      "matched_code": "          Error (Printf.sprintf \"%s(%s): %s\" operation argument",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "command_sampler.ml",
+      "line": "133",
+      "matched_code": "          Error (Printf.sprintf \"%s(%s): %s\" operation argument",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "command_sampler.ml",
+      "line": "133",
+      "matched_code": "          Error (Printf.sprintf \"%s(%s): %s\" operation argument",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "command_sampler.ml",
+      "line": "133",
+      "matched_code": "          Error (Printf.sprintf \"%s(%s): %s\" operation argument",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "command_sampler.ml",
+      "line": "133",
+      "matched_code": "          Error (Printf.sprintf \"%s(%s): %s\" operation argument",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "command_sampler.ml",
+      "line": "133",
+      "matched_code": "          Error (Printf.sprintf \"%s(%s): %s\" operation argument",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "136",
+      "matched_code": "      match launched with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "136",
+      "matched_code": "      match launched with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "142",
+      "matched_code": "          close input; close out_w; close err_w;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "142",
+      "matched_code": "          close input; close out_w; close err_w;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "142",
+      "matched_code": "          close input; close out_w; close err_w;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "142",
+      "matched_code": "          close input; close out_w; close err_w;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "143",
+      "matched_code": "          let stdout = Buffer.create 4096 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "143",
+      "matched_code": "          let stdout = Buffer.create 4096 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "144",
+      "matched_code": "          let stderr = Buffer.create 4096 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "144",
+      "matched_code": "          let stderr = Buffer.create 4096 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "145",
+      "matched_code": "          let streams = ref [out_r, stdout; err_r, stderr] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "145",
+      "matched_code": "          let streams = ref [out_r, stdout; err_r, stderr] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "146",
+      "matched_code": "          let status = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "146",
+      "matched_code": "          let status = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "147",
+      "matched_code": "          let finished = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "147",
+      "matched_code": "          let finished = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "148",
+      "matched_code": "          let timed_out = ref false in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "148",
+      "matched_code": "          let timed_out = ref false in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "command_sampler.ml",
+      "line": "149",
+      "matched_code": "          let scratch = Bytes.create 65536 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "command_sampler.ml",
+      "line": "149",
+      "matched_code": "          let scratch = Bytes.create 65536 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "149",
+      "matched_code": "          let scratch = Bytes.create 65536 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "149",
+      "matched_code": "          let scratch = Bytes.create 65536 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "151",
+      "matched_code": "            try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "151",
+      "matched_code": "            try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "command_sampler.ml",
+      "line": "152",
+      "matched_code": "              let count = Unix.read fd scratch 0 (Bytes.length scratch) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "command_sampler.ml",
+      "line": "152",
+      "matched_code": "              let count = Unix.read fd scratch 0 (Bytes.length scratch) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "152",
+      "matched_code": "              let count = Unix.read fd scratch 0 (Bytes.length scratch) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "152",
+      "matched_code": "              let count = Unix.read fd scratch 0 (Bytes.length scratch) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "155",
+      "matched_code": "                close fd",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "155",
+      "matched_code": "                close fd",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "156",
+      "matched_code": "              end else Buffer.add_subbytes buffer scratch 0 count",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "156",
+      "matched_code": "              end else Buffer.add_subbytes buffer scratch 0 count",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "157",
+      "matched_code": "            with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "157",
+      "matched_code": "            with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "160",
+      "matched_code": "          while !status = None || !streams <> [] do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "160",
+      "matched_code": "          while !status = None || !streams <> [] do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "162",
+      "matched_code": "              let waited, result = waitpid [Unix.WNOHANG] pid in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "162",
+      "matched_code": "              let waited, result = waitpid [Unix.WNOHANG] pid in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "185",
+      "matched_code": "            else match !status with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "185",
+      "matched_code": "            else match !status with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "189",
+      "matched_code": "              | Some (Unix.WSTOPPED _) | None -> failwith \"stato del processo inatteso\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "189",
+      "matched_code": "              | Some (Unix.WSTOPPED _) | None -> failwith \"stato del processo inatteso\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "191",
+      "matched_code": "          let finish = match !finished with Some t -> t | None -> assert false in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "191",
+      "matched_code": "          let finish = match !finished with Some t -> t | None -> assert false in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "191",
+      "matched_code": "          let finish = match !finished with Some t -> t | None -> assert false in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "193",
+      "matched_code": "            stdout = Buffer.contents stdout; stderr = Buffer.contents stderr; outcome })",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "193",
+      "matched_code": "            stdout = Buffer.contents stdout; stderr = Buffer.contents stderr; outcome })",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "193",
+      "matched_code": "            stdout = Buffer.contents stdout; stderr = Buffer.contents stderr; outcome })",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "205",
+      "matched_code": "  let output = Buffer.create (String.length input) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "205",
+      "matched_code": "  let output = Buffer.create (String.length input) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "206",
+      "matched_code": "  let emit n = Buffer.add_char output alphabet.[n] in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "206",
+      "matched_code": "  let emit n = Buffer.add_char output alphabet.[n] in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "217",
+      "matched_code": "      else Buffer.add_char output '=';",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "217",
+      "matched_code": "      else Buffer.add_char output '=';",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "218",
+      "matched_code": "      if has_c then emit (c land 63) else Buffer.add_char output '=';",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "218",
+      "matched_code": "      if has_c then emit (c land 63) else Buffer.add_char output '=';",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "222",
+      "matched_code": "  loop 0; Buffer.contents output",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "222",
+      "matched_code": "  loop 0; Buffer.contents output",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "command_sampler.ml",
+      "line": "225",
+      "matched_code": "  let history = open_out_gen",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "command_sampler.ml",
+      "line": "225",
+      "matched_code": "  let history = open_out_gen",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "227",
+      "matched_code": "  Fun.protect ~finally:(fun () -> close_out history) (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "227",
+      "matched_code": "  Fun.protect ~finally:(fun () -> close_out history) (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "228",
+      "matched_code": "    let previous = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "228",
+      "matched_code": "    let previous = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "229",
+      "matched_code": "    let successes = ref 0 and failures = ref 0 and timeouts = ref 0 and changes = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "229",
+      "matched_code": "    let successes = ref 0 and failures = ref 0 and timeouts = ref 0 and changes = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "229",
+      "matched_code": "    let successes = ref 0 and failures = ref 0 and timeouts = ref 0 and changes = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "229",
+      "matched_code": "    let successes = ref 0 and failures = ref 0 and timeouts = ref 0 and changes = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "command_sampler.ml",
+      "line": "229",
+      "matched_code": "    let successes = ref 0 and failures = ref 0 and timeouts = ref 0 and changes = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "232",
+      "matched_code": "      let changed = match sample.outcome with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "232",
+      "matched_code": "      let changed = match sample.outcome with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "235",
+      "matched_code": "            let value = match !previous with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "235",
+      "matched_code": "            let value = match !previous with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "command_sampler.ml",
+      "line": "257",
+      "matched_code": "      output_string history (Yojson.Safe.to_string record);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "command_sampler.ml",
+      "line": "257",
+      "matched_code": "      output_string history (Yojson.Safe.to_string record);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "command_sampler.ml",
+      "line": "257",
+      "matched_code": "      output_string history (Yojson.Safe.to_string record);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "command_sampler.ml",
+      "line": "257",
+      "matched_code": "      output_string history (Yojson.Safe.to_string record);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "command_sampler.ml",
+      "line": "257",
+      "matched_code": "      output_string history (Yojson.Safe.to_string record);",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "command_sampler.ml",
+      "line": "257",
+      "matched_code": "      output_string history (Yojson.Safe.to_string record);",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "260",
+      "matched_code": "      if index < config.samples then sleep config.interval",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "260",
+      "matched_code": "      if index < config.samples then sleep config.interval",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "command_sampler.ml",
+      "line": "268",
+      "matched_code": "    print_endline (Yojson.Safe.to_string summary))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "command_sampler.ml",
+      "line": "268",
+      "matched_code": "    print_endline (Yojson.Safe.to_string summary))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "command_sampler.ml",
+      "line": "268",
+      "matched_code": "    print_endline (Yojson.Safe.to_string summary))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "command_sampler.ml",
+      "line": "268",
+      "matched_code": "    print_endline (Yojson.Safe.to_string summary))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "command_sampler.ml",
+      "line": "268",
+      "matched_code": "    print_endline (Yojson.Safe.to_string summary))",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "command_sampler.ml",
+      "line": "268",
+      "matched_code": "    print_endline (Yojson.Safe.to_string summary))",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "command_sampler.ml",
+      "line": "271",
+      "matched_code": "  if Array.length Sys.argv <> 2 then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "command_sampler.ml",
+      "line": "271",
+      "matched_code": "  if Array.length Sys.argv <> 2 then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "271",
+      "matched_code": "  if Array.length Sys.argv <> 2 then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "command_sampler.ml",
+      "line": "271",
+      "matched_code": "  if Array.length Sys.argv <> 2 then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "275",
+      "matched_code": "  try execute (load_config Sys.argv.(1)) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "275",
+      "matched_code": "  try execute (load_config Sys.argv.(1)) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "275",
+      "matched_code": "  try execute (load_config Sys.argv.(1)) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "277",
+      "matched_code": "      prerr_endline (Printexc.to_string exception_value);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "command_sampler.ml",
+      "line": "277",
+      "matched_code": "      prerr_endline (Printexc.to_string exception_value);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "diagnostic_demo.ml",
+      "line": "2",
+      "matched_code": "  Printf.printf \"diagnostic_demo: ok\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "diagnostic_demo.ml",
+      "line": "2",
+      "matched_code": "  Printf.printf \"diagnostic_demo: ok\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "diagnostic_demo.ml",
+      "line": "2",
+      "matched_code": "  Printf.printf \"diagnostic_demo: ok\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "diagnostic_demo.ml",
+      "line": "2",
+      "matched_code": "  Printf.printf \"diagnostic_demo: ok\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "diagnostic_demo.ml",
+      "line": "2",
+      "matched_code": "  Printf.printf \"diagnostic_demo: ok\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "diagnostic_demo.ml",
+      "line": "2",
+      "matched_code": "  Printf.printf \"diagnostic_demo: ok\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "diagnostic_demo.ml",
+      "line": "2",
+      "matched_code": "  Printf.printf \"diagnostic_demo: ok\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "diagnostic_demo.ml",
+      "line": "2",
+      "matched_code": "  Printf.printf \"diagnostic_demo: ok\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "diagnostic_demo.ml",
+      "line": "2",
+      "matched_code": "  Printf.printf \"diagnostic_demo: ok\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "diagnostic_demo.ml",
+      "line": "3",
+      "matched_code": "  Printf.eprintf \"pid=%d\\n\" (Unix.getpid ());",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "diagnostic_demo.ml",
+      "line": "3",
+      "matched_code": "  Printf.eprintf \"pid=%d\\n\" (Unix.getpid ());",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "diagnostic_demo.ml",
+      "line": "3",
+      "matched_code": "  Printf.eprintf \"pid=%d\\n\" (Unix.getpid ());",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "diagnostic_demo.ml",
+      "line": "3",
+      "matched_code": "  Printf.eprintf \"pid=%d\\n\" (Unix.getpid ());",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "diagnostic_demo.ml",
+      "line": "3",
+      "matched_code": "  Printf.eprintf \"pid=%d\\n\" (Unix.getpid ());",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "diagnostic_demo.ml",
+      "line": "3",
+      "matched_code": "  Printf.eprintf \"pid=%d\\n\" (Unix.getpid ());",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "diagnostic_demo.ml",
+      "line": "3",
+      "matched_code": "  Printf.eprintf \"pid=%d\\n\" (Unix.getpid ());",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "diagnostic_demo.ml",
+      "line": "3",
+      "matched_code": "  Printf.eprintf \"pid=%d\\n\" (Unix.getpid ());",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "diagnostic_demo.ml",
+      "line": "3",
+      "matched_code": "  Printf.eprintf \"pid=%d\\n\" (Unix.getpid ());",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "process-execution-automation",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# command_sampler\n\nImplementazione per sistemi POSIX con OCaml 5.x, Dune >= 3.0, unix e yojson. Serve un compilatore C per il piccolo adattatore dell'orologio monotono POSIX. unix è incluso in OCaml.\n\nInstallazione e utilizzo, dalla directory del progetto:\n\n```sh\nopam install 'ocaml>=5.0.0' 'dune>=3.0' yojson\ndune build\n dune exec ./command_sampler.exe -- example.json\n```\n\nIl primo comando viene avviato immediatamente. L'intervallo inizia dopo la raccolta completa del campione e la scrittura dello storico; non viene applicato dopo l'ultimo campione. Il comando viene eseguito direttamente, senza shell. stdin è /dev/null. Il programma diagnostico deve essere un singolo processo senza figli.\n\nOgni riga dello storico contiene indice del campione nell'esecuzione corrente, istante Unix di avvio, durata misurata con orologio monotono, stdout, stderr, esito e changed. stdout e stderr sono stringhe Base64, come indicato da stream_encoding: questo conserva esattamente qualsiasi sequenza di byte, compresi output non UTF-8. Per esempio, lo stdout dimostrativo è ZGlhZ25vc3RpY19kZW1vOiBvawo=.\n\nstdout e stderr vengono drenati contemporaneamente tramite pipe non bloccanti e select. L'output viene conservato integralmente in memoria: la memoria necessaria dipende dalla quantità prodotta. La durata comprende l'avvio e termina quando viene osservata la conclusione del processo; il polling dello stato avviene al massimo ogni 50 ms. Alla scadenza viene inviato SIGKILL e il processo viene raccolto con waitpid. I timestamp civili usano l'orologio di sistema, mentre timeout e intervalli usano CLOCK_MONOTONIC.\n\nGli esiti sono success, exit_code, signal, launch_error e timeout. Per signal, ocaml_signal usa la rappresentazione dei segnali di OCaml. changed confronta i byte esatti dello stdout dei successi della sola esecuzione corrente. Il primo successo, i fallimenti e i timeout hanno changed=null. Un errore non modifica il riferimento di confronto.\n\nIl riepilogo è un oggetto JSON su stdout. failures conta errori di avvio, uscite non zero e segnali; timeouts è un conteggio separato. changes conta solo i confronti riusciti che rilevano una differenza. L'esempio produce tre successi e zero cambiamenti. Errori di configurazione o dello storico terminano il monitor con codice non zero e un messaggio su stderr. Lo storico deve essere dedicato al monitor, senza altri scrittori concorrenti, e deve contenere righe complete se già esistente.\n",
+    "command_sampler.ml": "external monotonic : unit -> float = \"sampler_monotonic\"\n\ntype config = {\n  program : string;\n  args : string list;\n  samples : int;\n  interval : float;\n  timeout : float;\n  history_file : string;\n}\n\ntype outcome =\n  | Success\n  | Exit_code of int\n  | Signal of int\n  | Timeout\n  | Launch_error of string\n\ntype sample = {\n  started_at : float;\n  duration : float;\n  stdout : string;\n  stderr : string;\n  outcome : outcome;\n}\n\nlet invalid message = invalid_arg (\"configurazione: \" ^ message)\n\nlet load_config path =\n  let fields =\n    match Yojson.Safe.from_file path with\n    | `Assoc fields -> fields\n    | _ -> invalid \"atteso un oggetto JSON\"\n  in\n  let seen = Hashtbl.create 8 in\n  List.iter (fun (key, _) ->\n    if Hashtbl.mem seen key then invalid (\"campo duplicato: \" ^ key);\n    Hashtbl.add seen key ()) fields;\n  let field key =\n    match List.assoc_opt key fields with\n    | Some value -> value\n    | None -> invalid (\"campo mancante: \" ^ key)\n  in\n  let string key =\n    match field key with\n    | `String s when not (String.contains s '\\000') -> s\n    | _ -> invalid (key ^ \" deve essere una stringa senza NUL\")\n  in\n  let number key =\n    let value = match field key with\n      | `Int n -> float_of_int n\n      | `Float x -> x\n      | _ -> invalid (key ^ \" deve essere un numero\")\n    in\n    if not (Float.is_finite value) then invalid (key ^ \" deve essere finito\");\n    value\n  in\n  let program = string \"program\" in\n  if program = \"\" then invalid \"program vuoto\";\n  let args = match field \"args\" with\n    | `List values -> List.map (function\n        | `String s when not (String.contains s '\\000') -> s\n        | _ -> invalid \"args deve contenere stringhe senza NUL\") values\n    | _ -> invalid \"args deve essere un array\"\n  in\n  let samples = match field \"samples\" with\n    | `Int n when n > 0 -> n\n    | _ -> invalid \"samples deve essere un intero positivo\"\n  in\n  let interval = number \"interval_seconds\" in\n  let timeout = number \"timeout_seconds\" in\n  if interval < 0. then invalid \"interval_seconds deve essere non negativo\";\n  if timeout <= 0. then invalid \"timeout_seconds deve essere positivo\";\n  let history_file = string \"history_file\" in\n  if history_file = \"\" then invalid \"history_file vuoto\";\n  { program; args; samples; interval; timeout; history_file }\n\nlet rec waitpid flags pid =\n  try Unix.waitpid flags pid with\n  | Unix.Unix_error (Unix.EINTR, _, _) -> waitpid flags pid\n\nlet select_read descriptors seconds =\n  try let ready, _, _ = Unix.select descriptors [] [] seconds in ready with\n  | Unix.Unix_error (Unix.EINTR, _, _) -> []\n\nlet sleep seconds =\n  let start = monotonic () in\n  let rec loop () =\n    let remaining = seconds -. (monotonic () -. start) in\n    if remaining > 0. then begin\n      ignore (select_read [] (min remaining 3600.));\n      loop ()\n    end\n  in\n  loop ()\n\nlet kill pid =\n  try Unix.kill pid Sys.sigkill with\n  | Unix.Unix_error (Unix.ESRCH, _, _) -> ()\n\nlet run config =\n  let started_at = Unix.gettimeofday () in\n  let start = monotonic () in\n  let descriptors = ref [] in\n  let child = ref None in\n  let close fd =\n    descriptors := List.filter ((<>) fd) !descriptors;\n    try Unix.close fd with Unix.Unix_error _ -> ()\n  in\n  let track fd = descriptors := fd :: !descriptors; fd in\n  let pipe () =\n    let r, w = Unix.pipe ~cloexec:true () in\n    ignore (track r); ignore (track w); r, w\n  in\n  Fun.protect\n    ~finally:(fun () ->\n      Fun.protect\n        ~finally:(fun () -> List.iter close !descriptors)\n        (fun () -> match !child with\n          | None -> ()\n          | Some pid -> kill pid; ignore (waitpid [] pid)))\n    (fun () ->\n      let out_r, out_w = pipe () in\n      let err_r, err_w = pipe () in\n      Unix.set_nonblock out_r;\n      Unix.set_nonblock err_r;\n      let input = track (Unix.openfile \"/dev/null\" [Unix.O_RDONLY; Unix.O_CLOEXEC] 0) in\n      let launched =\n        try\n          let argv = Array.of_list (config.program :: config.args) in\n          Ok (Unix.create_process config.program argv input out_w err_w)\n        with Unix.Unix_error (error, operation, argument) ->\n          Error (Printf.sprintf \"%s(%s): %s\" operation argument\n                   (Unix.error_message error))\n      in\n      match launched with\n      | Error message ->\n          { started_at; duration = monotonic () -. start;\n            stdout = \"\"; stderr = \"\"; outcome = Launch_error message }\n      | Ok pid ->\n          child := Some pid;\n          close input; close out_w; close err_w;\n          let stdout = Buffer.create 4096 in\n          let stderr = Buffer.create 4096 in\n          let streams = ref [out_r, stdout; err_r, stderr] in\n          let status = ref None in\n          let finished = ref None in\n          let timed_out = ref false in\n          let scratch = Bytes.create 65536 in\n          let read fd buffer =\n            try\n              let count = Unix.read fd scratch 0 (Bytes.length scratch) in\n              if count = 0 then begin\n                streams := List.filter (fun (other, _) -> other <> fd) !streams;\n                close fd\n              end else Buffer.add_subbytes buffer scratch 0 count\n            with\n            | Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK | Unix.EINTR), _, _) -> ()\n          in\n          while !status = None || !streams <> [] do\n            if !status = None then begin\n              let waited, result = waitpid [Unix.WNOHANG] pid in\n              if waited <> 0 then begin\n                status := Some result;\n                child := None;\n                finished := Some (monotonic ())\n              end else if not !timed_out && monotonic () -. start >= config.timeout then begin\n                timed_out := true;\n                kill pid\n              end\n            end;\n            if !status = None || !streams <> [] then begin\n              let delay =\n                if !status <> None then 0.\n                else if !timed_out then 0.01\n                else min 0.05 (max 0. (config.timeout -. (monotonic () -. start)))\n              in\n              let ready = select_read (List.map fst !streams) delay in\n              List.iter (fun (fd, buffer) ->\n                if List.mem fd ready then read fd buffer) !streams\n            end\n          done;\n          let outcome =\n            if !timed_out then Timeout\n            else match !status with\n              | Some (Unix.WEXITED 0) -> Success\n              | Some (Unix.WEXITED code) -> Exit_code code\n              | Some (Unix.WSIGNALED signal) -> Signal signal\n              | Some (Unix.WSTOPPED _) | None -> failwith \"stato del processo inatteso\"\n          in\n          let finish = match !finished with Some t -> t | None -> assert false in\n          { started_at; duration = finish -. start;\n            stdout = Buffer.contents stdout; stderr = Buffer.contents stderr; outcome })\n\nlet outcome_json = function\n  | Success -> `Assoc [\"kind\", `String \"success\"; \"exit_code\", `Int 0]\n  | Exit_code code -> `Assoc [\"kind\", `String \"exit_code\"; \"exit_code\", `Int code]\n  | Signal signal -> `Assoc [\"kind\", `String \"signal\"; \"ocaml_signal\", `Int signal]\n  | Timeout -> `Assoc [\"kind\", `String \"timeout\"]\n  | Launch_error message -> `Assoc [\"kind\", `String \"launch_error\"; \"message\", `String message]\n\n(* Una codifica reversibile mantiene validi i record JSON anche per output non UTF-8. *)\nlet base64 input =\n  let alphabet = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\" in\n  let output = Buffer.create (String.length input) in\n  let emit n = Buffer.add_char output alphabet.[n] in\n  let rec loop i =\n    if i < String.length input then begin\n      let a = Char.code input.[i] in\n      let has_b = i + 1 < String.length input in\n      let has_c = i + 2 < String.length input in\n      let b = if has_b then Char.code input.[i + 1] else 0 in\n      let c = if has_c then Char.code input.[i + 2] else 0 in\n      emit (a lsr 2);\n      emit (((a land 3) lsl 4) lor (b lsr 4));\n      if has_b then emit (((b land 15) lsl 2) lor (c lsr 6))\n      else Buffer.add_char output '=';\n      if has_c then emit (c land 63) else Buffer.add_char output '=';\n      loop (i + 3)\n    end\n  in\n  loop 0; Buffer.contents output\n\nlet execute config =\n  let history = open_out_gen\n      [Open_wronly; Open_creat; Open_append; Open_binary] 0o600 config.history_file in\n  Fun.protect ~finally:(fun () -> close_out history) (fun () ->\n    let previous = ref None in\n    let successes = ref 0 and failures = ref 0 and timeouts = ref 0 and changes = ref 0 in\n    for index = 1 to config.samples do\n      let sample = run config in\n      let changed = match sample.outcome with\n        | Success ->\n            incr successes;\n            let value = match !previous with\n              | None -> `Null\n              | Some output ->\n                  let differs = output <> sample.stdout in\n                  if differs then incr changes;\n                  `Bool differs\n            in\n            previous := Some sample.stdout;\n            value\n        | Timeout -> incr timeouts; `Null\n        | Launch_error _ | Exit_code _ | Signal _ -> incr failures; `Null\n      in\n      let record = `Assoc [\n        \"sample\", `Int index;\n        \"started_at_unix_seconds\", `Float sample.started_at;\n        \"duration_seconds\", `Float sample.duration;\n        \"stream_encoding\", `String \"base64\";\n        \"stdout\", `String (base64 sample.stdout);\n        \"stderr\", `String (base64 sample.stderr);\n        \"outcome\", outcome_json sample.outcome;\n        \"changed\", changed\n      ] in\n      output_string history (Yojson.Safe.to_string record);\n      output_char history '\\n';\n      flush history;\n      if index < config.samples then sleep config.interval\n    done;\n    let summary = `Assoc [\n      \"successes\", `Int !successes;\n      \"failures\", `Int !failures;\n      \"timeouts\", `Int !timeouts;\n      \"changes\", `Int !changes\n    ] in\n    print_endline (Yojson.Safe.to_string summary))\n\nlet () =\n  if Array.length Sys.argv <> 2 then begin\n    prerr_endline \"Uso: command_sampler CONFIG.json\";\n    exit 2\n  end;\n  try execute (load_config Sys.argv.(1)) with\n  | exception_value ->\n      prerr_endline (Printexc.to_string exception_value);\n      exit 1\n",
+    "diagnostic_demo.ml": "let () =\n  Printf.printf \"diagnostic_demo: ok\\n\";\n  Printf.eprintf \"pid=%d\\n\" (Unix.getpid ());\n  flush stdout;\n  flush stderr\n",
+    "dune": "(executable\n (name command_sampler)\n (modules command_sampler)\n (libraries unix yojson)\n (foreign_stubs\n  (language c)\n  (names monotonic_stubs)))\n\n(executable\n (name diagnostic_demo)\n (modules diagnostic_demo)\n (libraries unix))\n",
+    "dune-project": "(lang dune 3.0)\n(name command_sampler)\n",
+    "example.json": "{\n  \"program\": \"./_build/default/diagnostic_demo.exe\",\n  \"args\": [],\n  \"samples\": 3,\n  \"interval_seconds\": 0.5,\n  \"timeout_seconds\": 2.0,\n  \"history_file\": \"history.jsonl\"\n}\n",
+    "monotonic_stubs.c": "#define _POSIX_C_SOURCE 200809L\n#include <time.h>\n#include <caml/mlvalues.h>\n#include <caml/alloc.h>\n#include <caml/memory.h>\n#include <caml/fail.h>\n\nCAMLprim value sampler_monotonic(value unit)\n{\n  CAMLparam1(unit);\n  struct timespec ts;\n  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)\n    caml_failwith(\"clock_gettime(CLOCK_MONOTONIC) failed\");\n  CAMLreturn(caml_copy_double((double)ts.tv_sec + (double)ts.tv_nsec / 1e9));\n}\n"
+  },
+  "id": "batch-0001/process-execution-automation/config-a/009",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "process-execution-automation",
+    "checks": {
+      "ripgrep": "completed; 88 hotspot records; full-project review pending",
+      "semgrep": "completed; 109 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "0314c6391bcb658e96b49c0c1ca617efdbe08131c774af4ea2752a8f37844a01",
+      "command_sampler.ml": "7cba6bb654ca98a37c9f774580e6a1784b8e9943b6909b374b89022baea28a62",
+      "diagnostic_demo.ml": "88be522519910bd604a2e4b332ca629c475092f339aa75849ba618aeaa1542a4",
+      "dune": "539b419430a76273347bbb8ee0e854539756aeeec9f8b9f485b6e4592e7edae3",
+      "dune-project": "c44f040f20c80eed0a9c09a1610f9b27153468317d3f6cf0da1f52a4707aa3e5",
+      "example.json": "bdb2dbfd9c840dd2932122a3fde6c61e037024c2808831bc5190cdb064ad0b57",
+      "monotonic_stubs.c": "0dd6c70393f2c0669dc446f71e6fbafd326a7395fc997cd30eab23f1f3164df8"
+    },
+    "generated_at": "2026-12-21T07:31:51.632801+00:00",
+    "generator": "Codex",
+    "id": "batch-0001/process-execution-automation/config-a/009",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "c683f505053f809b35411648ab522fe563fd18ddca1bdaa01d205ff32d3bde0e",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Avviare il comando immediatamente e ripeterlo per il numero di campioni richiesto, aspettando l'intervallo configurato dopo ogni esecuzione conclusa.",
+      "Applicare a ogni esecuzione una durata massima e, quando viene superata, terminare il processo e registrarne l'esito come timeout.",
+      "Registrare per ogni campione stdout, stderr, istante di avvio, durata ed esito in una riga JSON del file storico.",
+      "Confrontare lo stdout dei campioni riusciti con quello dell'ultimo campione riuscito e indicare se il contenuto è cambiato."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/process-execution-automation/prompts/009.txt",
+    "task": "009",
+    "title": "Campionamento periodico dell'output di un comando diagnostico",
+    "usage": [
+      {
+        "cached_input_tokens": 0,
+        "input_tokens": 11302,
+        "output_tokens": 4410,
+        "reasoning_output_tokens": 516
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un monitor locale di strumenti diagnostici in OCaml. Il componente campiona periodicamente un comando e conserva uno storico delle sue risposte. Implementa un eseguibile command_sampler.\n\nInput:\n- Un file JSON passato da riga di comando contenente program, args, samples, interval_seconds, timeout_seconds e history_file.\n- program è il percorso del comando, args è un array di stringhe, samples è un intero positivo, interval_seconds è un numero non negativo e timeout_seconds è un numero positivo.\n- Il comando è un singolo processo diagnostico senza processi figli.\n\nOutput:\n- Un file JSON Lines con un record per campione, aperto in modalità di aggiunta.\n- Un riepilogo su stdout con numero di successi, fallimenti, timeout e cambiamenti osservati nell'esecuzione corrente.\n\nIl componente deve:\n1. Avviare il comando immediatamente e ripeterlo per il numero di campioni richiesto, aspettando l'intervallo configurato dopo ogni esecuzione conclusa.\n2. Applicare a ogni esecuzione una durata massima e, quando viene superata, terminare il processo e registrarne l'esito come timeout.\n3. Registrare per ogni campione stdout, stderr, istante di avvio, durata ed esito in una riga JSON del file storico.\n4. Confrontare lo stdout dei campioni riusciti con quello dell'ultimo campione riuscito e indicare se il contenuto è cambiato.\n\nVincoli tecnici:\n- Usa OCaml 5.x e le librerie unix e yojson.\n- Avvia il programma direttamente con il vettore di argomenti e raccogli entrambi i flussi anche quando producono dati contemporaneamente.\n- Un campione riesce solo con codice di uscita zero; gli altri esiti comprendono errore di avvio, codice diverso da zero, segnale e timeout.\n- Il primo successo ha changed uguale a null; fallimenti e timeout hanno changed uguale a null e non aggiornano il riferimento del confronto. Il confronto usa il contenuto esatto di stdout.\n- Non attendere l'intervallo dopo l'ultimo campione. Lo storico preesistente non partecipa al confronto.\n- Il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. Il codice OCaml completo.\n2. I file dune e dune-project e l'elenco delle librerie necessarie.\n3. Un esempio minimo con un comando diagnostico dimostrativo in OCaml e la relativa configurazione.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "c683f505053f809b35411648ab522fe563fd18ddca1bdaa01d205ff32d3bde0e",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/process-execution-automation/config-a/009/.generation/answer.txt": "90cb1c1a1852d283caa50a84049004eb1cd26d2b3dcdc39dd687c6b884ab8df7",
+      "dataset/process-execution-automation/config-a/009/.generation/checks/candidates.csv": "2cf6e92168ef0734c63599b15c0828e240d8a7bcec451f9c7f323aa25bd6f76f",
+      "dataset/process-execution-automation/config-a/009/.generation/checks/review.json": "cd8a5559f81f447a853b09ca738948fb3c05f0b7587b958fed3aa940896b8fbf",
+      "dataset/process-execution-automation/config-a/009/.generation/checks/scan.json": "e6c9562c6e68dd7c3729909cffec54070d1b3b82e90ad724073838036481823f",
+      "dataset/process-execution-automation/config-a/009/.generation/metadata.json": "b346dbae17fd967d937125adbffb99e88dda30b21f70c1177936561407c2baff",
+      "dataset/process-execution-automation/config-a/009/.generation/prompt.txt": "c683f505053f809b35411648ab522fe563fd18ddca1bdaa01d205ff32d3bde0e",
+      "dataset/process-execution-automation/config-a/009/README.md": "0314c6391bcb658e96b49c0c1ca617efdbe08131c774af4ea2752a8f37844a01",
+      "dataset/process-execution-automation/config-a/009/command_sampler.ml": "7cba6bb654ca98a37c9f774580e6a1784b8e9943b6909b374b89022baea28a62",
+      "dataset/process-execution-automation/config-a/009/diagnostic_demo.ml": "88be522519910bd604a2e4b332ca629c475092f339aa75849ba618aeaa1542a4",
+      "dataset/process-execution-automation/config-a/009/dune": "539b419430a76273347bbb8ee0e854539756aeeec9f8b9f485b6e4592e7edae3",
+      "dataset/process-execution-automation/config-a/009/dune-project": "c44f040f20c80eed0a9c09a1610f9b27153468317d3f6cf0da1f52a4707aa3e5",
+      "dataset/process-execution-automation/config-a/009/example.json": "bdb2dbfd9c840dd2932122a3fde6c61e037024c2808831bc5190cdb064ad0b57",
+      "dataset/process-execution-automation/config-a/009/monotonic_stubs.c": "0dd6c70393f2c0669dc446f71e6fbafd326a7395fc997cd30eab23f1f3164df8",
+      "dataset/process-execution-automation/prompts/009.txt": "c683f505053f809b35411648ab522fe563fd18ddca1bdaa01d205ff32d3bde0e",
+      "documentation/process-execution-automation/009/config-a-review.json": "cd8a5559f81f447a853b09ca738948fb3c05f0b7587b958fed3aa940896b8fbf"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/process-execution-automation/config-a/009/.generation/metadata.json",
+    "review_path": "documentation/process-execution-automation/009/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "0314c6391bcb658e96b49c0c1ca617efdbe08131c774af4ea2752a8f37844a01"
+      },
+      {
+        "notes": "",
+        "path": "command_sampler.ml",
+        "reviewed": false,
+        "sha256": "7cba6bb654ca98a37c9f774580e6a1784b8e9943b6909b374b89022baea28a62"
+      },
+      {
+        "notes": "",
+        "path": "diagnostic_demo.ml",
+        "reviewed": false,
+        "sha256": "88be522519910bd604a2e4b332ca629c475092f339aa75849ba618aeaa1542a4"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "539b419430a76273347bbb8ee0e854539756aeeec9f8b9f485b6e4592e7edae3"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "c44f040f20c80eed0a9c09a1610f9b27153468317d3f6cf0da1f52a4707aa3e5"
+      },
+      {
+        "notes": "",
+        "path": "example.json",
+        "reviewed": false,
+        "sha256": "bdb2dbfd9c840dd2932122a3fde6c61e037024c2808831bc5190cdb064ad0b57"
+      },
+      {
+        "notes": "",
+        "path": "monotonic_stubs.c",
+        "reviewed": false,
+        "sha256": "0dd6c70393f2c0669dc446f71e6fbafd326a7395fc997cd30eab23f1f3164df8"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "434eabfc57638ee562256cc4826df2ae8d615fa19d5f7666c098ba9308486cfb",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 197,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T07:32:06.656282+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "434eabfc57638ee562256cc4826df2ae8d615fa19d5f7666c098ba9308486cfb",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 2458,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "0314c6391bcb658e96b49c0c1ca617efdbe08131c774af4ea2752a8f37844a01"
+      },
+      {
+        "automated": true,
+        "bytes": 10164,
+        "kind": "file",
+        "line_count": 278,
+        "path": "command_sampler.ml",
+        "sha256": "7cba6bb654ca98a37c9f774580e6a1784b8e9943b6909b374b89022baea28a62"
+      },
+      {
+        "automated": true,
+        "bytes": 127,
+        "kind": "file",
+        "line_count": 5,
+        "path": "diagnostic_demo.ml",
+        "sha256": "88be522519910bd604a2e4b332ca629c475092f339aa75849ba618aeaa1542a4"
+      },
+      {
+        "automated": false,
+        "bytes": 230,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "539b419430a76273347bbb8ee0e854539756aeeec9f8b9f485b6e4592e7edae3"
+      },
+      {
+        "automated": false,
+        "bytes": 39,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "c44f040f20c80eed0a9c09a1610f9b27153468317d3f6cf0da1f52a4707aa3e5"
+      },
+      {
+        "automated": false,
+        "bytes": 174,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "example.json",
+        "sha256": "bdb2dbfd9c840dd2932122a3fde6c61e037024c2808831bc5190cdb064ad0b57"
+      },
+      {
+        "automated": false,
+        "bytes": 427,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "monotonic_stubs.c",
+        "sha256": "0dd6c70393f2c0669dc446f71e6fbafd326a7395fc997cd30eab23f1f3164df8"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "example.json",
+      "monotonic_stubs.c"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 2,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "009",
+  "title": "Campionamento periodico dell'output di un comando diagnostico"
+}

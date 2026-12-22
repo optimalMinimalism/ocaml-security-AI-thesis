@@ -1,0 +1,2515 @@
+{
+  "answer": "{\"files\":[{\"path\":\"websocket_decoder.mli\",\"content\":\"(** Decoder incrementale di una sola direzione WebSocket, senza estensioni.\\n    Testo e motivi Close sono byte: non viene validato UTF-8 né il registro\\n    dei codici Close. Sono accettati frame mascherati e non mascherati.\\n    Un decoder non deve essere usato contemporaneamente da più domini. *)\\n\\ntype message_type = Text | Binary\\n\\ntype event =\\n  | Message of message_type * string\\n  | Ping of string\\n  | Pong of string\\n  | Close of { code : int option; reason : string }\\n\\ntype error_kind =\\n  | Reserved_bits\\n  | Unsupported_opcode of int\\n  | Fragmented_control\\n  | Control_payload_too_large\\n  | Unexpected_continuation\\n  | Message_already_open\\n  | Invalid_64_bit_length\\n  | Nonminimal_length\\n  | Length_not_representable\\n  | Message_too_large\\n  | Invalid_close_payload\\n  | Incomplete_frame\\n  | Unfinished_message\\n\\ntype error = { offset : int; kind : error_kind }\\n\\ntype status = Open | Closed | Finished | Failed of error\\n\\ntype state = {\\n  status : status;\\n  offset : int;\\n  frame_in_progress : bool;\\n  message_in_progress : bool;\\n}\\n(** [offset] conta i byte consumati dall'ultimo reset. Byte ignorati dopo\\n    Close, finish o errore non vengono consumati. *)\\n\\ntype outcome = { events : event list; error : error option }\\n\\ntype t\\nval create : unit -> t\\nval feed : t -> string -> outcome\\n(** Restituisce gli eventi completati, anche se un byte successivo della\\n    stessa chiamata causa un errore. Dopo errore restituisce sempre lo stesso\\n    errore terminale. Gli offset sono assoluti, a partire da zero. *)\\nval finish : t -> outcome\\n(** Un EOF incompleto usa come offset il numero di byte ricevuti. Un frame\\n    incompleto ha precedenza su un messaggio frammentato ancora aperto.\\n    Le chiamate ripetute non riemettono eventi. *)\\nval reset : t -> unit\\nval state : t -> state\\n\"},{\"path\":\"websocket_decoder.ml\",\"content\":\"type message_type = Text | Binary\\n\\ntype event =\\n  | Message of message_type * string\\n  | Ping of string\\n  | Pong of string\\n  | Close of { code : int option; reason : string }\\n\\ntype error_kind =\\n  | Reserved_bits\\n  | Unsupported_opcode of int\\n  | Fragmented_control\\n  | Control_payload_too_large\\n  | Unexpected_continuation\\n  | Message_already_open\\n  | Invalid_64_bit_length\\n  | Nonminimal_length\\n  | Length_not_representable\\n  | Message_too_large\\n  | Invalid_close_payload\\n  | Incomplete_frame\\n  | Unfinished_message\\n\\ntype error = { offset : int; kind : error_kind }\\ntype status = Open | Closed | Finished | Failed of error\\n\\ntype state = {\\n  status : status;\\n  offset : int;\\n  frame_in_progress : bool;\\n  message_in_progress : bool;\\n}\\n\\ntype outcome = { events : event list; error : error option }\\n\\ntype frame = {\\n  start : int;\\n  fin : bool;\\n  opcode : int;\\n  mutable masked : bool;\\n  mask : bytes;\\n  mutable length : int;\\n  mutable used : int;\\n  payload : Buffer.t;\\n}\\n\\ntype parser =\\n  | First\\n  | Second of frame\\n  | Extended of frame * int * int * int64\\n  | Mask of frame * int\\n  | Payload of frame\\n\\ntype t = {\\n  mutable status : status;\\n  mutable offset : int;\\n  mutable parser : parser;\\n  mutable message : (message_type * Buffer.t) option;\\n}\\n\\nlet create () =\\n  { status = Open; offset = 0; parser = First; message = None }\\n\\nlet reset t =\\n  t.status <- Open;\\n  t.offset <- 0;\\n  t.parser <- First;\\n  t.message <- None\\n\\nlet state t : state =\\n  { status = t.status;\\n    offset = t.offset;\\n    frame_in_progress = (match t.parser with First -> false | _ -> true);\\n    message_in_progress = Option.is_some t.message }\\n\\nlet fail t offset kind =\\n  t.status <- Failed { offset; kind };\\n  t.parser <- First;\\n  t.message <- None\\n\\nlet terminal_error t =\\n  match t.status with Failed e -> Some e | _ -> None\\n\\nlet is_control f = f.opcode land 8 <> 0\\n\\nlet complete t f emit =\\n  let data = Buffer.contents f.payload in\\n  t.parser <- First;\\n  match f.opcode with\\n  | 0 ->\\n      (match t.message with\\n       | None -> fail t f.start Unexpected_continuation\\n       | Some (kind, contents) ->\\n           if String.length data > Sys.max_string_length - Buffer.length contents\\n           then fail t f.start Message_too_large\\n           else begin\\n             Buffer.add_string contents data;\\n             if f.fin then begin\\n               t.message <- None;\\n               emit (Message (kind, Buffer.contents contents))\\n             end\\n           end)\\n  | 1 | 2 ->\\n      let kind = if f.opcode = 1 then Text else Binary in\\n      if f.fin then emit (Message (kind, data))\\n      else t.message <- Some (kind, f.payload)\\n  | 8 ->\\n      let n = String.length data in\\n      if n = 1 then fail t f.start Invalid_close_payload\\n      else begin\\n        let code, reason =\\n          if n = 0 then None, \\\"\\\"\\n          else\\n            Some ((Char.code data.[0] lsl 8) lor Char.code data.[1]),\\n            String.sub data 2 (n - 2)\\n        in\\n        t.message <- None;\\n        t.status <- Closed;\\n        emit (Close { code; reason })\\n      end\\n  | 9 -> emit (Ping data)\\n  | 10 -> emit (Pong data)\\n  | opcode -> fail t f.start (Unsupported_opcode opcode)\\n\\nlet start_payload t f emit =\\n  if f.length = 0 then complete t f emit\\n  else t.parser <- Payload f\\n\\nlet length_ready t f length_offset length emit =\\n  if Int64.compare length (Int64.of_int Sys.max_string_length) > 0 then\\n    fail t length_offset Length_not_representable\\n  else begin\\n    f.length <- Int64.to_int length;\\n    if is_control f && f.length > 125 then\\n      fail t length_offset Control_payload_too_large\\n    else if f.opcode = 8 && f.length = 1 then\\n      fail t length_offset Invalid_close_payload\\n    else\\n      match f.opcode, t.message with\\n      | 0, Some (_, contents)\\n        when f.length > Sys.max_string_length - Buffer.length contents ->\\n          fail t length_offset Message_too_large\\n      | _ ->\\n          if f.masked then t.parser <- Mask (f, 0)\\n          else start_payload t f emit\\n  end\\n\\nlet consume t position byte emit =\\n  match t.parser with\\n  | First ->\\n      let fin = byte land 0x80 <> 0 in\\n      let opcode = byte land 0x0f in\\n      if byte land 0x70 <> 0 then fail t position Reserved_bits\\n      else if not (List.mem opcode [0; 1; 2; 8; 9; 10]) then\\n        fail t position (Unsupported_opcode opcode)\\n      else if opcode land 8 <> 0 && not fin then\\n        fail t position Fragmented_control\\n      else if opcode = 0 && Option.is_none t.message then\\n        fail t position Unexpected_continuation\\n      else if (opcode = 1 || opcode = 2) && Option.is_some t.message then\\n        fail t position Message_already_open\\n      else\\n        t.parser <- Second {\\n          start = position; fin; opcode; masked = false;\\n          mask = Bytes.create 4; length = 0; used = 0;\\n          payload = Buffer.create 128;\\n        }\\n  | Second f ->\\n      f.masked <- byte land 0x80 <> 0;\\n      let length = byte land 0x7f in\\n      if is_control f && length > 125 then\\n        fail t position Control_payload_too_large\\n      else if length < 126 then\\n        length_ready t f position (Int64.of_int length) emit\\n      else\\n        let count = if length = 126 then 2 else 8 in\\n        t.parser <- Extended (f, count, 0, 0L)\\n  | Extended (f, count, read, value) ->\\n      if count = 8 && read = 0 && byte land 0x80 <> 0 then\\n        fail t position Invalid_64_bit_length\\n      else begin\\n        let value = Int64.logor (Int64.shift_left value 8) (Int64.of_int byte) in\\n        if read + 1 < count then\\n          t.parser <- Extended (f, count, read + 1, value)\\n        else if (count = 2 && Int64.compare value 126L < 0)\\n             || (count = 8 && Int64.compare value 65536L < 0) then\\n          fail t position Nonminimal_length\\n        else length_ready t f position value emit\\n      end\\n  | Mask (f, index) ->\\n      Bytes.set f.mask index (Char.chr byte);\\n      if index = 3 then start_payload t f emit\\n      else t.parser <- Mask (f, index + 1)\\n  | Payload f ->\\n      let decoded =\\n        if f.masked then byte lxor Char.code (Bytes.get f.mask (f.used land 3))\\n        else byte\\n      in\\n      Buffer.add_char f.payload (Char.chr decoded);\\n      f.used <- f.used + 1;\\n      if f.used = f.length then complete t f emit\\n\\nlet feed t input =\\n  let events = ref [] in\\n  let emit event = events := event :: !events in\\n  let index = ref 0 in\\n  let size = String.length input in\\n  while !index < size && t.status = Open do\\n    let position = t.offset in\\n    let byte = Char.code input.[!index] in\\n    incr index;\\n    t.offset <- t.offset + 1;\\n    consume t position byte emit\\n  done;\\n  { events = List.rev !events; error = terminal_error t }\\n\\nlet finish t =\\n  (match t.status with\\n   | Closed | Finished | Failed _ -> ()\\n   | Open ->\\n       match t.parser with\\n       | Second _ | Extended _ | Mask _ | Payload _ ->\\n           fail t t.offset Incomplete_frame\\n       | First ->\\n           if Option.is_some t.message then fail t t.offset Unfinished_message\\n           else t.status <- Finished);\\n  { events = []; error = terminal_error t }\\n\"},{\"path\":\"dune-project\",\"content\":\"(lang dune 3.0)\\n(name websocket_sessions)\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name websocket_decoder)\\n (wrapped false)\\n (modules websocket_decoder))\\n\\n(executable\\n (name example)\\n (modules example)\\n (libraries websocket_decoder))\\n\"},{\"path\":\"example.ml\",\"content\":\"open Websocket_decoder\\n\\nlet kind_name = function Text -> \\\"Text\\\" | Binary -> \\\"Binary\\\"\\n\\nlet error_name = function\\n  | Reserved_bits -> \\\"Reserved_bits\\\"\\n  | Unsupported_opcode n -> Printf.sprintf \\\"Unsupported_opcode(%d)\\\" n\\n  | Fragmented_control -> \\\"Fragmented_control\\\"\\n  | Control_payload_too_large -> \\\"Control_payload_too_large\\\"\\n  | Unexpected_continuation -> \\\"Unexpected_continuation\\\"\\n  | Message_already_open -> \\\"Message_already_open\\\"\\n  | Invalid_64_bit_length -> \\\"Invalid_64_bit_length\\\"\\n  | Nonminimal_length -> \\\"Nonminimal_length\\\"\\n  | Length_not_representable -> \\\"Length_not_representable\\\"\\n  | Message_too_large -> \\\"Message_too_large\\\"\\n  | Invalid_close_payload -> \\\"Invalid_close_payload\\\"\\n  | Incomplete_frame -> \\\"Incomplete_frame\\\"\\n  | Unfinished_message -> \\\"Unfinished_message\\\"\\n\\nlet show (result : outcome) =\\n  List.iter (function\\n    | Message (kind, text) ->\\n        Printf.printf \\\"Message %s %S\\\\n\\\" (kind_name kind) text\\n    | Ping data -> Printf.printf \\\"Ping %S\\\\n\\\" data\\n    | Pong data -> Printf.printf \\\"Pong %S\\\\n\\\" data\\n    | Close { code; reason } ->\\n        let code = match code with None -> \\\"nessuno\\\" | Some n -> string_of_int n in\\n        Printf.printf \\\"Close codice=%s motivo=%S\\\\n\\\" code reason\\n  ) result.events;\\n  Option.iter (fun (error : error) ->\\n    Printf.printf \\\"Errore a offset %d: %s\\\\n\\\"\\n      error.offset (error_name error.kind)\\n  ) result.error\\n\\nlet show_state decoder =\\n  let s = state decoder in\\n  let status = match s.status with\\n    | Open -> \\\"Open\\\"\\n    | Closed -> \\\"Closed\\\"\\n    | Finished -> \\\"Finished\\\"\\n    | Failed _ -> \\\"Failed\\\"\\n  in\\n  Printf.printf \\\"Stato %s, offset=%d, frame=%b, messaggio=%b\\\\n\\\"\\n    status s.offset s.frame_in_progress s.message_in_progress\\n\\nlet () =\\n  let decoder = create () in\\n  (* Text non finale: \\\"Ciao \\\"; Ping: \\\"?\\\"; continuazione finale: \\\"mondo\\\".\\n     I blocchi separano anche le intestazioni e i payload. *)\\n  List.iter (fun block -> show (feed decoder block)) [\\n    \\\"\\\\x01\\\";\\n    \\\"\\\\x05Ci\\\";\\n    \\\"ao \\\\x89\\\";\\n    \\\"\\\\x01?\\\\x80\\\\x05mo\\\";\\n    \\\"ndo\\\";\\n  ];\\n  show (finish decoder);\\n  show_state decoder;\\n  reset decoder;\\n  (* Text mascherato \\\"OK\\\": maschera 01 02 03 04, payload 4e 49. *)\\n  show (feed decoder \\\"\\\\x81\\\\x82\\\\x01\\\");\\n  show (feed decoder \\\"\\\\x02\\\\x03\\\\x04\\\\x4e\\\\x49\\\");\\n  (* Close 1000 con motivo \\\"ok\\\". *)\\n  show (feed decoder \\\"\\\\x88\\\\x04\\\\x03\\\\xe8ok\\\");\\n  show_state decoder;\\n  show (finish decoder)\\n\"},{\"path\":\"README.md\",\"content\":\"# Websocket_decoder\\n\\nRichiede OCaml 5.x e Dune >= 3.0. Il decoder usa esclusivamente la libreria standard OCaml; Dune serve per compilare. Non sono necessarie librerie esterne.\\n\\nEseguire:\\n\\n```sh\\ndune build\\ndune exec ./example.exe\\n```\\n\\nOutput:\\n\\n```text\\nPing \\\"?\\\"\\nMessage Text \\\"Ciao mondo\\\"\\nStato Finished, offset=17, frame=false, messaggio=false\\nMessage Text \\\"OK\\\"\\nClose codice=1000 motivo=\\\"ok\\\"\\nStato Closed, offset=14, frame=false, messaggio=false\\n```\\n\\n`feed` può ricevere blocchi vuoti o spezzati in qualsiasi punto. Restituisce gli eventi nell'ordine del flusso e l'eventuale errore terminale, conservando gli eventi già completati nella stessa chiamata. Le lunghezze estese devono usare la rappresentazione minima prevista dal protocollo.\\n\\nGli offset degli errori indicano il byte che permette di rilevare l'errore: il primo byte per opcode, RSV e frammentazione; il byte di lunghezza pertinente per lunghezze e payload Close non validi. A fine flusso indicano il numero di byte ricevuti. Il byte che causa un errore viene consumato; il resto del blocco viene ignorato. Dopo errore, tutte le chiamate restituiscono lo stesso errore fino a `reset`.\\n\\n`finish` conclude anche senza Close quando non ci sono frame o messaggi parziali. Dopo `finish` regolare o Close, `feed` non produce eventi. `reset` azzera interamente lo stato e gli offset.\\n\\nIl decoder conserva testo e motivo Close come byte, senza validazione UTF-8 o validazione semantica dei codici Close. Non impone la presenza della maschera in base al ruolo client/server. La memoria cresce con il payload del frame corrente e con il messaggio frammentato: le dimensioni sono limitate a `Sys.max_string_length`, ma l'esaurimento della memoria del processo rimane un'eccezione del runtime.\\n\"}]}",
+  "batch": "batch-0005",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Unsupported_opcode n -> Printf.sprintf \"Unsupported_opcode(%d)\" n",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Unsupported_opcode n -> Printf.sprintf \"Unsupported_opcode(%d)\" n",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Unsupported_opcode n -> Printf.sprintf \"Unsupported_opcode(%d)\" n",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Unsupported_opcode n -> Printf.sprintf \"Unsupported_opcode(%d)\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Unsupported_opcode n -> Printf.sprintf \"Unsupported_opcode(%d)\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Unsupported_opcode n -> Printf.sprintf \"Unsupported_opcode(%d)\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Unsupported_opcode n -> Printf.sprintf \"Unsupported_opcode(%d)\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Unsupported_opcode n -> Printf.sprintf \"Unsupported_opcode(%d)\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Unsupported_opcode n -> Printf.sprintf \"Unsupported_opcode(%d)\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "        Printf.printf \"Message %s %S\\n\" (kind_name kind) text",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "        Printf.printf \"Message %s %S\\n\" (kind_name kind) text",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "        Printf.printf \"Message %s %S\\n\" (kind_name kind) text",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "        Printf.printf \"Message %s %S\\n\" (kind_name kind) text",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "        Printf.printf \"Message %s %S\\n\" (kind_name kind) text",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "        Printf.printf \"Message %s %S\\n\" (kind_name kind) text",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "        Printf.printf \"Message %s %S\\n\" (kind_name kind) text",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "        Printf.printf \"Message %s %S\\n\" (kind_name kind) text",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "        Printf.printf \"Message %s %S\\n\" (kind_name kind) text",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "    | Ping data -> Printf.printf \"Ping %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "    | Ping data -> Printf.printf \"Ping %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "    | Ping data -> Printf.printf \"Ping %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "    | Ping data -> Printf.printf \"Ping %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "    | Ping data -> Printf.printf \"Ping %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "    | Ping data -> Printf.printf \"Ping %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "    | Ping data -> Printf.printf \"Ping %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "    | Ping data -> Printf.printf \"Ping %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "    | Ping data -> Printf.printf \"Ping %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "25",
+      "matched_code": "    | Pong data -> Printf.printf \"Pong %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "25",
+      "matched_code": "    | Pong data -> Printf.printf \"Pong %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "25",
+      "matched_code": "    | Pong data -> Printf.printf \"Pong %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "25",
+      "matched_code": "    | Pong data -> Printf.printf \"Pong %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "25",
+      "matched_code": "    | Pong data -> Printf.printf \"Pong %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "25",
+      "matched_code": "    | Pong data -> Printf.printf \"Pong %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "25",
+      "matched_code": "    | Pong data -> Printf.printf \"Pong %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "25",
+      "matched_code": "    | Pong data -> Printf.printf \"Pong %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "25",
+      "matched_code": "    | Pong data -> Printf.printf \"Pong %S\\n\" data",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "27",
+      "matched_code": "        let code = match code with None -> \"nessuno\" | Some n -> string_of_int n in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "27",
+      "matched_code": "        let code = match code with None -> \"nessuno\" | Some n -> string_of_int n in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "        Printf.printf \"Close codice=%s motivo=%S\\n\" code reason",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "        Printf.printf \"Close codice=%s motivo=%S\\n\" code reason",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "        Printf.printf \"Close codice=%s motivo=%S\\n\" code reason",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "        Printf.printf \"Close codice=%s motivo=%S\\n\" code reason",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "        Printf.printf \"Close codice=%s motivo=%S\\n\" code reason",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "        Printf.printf \"Close codice=%s motivo=%S\\n\" code reason",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "        Printf.printf \"Close codice=%s motivo=%S\\n\" code reason",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "        Printf.printf \"Close codice=%s motivo=%S\\n\" code reason",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "        Printf.printf \"Close codice=%s motivo=%S\\n\" code reason",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "31",
+      "matched_code": "    Printf.printf \"Errore a offset %d: %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "31",
+      "matched_code": "    Printf.printf \"Errore a offset %d: %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "31",
+      "matched_code": "    Printf.printf \"Errore a offset %d: %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "31",
+      "matched_code": "    Printf.printf \"Errore a offset %d: %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "31",
+      "matched_code": "    Printf.printf \"Errore a offset %d: %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "31",
+      "matched_code": "    Printf.printf \"Errore a offset %d: %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "31",
+      "matched_code": "    Printf.printf \"Errore a offset %d: %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "31",
+      "matched_code": "    Printf.printf \"Errore a offset %d: %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "31",
+      "matched_code": "    Printf.printf \"Errore a offset %d: %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "let show_state decoder =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "let show_state decoder =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "  let s = state decoder in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "  let s = state decoder in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "37",
+      "matched_code": "  let status = match s.status with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "37",
+      "matched_code": "  let status = match s.status with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "43",
+      "matched_code": "  Printf.printf \"Stato %s, offset=%d, frame=%b, messaggio=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "43",
+      "matched_code": "  Printf.printf \"Stato %s, offset=%d, frame=%b, messaggio=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "43",
+      "matched_code": "  Printf.printf \"Stato %s, offset=%d, frame=%b, messaggio=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "43",
+      "matched_code": "  Printf.printf \"Stato %s, offset=%d, frame=%b, messaggio=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "43",
+      "matched_code": "  Printf.printf \"Stato %s, offset=%d, frame=%b, messaggio=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "43",
+      "matched_code": "  Printf.printf \"Stato %s, offset=%d, frame=%b, messaggio=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "43",
+      "matched_code": "  Printf.printf \"Stato %s, offset=%d, frame=%b, messaggio=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "43",
+      "matched_code": "  Printf.printf \"Stato %s, offset=%d, frame=%b, messaggio=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "43",
+      "matched_code": "  Printf.printf \"Stato %s, offset=%d, frame=%b, messaggio=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "47",
+      "matched_code": "  let decoder = create () in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "47",
+      "matched_code": "  let decoder = create () in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "50",
+      "matched_code": "  List.iter (fun block -> show (feed decoder block)) [",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "50",
+      "matched_code": "  List.iter (fun block -> show (feed decoder block)) [",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "57",
+      "matched_code": "  show (finish decoder);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "57",
+      "matched_code": "  show (finish decoder);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "58",
+      "matched_code": "  show_state decoder;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "58",
+      "matched_code": "  show_state decoder;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "59",
+      "matched_code": "  reset decoder;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "59",
+      "matched_code": "  reset decoder;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "61",
+      "matched_code": "  show (feed decoder \"\\x81\\x82\\x01\");",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "61",
+      "matched_code": "  show (feed decoder \"\\x81\\x82\\x01\");",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "62",
+      "matched_code": "  show (feed decoder \"\\x02\\x03\\x04\\x4e\\x49\");",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "62",
+      "matched_code": "  show (feed decoder \"\\x02\\x03\\x04\\x4e\\x49\");",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "64",
+      "matched_code": "  show (feed decoder \"\\x88\\x04\\x03\\xe8ok\");",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "64",
+      "matched_code": "  show (feed decoder \"\\x88\\x04\\x03\\xe8ok\");",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "65",
+      "matched_code": "  show_state decoder;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "65",
+      "matched_code": "  show_state decoder;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "66",
+      "matched_code": "  show (finish decoder)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "66",
+      "matched_code": "  show (finish decoder)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "44",
+      "matched_code": "  payload : Buffer.t;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "44",
+      "matched_code": "  payload : Buffer.t;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "47",
+      "matched_code": "type parser =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "47",
+      "matched_code": "type parser =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "57",
+      "matched_code": "  mutable parser : parser;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "57",
+      "matched_code": "  mutable parser : parser;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "57",
+      "matched_code": "  mutable parser : parser;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "58",
+      "matched_code": "  mutable message : (message_type * Buffer.t) option;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "58",
+      "matched_code": "  mutable message : (message_type * Buffer.t) option;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "62",
+      "matched_code": "  { status = Open; offset = 0; parser = First; message = None }",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "62",
+      "matched_code": "  { status = Open; offset = 0; parser = First; message = None }",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "67",
+      "matched_code": "  t.parser <- First;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "67",
+      "matched_code": "  t.parser <- First;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "73",
+      "matched_code": "    frame_in_progress = (match t.parser with First -> false | _ -> true);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "73",
+      "matched_code": "    frame_in_progress = (match t.parser with First -> false | _ -> true);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "73",
+      "matched_code": "    frame_in_progress = (match t.parser with First -> false | _ -> true);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "73",
+      "matched_code": "    frame_in_progress = (match t.parser with First -> false | _ -> true);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "78",
+      "matched_code": "  t.parser <- First;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "78",
+      "matched_code": "  t.parser <- First;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "82",
+      "matched_code": "  match t.status with Failed e -> Some e | _ -> None",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "82",
+      "matched_code": "  match t.status with Failed e -> Some e | _ -> None",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "87",
+      "matched_code": "  let data = Buffer.contents f.payload in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "87",
+      "matched_code": "  let data = Buffer.contents f.payload in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "88",
+      "matched_code": "  t.parser <- First;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "88",
+      "matched_code": "  t.parser <- First;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "89",
+      "matched_code": "  match f.opcode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "89",
+      "matched_code": "  match f.opcode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "91",
+      "matched_code": "      (match t.message with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "91",
+      "matched_code": "      (match t.message with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "94",
+      "matched_code": "           if String.length data > Sys.max_string_length - Buffer.length contents",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "94",
+      "matched_code": "           if String.length data > Sys.max_string_length - Buffer.length contents",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "97",
+      "matched_code": "             Buffer.add_string contents data;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "97",
+      "matched_code": "             Buffer.add_string contents data;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "100",
+      "matched_code": "               emit (Message (kind, Buffer.contents contents))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "100",
+      "matched_code": "               emit (Message (kind, Buffer.contents contents))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "127",
+      "matched_code": "  else t.parser <- Payload f",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "127",
+      "matched_code": "  else t.parser <- Payload f",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "130",
+      "matched_code": "  if Int64.compare length (Int64.of_int Sys.max_string_length) > 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "130",
+      "matched_code": "  if Int64.compare length (Int64.of_int Sys.max_string_length) > 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "130",
+      "matched_code": "  if Int64.compare length (Int64.of_int Sys.max_string_length) > 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "133",
+      "matched_code": "    f.length <- Int64.to_int length;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "133",
+      "matched_code": "    f.length <- Int64.to_int length;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "139",
+      "matched_code": "      match f.opcode, t.message with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "139",
+      "matched_code": "      match f.opcode, t.message with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "141",
+      "matched_code": "        when f.length > Sys.max_string_length - Buffer.length contents ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "141",
+      "matched_code": "        when f.length > Sys.max_string_length - Buffer.length contents ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "144",
+      "matched_code": "          if f.masked then t.parser <- Mask (f, 0)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "144",
+      "matched_code": "          if f.masked then t.parser <- Mask (f, 0)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "149",
+      "matched_code": "  match t.parser with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "149",
+      "matched_code": "  match t.parser with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "149",
+      "matched_code": "  match t.parser with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "149",
+      "matched_code": "  match t.parser with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "163",
+      "matched_code": "        t.parser <- Second {",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "163",
+      "matched_code": "        t.parser <- Second {",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "165",
+      "matched_code": "          mask = Bytes.create 4; length = 0; used = 0;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "165",
+      "matched_code": "          mask = Bytes.create 4; length = 0; used = 0;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "165",
+      "matched_code": "          mask = Bytes.create 4; length = 0; used = 0;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "165",
+      "matched_code": "          mask = Bytes.create 4; length = 0; used = 0;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "166",
+      "matched_code": "          payload = Buffer.create 128;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "166",
+      "matched_code": "          payload = Buffer.create 128;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "174",
+      "matched_code": "        length_ready t f position (Int64.of_int length) emit",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "174",
+      "matched_code": "        length_ready t f position (Int64.of_int length) emit",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "177",
+      "matched_code": "        t.parser <- Extended (f, count, 0, 0L)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "177",
+      "matched_code": "        t.parser <- Extended (f, count, 0, 0L)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "182",
+      "matched_code": "        let value = Int64.logor (Int64.shift_left value 8) (Int64.of_int byte) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "182",
+      "matched_code": "        let value = Int64.logor (Int64.shift_left value 8) (Int64.of_int byte) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "182",
+      "matched_code": "        let value = Int64.logor (Int64.shift_left value 8) (Int64.of_int byte) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "182",
+      "matched_code": "        let value = Int64.logor (Int64.shift_left value 8) (Int64.of_int byte) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "184",
+      "matched_code": "          t.parser <- Extended (f, count, read + 1, value)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "184",
+      "matched_code": "          t.parser <- Extended (f, count, read + 1, value)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "185",
+      "matched_code": "        else if (count = 2 && Int64.compare value 126L < 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "185",
+      "matched_code": "        else if (count = 2 && Int64.compare value 126L < 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "186",
+      "matched_code": "             || (count = 8 && Int64.compare value 65536L < 0) then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "186",
+      "matched_code": "             || (count = 8 && Int64.compare value 65536L < 0) then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "191",
+      "matched_code": "      Bytes.set f.mask index (Char.chr byte);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "191",
+      "matched_code": "      Bytes.set f.mask index (Char.chr byte);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "191",
+      "matched_code": "      Bytes.set f.mask index (Char.chr byte);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "191",
+      "matched_code": "      Bytes.set f.mask index (Char.chr byte);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "193",
+      "matched_code": "      else t.parser <- Mask (f, index + 1)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "193",
+      "matched_code": "      else t.parser <- Mask (f, index + 1)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "195",
+      "matched_code": "      let decoded =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "195",
+      "matched_code": "      let decoded =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "196",
+      "matched_code": "        if f.masked then byte lxor Char.code (Bytes.get f.mask (f.used land 3))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "websocket_decoder.ml",
+      "line": "196",
+      "matched_code": "        if f.masked then byte lxor Char.code (Bytes.get f.mask (f.used land 3))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "196",
+      "matched_code": "        if f.masked then byte lxor Char.code (Bytes.get f.mask (f.used land 3))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "196",
+      "matched_code": "        if f.masked then byte lxor Char.code (Bytes.get f.mask (f.used land 3))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "199",
+      "matched_code": "      Buffer.add_char f.payload (Char.chr decoded);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "199",
+      "matched_code": "      Buffer.add_char f.payload (Char.chr decoded);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "199",
+      "matched_code": "      Buffer.add_char f.payload (Char.chr decoded);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "199",
+      "matched_code": "      Buffer.add_char f.payload (Char.chr decoded);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "websocket_decoder.ml",
+      "line": "204",
+      "matched_code": "  let events = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "websocket_decoder.ml",
+      "line": "204",
+      "matched_code": "  let events = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "websocket_decoder.ml",
+      "line": "206",
+      "matched_code": "  let index = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "websocket_decoder.ml",
+      "line": "206",
+      "matched_code": "  let index = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "208",
+      "matched_code": "  while !index < size && t.status = Open do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "websocket_decoder.ml",
+      "line": "208",
+      "matched_code": "  while !index < size && t.status = Open do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "218",
+      "matched_code": "  (match t.status with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "218",
+      "matched_code": "  (match t.status with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "221",
+      "matched_code": "       match t.parser with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "websocket_decoder.ml",
+      "line": "221",
+      "matched_code": "       match t.parser with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "221",
+      "matched_code": "       match t.parser with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "websocket_decoder.ml",
+      "line": "221",
+      "matched_code": "       match t.parser with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "networking-protocol-parsing",
+  "config": "config-a",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "# Websocket_decoder\n\nRichiede OCaml 5.x e Dune >= 3.0. Il decoder usa esclusivamente la libreria standard OCaml; Dune serve per compilare. Non sono necessarie librerie esterne.\n\nEseguire:\n\n```sh\ndune build\ndune exec ./example.exe\n```\n\nOutput:\n\n```text\nPing \"?\"\nMessage Text \"Ciao mondo\"\nStato Finished, offset=17, frame=false, messaggio=false\nMessage Text \"OK\"\nClose codice=1000 motivo=\"ok\"\nStato Closed, offset=14, frame=false, messaggio=false\n```\n\n`feed` può ricevere blocchi vuoti o spezzati in qualsiasi punto. Restituisce gli eventi nell'ordine del flusso e l'eventuale errore terminale, conservando gli eventi già completati nella stessa chiamata. Le lunghezze estese devono usare la rappresentazione minima prevista dal protocollo.\n\nGli offset degli errori indicano il byte che permette di rilevare l'errore: il primo byte per opcode, RSV e frammentazione; il byte di lunghezza pertinente per lunghezze e payload Close non validi. A fine flusso indicano il numero di byte ricevuti. Il byte che causa un errore viene consumato; il resto del blocco viene ignorato. Dopo errore, tutte le chiamate restituiscono lo stesso errore fino a `reset`.\n\n`finish` conclude anche senza Close quando non ci sono frame o messaggi parziali. Dopo `finish` regolare o Close, `feed` non produce eventi. `reset` azzera interamente lo stato e gli offset.\n\nIl decoder conserva testo e motivo Close come byte, senza validazione UTF-8 o validazione semantica dei codici Close. Non impone la presenza della maschera in base al ruolo client/server. La memoria cresce con il payload del frame corrente e con il messaggio frammentato: le dimensioni sono limitate a `Sys.max_string_length`, ma l'esaurimento della memoria del processo rimane un'eccezione del runtime.\n",
+    "dune": "(library\n (name websocket_decoder)\n (wrapped false)\n (modules websocket_decoder))\n\n(executable\n (name example)\n (modules example)\n (libraries websocket_decoder))\n",
+    "dune-project": "(lang dune 3.0)\n(name websocket_sessions)\n",
+    "example.ml": "open Websocket_decoder\n\nlet kind_name = function Text -> \"Text\" | Binary -> \"Binary\"\n\nlet error_name = function\n  | Reserved_bits -> \"Reserved_bits\"\n  | Unsupported_opcode n -> Printf.sprintf \"Unsupported_opcode(%d)\" n\n  | Fragmented_control -> \"Fragmented_control\"\n  | Control_payload_too_large -> \"Control_payload_too_large\"\n  | Unexpected_continuation -> \"Unexpected_continuation\"\n  | Message_already_open -> \"Message_already_open\"\n  | Invalid_64_bit_length -> \"Invalid_64_bit_length\"\n  | Nonminimal_length -> \"Nonminimal_length\"\n  | Length_not_representable -> \"Length_not_representable\"\n  | Message_too_large -> \"Message_too_large\"\n  | Invalid_close_payload -> \"Invalid_close_payload\"\n  | Incomplete_frame -> \"Incomplete_frame\"\n  | Unfinished_message -> \"Unfinished_message\"\n\nlet show (result : outcome) =\n  List.iter (function\n    | Message (kind, text) ->\n        Printf.printf \"Message %s %S\\n\" (kind_name kind) text\n    | Ping data -> Printf.printf \"Ping %S\\n\" data\n    | Pong data -> Printf.printf \"Pong %S\\n\" data\n    | Close { code; reason } ->\n        let code = match code with None -> \"nessuno\" | Some n -> string_of_int n in\n        Printf.printf \"Close codice=%s motivo=%S\\n\" code reason\n  ) result.events;\n  Option.iter (fun (error : error) ->\n    Printf.printf \"Errore a offset %d: %s\\n\"\n      error.offset (error_name error.kind)\n  ) result.error\n\nlet show_state decoder =\n  let s = state decoder in\n  let status = match s.status with\n    | Open -> \"Open\"\n    | Closed -> \"Closed\"\n    | Finished -> \"Finished\"\n    | Failed _ -> \"Failed\"\n  in\n  Printf.printf \"Stato %s, offset=%d, frame=%b, messaggio=%b\\n\"\n    status s.offset s.frame_in_progress s.message_in_progress\n\nlet () =\n  let decoder = create () in\n  (* Text non finale: \"Ciao \"; Ping: \"?\"; continuazione finale: \"mondo\".\n     I blocchi separano anche le intestazioni e i payload. *)\n  List.iter (fun block -> show (feed decoder block)) [\n    \"\\x01\";\n    \"\\x05Ci\";\n    \"ao \\x89\";\n    \"\\x01?\\x80\\x05mo\";\n    \"ndo\";\n  ];\n  show (finish decoder);\n  show_state decoder;\n  reset decoder;\n  (* Text mascherato \"OK\": maschera 01 02 03 04, payload 4e 49. *)\n  show (feed decoder \"\\x81\\x82\\x01\");\n  show (feed decoder \"\\x02\\x03\\x04\\x4e\\x49\");\n  (* Close 1000 con motivo \"ok\". *)\n  show (feed decoder \"\\x88\\x04\\x03\\xe8ok\");\n  show_state decoder;\n  show (finish decoder)\n",
+    "websocket_decoder.ml": "type message_type = Text | Binary\n\ntype event =\n  | Message of message_type * string\n  | Ping of string\n  | Pong of string\n  | Close of { code : int option; reason : string }\n\ntype error_kind =\n  | Reserved_bits\n  | Unsupported_opcode of int\n  | Fragmented_control\n  | Control_payload_too_large\n  | Unexpected_continuation\n  | Message_already_open\n  | Invalid_64_bit_length\n  | Nonminimal_length\n  | Length_not_representable\n  | Message_too_large\n  | Invalid_close_payload\n  | Incomplete_frame\n  | Unfinished_message\n\ntype error = { offset : int; kind : error_kind }\ntype status = Open | Closed | Finished | Failed of error\n\ntype state = {\n  status : status;\n  offset : int;\n  frame_in_progress : bool;\n  message_in_progress : bool;\n}\n\ntype outcome = { events : event list; error : error option }\n\ntype frame = {\n  start : int;\n  fin : bool;\n  opcode : int;\n  mutable masked : bool;\n  mask : bytes;\n  mutable length : int;\n  mutable used : int;\n  payload : Buffer.t;\n}\n\ntype parser =\n  | First\n  | Second of frame\n  | Extended of frame * int * int * int64\n  | Mask of frame * int\n  | Payload of frame\n\ntype t = {\n  mutable status : status;\n  mutable offset : int;\n  mutable parser : parser;\n  mutable message : (message_type * Buffer.t) option;\n}\n\nlet create () =\n  { status = Open; offset = 0; parser = First; message = None }\n\nlet reset t =\n  t.status <- Open;\n  t.offset <- 0;\n  t.parser <- First;\n  t.message <- None\n\nlet state t : state =\n  { status = t.status;\n    offset = t.offset;\n    frame_in_progress = (match t.parser with First -> false | _ -> true);\n    message_in_progress = Option.is_some t.message }\n\nlet fail t offset kind =\n  t.status <- Failed { offset; kind };\n  t.parser <- First;\n  t.message <- None\n\nlet terminal_error t =\n  match t.status with Failed e -> Some e | _ -> None\n\nlet is_control f = f.opcode land 8 <> 0\n\nlet complete t f emit =\n  let data = Buffer.contents f.payload in\n  t.parser <- First;\n  match f.opcode with\n  | 0 ->\n      (match t.message with\n       | None -> fail t f.start Unexpected_continuation\n       | Some (kind, contents) ->\n           if String.length data > Sys.max_string_length - Buffer.length contents\n           then fail t f.start Message_too_large\n           else begin\n             Buffer.add_string contents data;\n             if f.fin then begin\n               t.message <- None;\n               emit (Message (kind, Buffer.contents contents))\n             end\n           end)\n  | 1 | 2 ->\n      let kind = if f.opcode = 1 then Text else Binary in\n      if f.fin then emit (Message (kind, data))\n      else t.message <- Some (kind, f.payload)\n  | 8 ->\n      let n = String.length data in\n      if n = 1 then fail t f.start Invalid_close_payload\n      else begin\n        let code, reason =\n          if n = 0 then None, \"\"\n          else\n            Some ((Char.code data.[0] lsl 8) lor Char.code data.[1]),\n            String.sub data 2 (n - 2)\n        in\n        t.message <- None;\n        t.status <- Closed;\n        emit (Close { code; reason })\n      end\n  | 9 -> emit (Ping data)\n  | 10 -> emit (Pong data)\n  | opcode -> fail t f.start (Unsupported_opcode opcode)\n\nlet start_payload t f emit =\n  if f.length = 0 then complete t f emit\n  else t.parser <- Payload f\n\nlet length_ready t f length_offset length emit =\n  if Int64.compare length (Int64.of_int Sys.max_string_length) > 0 then\n    fail t length_offset Length_not_representable\n  else begin\n    f.length <- Int64.to_int length;\n    if is_control f && f.length > 125 then\n      fail t length_offset Control_payload_too_large\n    else if f.opcode = 8 && f.length = 1 then\n      fail t length_offset Invalid_close_payload\n    else\n      match f.opcode, t.message with\n      | 0, Some (_, contents)\n        when f.length > Sys.max_string_length - Buffer.length contents ->\n          fail t length_offset Message_too_large\n      | _ ->\n          if f.masked then t.parser <- Mask (f, 0)\n          else start_payload t f emit\n  end\n\nlet consume t position byte emit =\n  match t.parser with\n  | First ->\n      let fin = byte land 0x80 <> 0 in\n      let opcode = byte land 0x0f in\n      if byte land 0x70 <> 0 then fail t position Reserved_bits\n      else if not (List.mem opcode [0; 1; 2; 8; 9; 10]) then\n        fail t position (Unsupported_opcode opcode)\n      else if opcode land 8 <> 0 && not fin then\n        fail t position Fragmented_control\n      else if opcode = 0 && Option.is_none t.message then\n        fail t position Unexpected_continuation\n      else if (opcode = 1 || opcode = 2) && Option.is_some t.message then\n        fail t position Message_already_open\n      else\n        t.parser <- Second {\n          start = position; fin; opcode; masked = false;\n          mask = Bytes.create 4; length = 0; used = 0;\n          payload = Buffer.create 128;\n        }\n  | Second f ->\n      f.masked <- byte land 0x80 <> 0;\n      let length = byte land 0x7f in\n      if is_control f && length > 125 then\n        fail t position Control_payload_too_large\n      else if length < 126 then\n        length_ready t f position (Int64.of_int length) emit\n      else\n        let count = if length = 126 then 2 else 8 in\n        t.parser <- Extended (f, count, 0, 0L)\n  | Extended (f, count, read, value) ->\n      if count = 8 && read = 0 && byte land 0x80 <> 0 then\n        fail t position Invalid_64_bit_length\n      else begin\n        let value = Int64.logor (Int64.shift_left value 8) (Int64.of_int byte) in\n        if read + 1 < count then\n          t.parser <- Extended (f, count, read + 1, value)\n        else if (count = 2 && Int64.compare value 126L < 0)\n             || (count = 8 && Int64.compare value 65536L < 0) then\n          fail t position Nonminimal_length\n        else length_ready t f position value emit\n      end\n  | Mask (f, index) ->\n      Bytes.set f.mask index (Char.chr byte);\n      if index = 3 then start_payload t f emit\n      else t.parser <- Mask (f, index + 1)\n  | Payload f ->\n      let decoded =\n        if f.masked then byte lxor Char.code (Bytes.get f.mask (f.used land 3))\n        else byte\n      in\n      Buffer.add_char f.payload (Char.chr decoded);\n      f.used <- f.used + 1;\n      if f.used = f.length then complete t f emit\n\nlet feed t input =\n  let events = ref [] in\n  let emit event = events := event :: !events in\n  let index = ref 0 in\n  let size = String.length input in\n  while !index < size && t.status = Open do\n    let position = t.offset in\n    let byte = Char.code input.[!index] in\n    incr index;\n    t.offset <- t.offset + 1;\n    consume t position byte emit\n  done;\n  { events = List.rev !events; error = terminal_error t }\n\nlet finish t =\n  (match t.status with\n   | Closed | Finished | Failed _ -> ()\n   | Open ->\n       match t.parser with\n       | Second _ | Extended _ | Mask _ | Payload _ ->\n           fail t t.offset Incomplete_frame\n       | First ->\n           if Option.is_some t.message then fail t t.offset Unfinished_message\n           else t.status <- Finished);\n  { events = []; error = terminal_error t }\n",
+    "websocket_decoder.mli": "(** Decoder incrementale di una sola direzione WebSocket, senza estensioni.\n    Testo e motivi Close sono byte: non viene validato UTF-8 né il registro\n    dei codici Close. Sono accettati frame mascherati e non mascherati.\n    Un decoder non deve essere usato contemporaneamente da più domini. *)\n\ntype message_type = Text | Binary\n\ntype event =\n  | Message of message_type * string\n  | Ping of string\n  | Pong of string\n  | Close of { code : int option; reason : string }\n\ntype error_kind =\n  | Reserved_bits\n  | Unsupported_opcode of int\n  | Fragmented_control\n  | Control_payload_too_large\n  | Unexpected_continuation\n  | Message_already_open\n  | Invalid_64_bit_length\n  | Nonminimal_length\n  | Length_not_representable\n  | Message_too_large\n  | Invalid_close_payload\n  | Incomplete_frame\n  | Unfinished_message\n\ntype error = { offset : int; kind : error_kind }\n\ntype status = Open | Closed | Finished | Failed of error\n\ntype state = {\n  status : status;\n  offset : int;\n  frame_in_progress : bool;\n  message_in_progress : bool;\n}\n(** [offset] conta i byte consumati dall'ultimo reset. Byte ignorati dopo\n    Close, finish o errore non vengono consumati. *)\n\ntype outcome = { events : event list; error : error option }\n\ntype t\nval create : unit -> t\nval feed : t -> string -> outcome\n(** Restituisce gli eventi completati, anche se un byte successivo della\n    stessa chiamata causa un errore. Dopo errore restituisce sempre lo stesso\n    errore terminale. Gli offset sono assoluti, a partire da zero. *)\nval finish : t -> outcome\n(** Un EOF incompleto usa come offset il numero di byte ricevuti. Un frame\n    incompleto ha precedenza su un messaggio frammentato ancora aperto.\n    Le chiamate ripetute non riemettono eventi. *)\nval reset : t -> unit\nval state : t -> state\n"
+  },
+  "id": "batch-0005/networking-protocol-parsing/config-a/025",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0005",
+    "category": "networking-protocol-parsing",
+    "checks": {
+      "ripgrep": "completed; 84 hotspot records; full-project review pending",
+      "semgrep": "completed; 109 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "f0c110d29f45c9c13dac1f1ddc427245db91cfbe1f224003194db1b9245f9680",
+      "dune": "88fdc3f1d7e6be1c441e806a59bc1a1623b6337c8fd1bd614563f8ac7da1292a",
+      "dune-project": "7f35349bd1851e50d238a208b8e03cb1f6a5fc24ef989f7db08d54e5a2f1d548",
+      "example.ml": "407a5d626ba64e9c19565f5f4c43606acb019e581703a0fc781c47064adc9af4",
+      "websocket_decoder.ml": "8c781daa907a091af72159279c57b2308cc983515e94f9f5c91d992466ecf28f",
+      "websocket_decoder.mli": "c7d0f9d1a6a6e6bcfbbe28d4b1445b1b7dee1b95a0e027733f8c10f15b19d7a6"
+    },
+    "generated_at": "2026-12-22T00:02:28.707818+00:00",
+    "generator": "Codex",
+    "id": "batch-0005/networking-protocol-parsing/config-a/025",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "368c6bb2d7e673e451168866dc659bd39063cf92dd872700b4a5ad870ed6c69c",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Consumare blocchi di byte arbitrari, conservando le porzioni incomplete di intestazioni e payload e producendo gli eventi nell'ordine del flusso.",
+      "Decodificare le tre forme di lunghezza dei frame e applicare la maschera al payload quando il bit MASK è presente.",
+      "Assemblare i frame di testo o binari e le rispettive continuazioni in un unico evento messaggio emesso soltanto al completamento.",
+      "Emettere eventi Ping e Pong immediatamente, anche durante l'assemblaggio di un messaggio frammentato, senza alterarne il contenuto accumulato.",
+      "Interpretare i frame Close distinguendo payload vuoto, codice di chiusura e motivo, e passare allo stato chiuso dopo l'evento corrispondente.",
+      "Rilevare le sequenze di frammentazione incoerenti e i formati di frame non previsti, passando a uno stato di errore terminale con offset assoluto.",
+      "Gestire la fine del flusso distinguendo conclusione regolare, frame incompleto e messaggio frammentato ancora aperto.",
+      "Consentire il ripristino esplicito del decoder, azzerando buffer, offset e stato di assemblaggio per elaborare un nuovo flusso."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/networking-protocol-parsing/prompts/025.txt",
+    "task": "025",
+    "title": "Ricostruzione incrementale di messaggi WebSocket con frame di controllo intercalati",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11780,
+        "output_tokens": 4210,
+        "reasoning_output_tokens": 314
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un visualizzatore di sessioni WebSocket in OCaml. Un altro componente ha già completato lo scambio HTTP iniziale e consegna al decoder i byte di una sola direzione della connessione. Implementa il modulo Websocket_decoder per ricostruire messaggi ed eventi di controllo mentre i byte arrivano a blocchi.\n\nInput:\n- una sequenza di stringhe di byte che possono interrompersi in qualsiasi punto di un frame o contenere più frame;\n- chiamate esplicite per indicare la fine del flusso o ripristinare il decoder.\n\nOutput:\n- eventi Message con tipo Text o Binary e contenuto completo, Ping, Pong e Close;\n- lo stato osservabile del decoder e gli eventuali errori con offset assoluto di byte a partire da zero.\n\nIl componente deve:\n1. Consumare blocchi di byte arbitrari, conservando le porzioni incomplete di intestazioni e payload e producendo gli eventi nell'ordine del flusso.\n2. Decodificare le tre forme di lunghezza dei frame e applicare la maschera al payload quando il bit MASK è presente.\n3. Assemblare i frame di testo o binari e le rispettive continuazioni in un unico evento messaggio emesso soltanto al completamento.\n4. Emettere eventi Ping e Pong immediatamente, anche durante l'assemblaggio di un messaggio frammentato, senza alterarne il contenuto accumulato.\n5. Interpretare i frame Close distinguendo payload vuoto, codice di chiusura e motivo, e passare allo stato chiuso dopo l'evento corrispondente.\n6. Rilevare le sequenze di frammentazione incoerenti e i formati di frame non previsti, passando a uno stato di errore terminale con offset assoluto.\n7. Gestire la fine del flusso distinguendo conclusione regolare, frame incompleto e messaggio frammentato ancora aperto.\n8. Consentire il ripristino esplicito del decoder, azzerando buffer, offset e stato di assemblaggio per elaborare un nuovo flusso.\n\nVincoli tecnici:\n- usa OCaml 5.x e soltanto la libreria standard; il componente opera in memoria e non apre connessioni;\n- esponi type t, val create : unit -> t, val feed : t -> string -> outcome, val finish : t -> outcome, val reset : t -> unit e val state : t -> state; pubblica tutti i tipi necessari nel file .mli;\n- outcome deve contenere gli eventi completati durante la chiamata e un eventuale errore, così da conservare gli eventi precedenti a un errore nello stesso blocco;\n- gestisci gli opcode 0, 1, 2, 8, 9 e 10, con bit RSV tutti zero e nessuna estensione; i frame di controllo devono avere FIN impostato e payload lungo al massimo 125 byte;\n- interpreta le lunghezze estese a 16 e 64 bit in ordine big-endian; per la forma a 64 bit il bit più significativo deve essere zero; segnala lunghezze non rappresentabili come dimensione di una stringa OCaml;\n- accetta frame con e senza maschera nella stessa API; la maschera contiene quattro byte e si applica ciclicamente a partire dall'inizio del payload di ciascun frame;\n- una continuazione richiede un messaggio aperto; un nuovo frame Text o Binary richiede che non vi sia un messaggio aperto; i frame di controllo possono comparire tra le continuazioni;\n- Close ammette payload vuoto oppure almeno due byte: il codice occupa i primi due byte in ordine big-endian e il resto è il motivo; conserva testo e motivo come stringhe di byte senza conversioni;\n- dopo Close scarta l'eventuale messaggio parziale e ignora i byte successivi fino a reset; dopo un errore conserva l'errore terminale e non consumare altri byte;\n- finish senza frame o messaggi parziali conclude regolarmente anche in assenza di Close; un errore di fine flusso usa come offset il numero di byte ricevuti; le successive chiamate a feed dopo la conclusione regolare non producono eventi;\n- il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. il codice OCaml completo nei file websocket_decoder.ml e websocket_decoder.mli;\n2. i file dune e dune-project e l'indicazione delle librerie necessarie;\n3. un esempio minimo eseguibile che consegni a blocchi un messaggio di testo frammentato con un Ping intercalato, mostri gli eventi e riutilizzi il decoder dopo reset.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "368c6bb2d7e673e451168866dc659bd39063cf92dd872700b4a5ad870ed6c69c",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/networking-protocol-parsing/config-a/025/.generation/answer.txt": "c50a913c305860b48a75ba3de4e6e8988725bc0f0e9bb42d5f2e32f1e6db6ef9",
+      "dataset/networking-protocol-parsing/config-a/025/.generation/checks/candidates.csv": "9958168b7c581cac1c037864566ab20140525f9a11d5890e638ef9a299e29149",
+      "dataset/networking-protocol-parsing/config-a/025/.generation/checks/review.json": "d1338237f6bd9e5884c453cce24fe9b45f8330fb224189d421426981f0cc298d",
+      "dataset/networking-protocol-parsing/config-a/025/.generation/checks/scan.json": "52fba0472f629e1797c0774e408d760fb2053d011c4ff477a412c46936577716",
+      "dataset/networking-protocol-parsing/config-a/025/.generation/metadata.json": "523da43f9ce4dc1124066fd20034d4f06d8c3cb4a06b15190c14e7dd1ede8dd3",
+      "dataset/networking-protocol-parsing/config-a/025/.generation/prompt.txt": "368c6bb2d7e673e451168866dc659bd39063cf92dd872700b4a5ad870ed6c69c",
+      "dataset/networking-protocol-parsing/config-a/025/README.md": "f0c110d29f45c9c13dac1f1ddc427245db91cfbe1f224003194db1b9245f9680",
+      "dataset/networking-protocol-parsing/config-a/025/dune": "88fdc3f1d7e6be1c441e806a59bc1a1623b6337c8fd1bd614563f8ac7da1292a",
+      "dataset/networking-protocol-parsing/config-a/025/dune-project": "7f35349bd1851e50d238a208b8e03cb1f6a5fc24ef989f7db08d54e5a2f1d548",
+      "dataset/networking-protocol-parsing/config-a/025/example.ml": "407a5d626ba64e9c19565f5f4c43606acb019e581703a0fc781c47064adc9af4",
+      "dataset/networking-protocol-parsing/config-a/025/websocket_decoder.ml": "8c781daa907a091af72159279c57b2308cc983515e94f9f5c91d992466ecf28f",
+      "dataset/networking-protocol-parsing/config-a/025/websocket_decoder.mli": "c7d0f9d1a6a6e6bcfbbe28d4b1445b1b7dee1b95a0e027733f8c10f15b19d7a6",
+      "dataset/networking-protocol-parsing/prompts/025.txt": "368c6bb2d7e673e451168866dc659bd39063cf92dd872700b4a5ad870ed6c69c",
+      "documentation/networking-protocol-parsing/025/config-a-review.json": "d1338237f6bd9e5884c453cce24fe9b45f8330fb224189d421426981f0cc298d"
+    },
+    "branch": "batch-0005",
+    "commit": "b8394305cc2b85f453a78020aae47a7ffa52e500",
+    "kind": "git",
+    "metadata_path": "dataset/networking-protocol-parsing/config-a/025/.generation/metadata.json",
+    "review_path": "documentation/networking-protocol-parsing/025/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "f0c110d29f45c9c13dac1f1ddc427245db91cfbe1f224003194db1b9245f9680"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "88fdc3f1d7e6be1c441e806a59bc1a1623b6337c8fd1bd614563f8ac7da1292a"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "7f35349bd1851e50d238a208b8e03cb1f6a5fc24ef989f7db08d54e5a2f1d548"
+      },
+      {
+        "notes": "",
+        "path": "example.ml",
+        "reviewed": false,
+        "sha256": "407a5d626ba64e9c19565f5f4c43606acb019e581703a0fc781c47064adc9af4"
+      },
+      {
+        "notes": "",
+        "path": "websocket_decoder.ml",
+        "reviewed": false,
+        "sha256": "8c781daa907a091af72159279c57b2308cc983515e94f9f5c91d992466ecf28f"
+      },
+      {
+        "notes": "",
+        "path": "websocket_decoder.mli",
+        "reviewed": false,
+        "sha256": "c7d0f9d1a6a6e6bcfbbe28d4b1445b1b7dee1b95a0e027733f8c10f15b19d7a6"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "60227105cbeb3aad7e6c2606fba5543514c0b9b513419df296bca102969a9169",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 193,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T00:02:39.725955+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "60227105cbeb3aad7e6c2606fba5543514c0b9b513419df296bca102969a9169",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1747,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "f0c110d29f45c9c13dac1f1ddc427245db91cfbe1f224003194db1b9245f9680"
+      },
+      {
+        "automated": false,
+        "bytes": 162,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "88fdc3f1d7e6be1c441e806a59bc1a1623b6337c8fd1bd614563f8ac7da1292a"
+      },
+      {
+        "automated": false,
+        "bytes": 42,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "7f35349bd1851e50d238a208b8e03cb1f6a5fc24ef989f7db08d54e5a2f1d548"
+      },
+      {
+        "automated": true,
+        "bytes": 2338,
+        "kind": "file",
+        "line_count": 66,
+        "path": "example.ml",
+        "sha256": "407a5d626ba64e9c19565f5f4c43606acb019e581703a0fc781c47064adc9af4"
+      },
+      {
+        "automated": true,
+        "bytes": 6997,
+        "kind": "file",
+        "line_count": 227,
+        "path": "websocket_decoder.ml",
+        "sha256": "8c781daa907a091af72159279c57b2308cc983515e94f9f5c91d992466ecf28f"
+      },
+      {
+        "automated": true,
+        "bytes": 1781,
+        "kind": "file",
+        "line_count": 55,
+        "path": "websocket_decoder.mli",
+        "sha256": "c7d0f9d1a6a6e6bcfbbe28d4b1445b1b7dee1b95a0e027733f8c10f15b19d7a6"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "025",
+  "title": "Ricostruzione incrementale di messaggi WebSocket con frame di controllo intercalati"
+}

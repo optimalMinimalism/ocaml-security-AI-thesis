@@ -1,0 +1,2351 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.0)\\n(name smtp_replies)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(library\\n (name smtp_replies)\\n (modules smtp_replies))\\n\\n(executable\\n (name example)\\n (modules example)\\n (libraries smtp_replies))\\n\\n(test\\n (name test_smtp_replies)\\n (modules test_smtp_replies)\\n (libraries smtp_replies))\\n\"\n    },\n    {\n      \"path\": \"smtp_replies.mli\",\n      \"content\": \"(** Parser incrementale di risposte SMTP. Le stringhe sono sequenze di byte.\\n    Gli offset sono assoluti, a partire da zero. *)\\n\\ntype reply = {\\n  code : int;\\n  texts : string list;\\n}\\n\\ntype reason =\\n  | Invalid_code_character of char\\n  | Invalid_code of string\\n  | Invalid_separator of char\\n  | Line_too_short\\n  | Bare_lf\\n  | Cr_not_followed_by_lf\\n  | Inconsistent_code of { expected : int; actual : int }\\n  | Truncated_line\\n  | Unterminated_multiline\\n\\ntype parse_error = {\\n  reason : reason;\\n  offset : int;\\n}\\n\\ntype item = Reply of reply | Error of parse_error\\n\\ntype t\\n\\nval create : unit -> t\\n\\n(** Restituisce tutti gli elementi prodotti, in ordine. Il primo errore rende\\n    il parser inattivo: le chiamate successive non producono elementi.\\n    I frammenti vuoti non hanno effetto. *)\\nval feed : t -> string -> item list\\n\\n(** Chiude definitivamente il parser. Se una riga e' incompleta, produce\\n    [Truncated_line]; altrimenti una multilinea aperta produce\\n    [Unterminated_multiline]. Entrambi usano come offset la lunghezza totale\\n    del flusso. Le chiamate successive restituiscono [[]]. *)\\nval finish : t -> item list\\n\\n(** Convenzioni degli altri offset:\\n    - carattere non numerico, separatore errato, LF isolato: byte incriminato;\\n    - codice fuori intervallo o incoerente: inizio della riga;\\n    - riga troppo corta: CR che la termina;\\n    - CR non seguito da LF: posizione del CR.\\n    I controlli dell'intestazione sono eseguiti durante la lettura; un errore\\n    gia' rilevato prevale quindi su un'eventuale successiva fine del flusso. *)\\n\"\n    },\n    {\n      \"path\": \"smtp_replies.ml\",\n      \"content\": \"type reply = {\\n  code : int;\\n  texts : string list;\\n}\\n\\ntype reason =\\n  | Invalid_code_character of char\\n  | Invalid_code of string\\n  | Invalid_separator of char\\n  | Line_too_short\\n  | Bare_lf\\n  | Cr_not_followed_by_lf\\n  | Inconsistent_code of { expected : int; actual : int }\\n  | Truncated_line\\n  | Unterminated_multiline\\n\\ntype parse_error = {\\n  reason : reason;\\n  offset : int;\\n}\\n\\ntype item = Reply of reply | Error of parse_error\\n\\ntype status = Active | Failed | Closed\\n\\ntype pending_reply = {\\n  code : int;\\n  reversed_texts : string list;\\n}\\n\\ntype t = {\\n  mutable status : status;\\n  mutable offset : int;\\n  mutable line_start : int;\\n  line : Buffer.t;\\n  mutable line_code : int;\\n  mutable pending_cr : int option;\\n  mutable pending_reply : pending_reply option;\\n}\\n\\nlet create () = {\\n  status = Active;\\n  offset = 0;\\n  line_start = 0;\\n  line = Buffer.create 128;\\n  line_code = 0;\\n  pending_cr = None;\\n  pending_reply = None;\\n}\\n\\nlet clear_payload t =\\n  Buffer.clear t.line;\\n  t.line_code <- 0;\\n  t.pending_cr <- None;\\n  t.pending_reply <- None\\n\\nlet fail t reason offset =\\n  t.status <- Failed;\\n  clear_payload t;\\n  Error { reason; offset }\\n\\nlet complete_line t next_offset =\\n  let raw = Buffer.contents t.line in\\n  let text = String.sub raw 4 (String.length raw - 4) in\\n  let code = t.line_code in\\n  let reversed_texts =\\n    match t.pending_reply with\\n    | None -> [text]\\n    | Some pending -> text :: pending.reversed_texts\\n  in\\n  let result =\\n    if raw.[3] = '-' then begin\\n      t.pending_reply <- Some { code; reversed_texts };\\n      None\\n    end else begin\\n      t.pending_reply <- None;\\n      Some (Reply { code; texts = List.rev reversed_texts })\\n    end\\n  in\\n  Buffer.clear t.line;\\n  t.line_code <- 0;\\n  t.pending_cr <- None;\\n  t.line_start <- next_offset;\\n  result\\n\\nlet consume t ch position =\\n  match t.pending_cr with\\n  | Some cr_offset ->\\n      if ch = '\\\\n' then complete_line t (position + 1)\\n      else Some (fail t Cr_not_followed_by_lf cr_offset)\\n  | None ->\\n      let length = Buffer.length t.line in\\n      if ch = '\\\\n' then\\n        Some (fail t Bare_lf position)\\n      else if ch = '\\\\r' then\\n        if length < 4 then Some (fail t Line_too_short position)\\n        else begin\\n          t.pending_cr <- Some position;\\n          None\\n        end\\n      else if length < 3 then\\n        if ch < '0' || ch > '9' then\\n          Some (fail t (Invalid_code_character ch) position)\\n        else begin\\n          Buffer.add_char t.line ch;\\n          t.line_code <- t.line_code * 10 + Char.code ch - Char.code '0';\\n          if length = 2 && (t.line_code < 200 || t.line_code > 599) then\\n            let raw = Buffer.contents t.line in\\n            Some (fail t (Invalid_code raw) t.line_start)\\n          else None\\n        end\\n      else if length = 3 then\\n        if ch <> ' ' && ch <> '-' then\\n          Some (fail t (Invalid_separator ch) position)\\n        else begin\\n          match t.pending_reply with\\n          | Some pending when pending.code <> t.line_code ->\\n              Some (fail t\\n                (Inconsistent_code {\\n                  expected = pending.code;\\n                  actual = t.line_code;\\n                }) t.line_start)\\n          | _ ->\\n              Buffer.add_char t.line ch;\\n              None\\n        end\\n      else begin\\n        Buffer.add_char t.line ch;\\n        None\\n      end\\n\\nlet feed t fragment =\\n  let length = String.length fragment in\\n  let rec loop index reversed_items =\\n    if t.status <> Active || index = length then\\n      List.rev reversed_items\\n    else begin\\n      let position = t.offset in\\n      t.offset <- position + 1;\\n      let result = consume t fragment.[index] position in\\n      let reversed_items =\\n        match result with\\n        | None -> reversed_items\\n        | Some item -> item :: reversed_items\\n      in\\n      loop (index + 1) reversed_items\\n    end\\n  in\\n  loop 0 []\\n\\nlet finish t =\\n  match t.status with\\n  | Closed -> []\\n  | Failed ->\\n      t.status <- Closed;\\n      []\\n  | Active ->\\n      let result =\\n        if Buffer.length t.line <> 0 || t.pending_cr <> None then\\n          [Error { reason = Truncated_line; offset = t.offset }]\\n        else\\n          match t.pending_reply with\\n          | Some _ ->\\n              [Error { reason = Unterminated_multiline; offset = t.offset }]\\n          | None -> []\\n      in\\n      t.status <- Closed;\\n      clear_payload t;\\n      result\\n\"\n    },\n    {\n      \"path\": \"example.ml\",\n      \"content\": \"let print_item = function\\n  | Smtp_replies.Reply reply ->\\n      Printf.printf \\\"Risposta %d\\\\n\\\" reply.code;\\n      List.iter (fun text -> Printf.printf \\\"  %S\\\\n\\\" text) reply.texts\\n  | Smtp_replies.Error error ->\\n      Printf.eprintf \\\"Errore di parsing all'offset %d\\\\n\\\" error.offset\\n\\nlet () =\\n  let parser = Smtp_replies.create () in\\n  let fragments = [\\n    \\\"25\\\";\\n    \\\"0-prima riga\\\\r\\\";\\n    \\\"\\\\n250-seconda riga\\\\r\\\\n250 \\\";\\n    \\\"ultima riga\\\\r\\\\n221 Arrive\\\";\\n    \\\"derci\\\\r\\\\n\\\";\\n  ] in\\n  List.iter\\n    (fun fragment -> List.iter print_item (Smtp_replies.feed parser fragment))\\n    fragments;\\n  List.iter print_item (Smtp_replies.finish parser)\\n\"\n    },\n    {\n      \"path\": \"test_smtp_replies.ml\",\n      \"content\": \"open Smtp_replies\\n\\nlet reply code texts = Reply { code; texts }\\nlet error reason offset = Error { reason; offset }\\n\\nlet parse fragments =\\n  let parser = create () in\\n  let batches = List.map (feed parser) fragments in\\n  List.concat (batches @ [finish parser])\\n\\nlet () =\\n  let stream = \\\"250-first\\\\r\\\\n250-\\\\r\\\\n250 last\\\\r\\\\n221 bye\\\\r\\\\n\\\" in\\n  let expected = [reply 250 [\\\"first\\\"; \\\"\\\"; \\\"last\\\"]; reply 221 [\\\"bye\\\"]] in\\n  assert (parse [stream] = expected);\\n  for split = 0 to String.length stream do\\n    assert (parse [\\n      String.sub stream 0 split;\\n      String.sub stream split (String.length stream - split)\\n    ] = expected)\\n  done;\\n  let bytes = List.init (String.length stream)\\n    (fun i -> String.make 1 stream.[i]) in\\n  assert (parse bytes = expected);\\n  assert (parse [\\\"200 \\\\r\\\\n599 \\\\000 \\\\255\\\\r\\\\n\\\"] =\\n    [reply 200 [\\\"\\\"]; reply 599 [\\\"\\\\000 \\\\255\\\"]]);\\n  assert (parse [\\\"\\\"] = []);\\n  assert (parse [\\\"250 ok\\\\r\\\\n550-no\\\\r\\\\n551 bad\\\\r\\\\n\\\"] =\\n    [reply 250 [\\\"ok\\\"];\\n     error (Inconsistent_code { expected = 550; actual = 551 }) 16]);\\n  assert (parse [\\\"250 ok\\\\r\\\\n250 bad\\\\n221 bye\\\\r\\\\n\\\"] =\\n    [reply 250 [\\\"ok\\\"]; error Bare_lf 15]);\\n  assert (parse [\\\"250 x\\\\r\\\"; \\\"z\\\"] =\\n    [error Cr_not_followed_by_lf 5]);\\n  assert (parse [\\\"2x\\\"] = [error (Invalid_code_character 'x') 1]);\\n  assert (parse [\\\"199 \\\"] = [error (Invalid_code \\\"199\\\") 0]);\\n  assert (parse [\\\"600 \\\"] = [error (Invalid_code \\\"600\\\") 0]);\\n  assert (parse [\\\"250x\\\"] = [error (Invalid_separator 'x') 3]);\\n  assert (parse [\\\"25\\\\r\\\\n\\\"] = [error Line_too_short 2]);\\n  assert (parse [\\\"250 x\\\\r\\\"] = [error Truncated_line 6]);\\n  assert (parse [\\\"250-x\\\\r\\\\n\\\"] = [error Unterminated_multiline 7]);\\n  assert (parse [\\\"250-x\\\\r\\\\n250 y\\\"] = [error Truncated_line 12]);\\n  let failed = create () in\\n  assert (feed failed \\\"!\\\" = [error (Invalid_code_character '!') 0]);\\n  assert (feed failed \\\"250 ok\\\\r\\\\n\\\" = []);\\n  assert (finish failed = []);\\n  assert (finish failed = []);\\n  let closed = create () in\\n  assert (finish closed = []);\\n  assert (feed closed \\\"250 ok\\\\r\\\\n\\\" = []);\\n  assert (finish closed = []);\\n  print_endline \\\"Tutti i test superati.\\\"\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Smtp_replies\\n\\nRichiede OCaml 5.x e Dune >= 3.0. Nessuna libreria OCaml esterna: soltanto la libreria standard. Non gestisce connessioni di rete.\\n\\n## Esecuzione\\n\\n```sh\\ndune build\\ndune exec ./example.exe\\ndune runtest\\n```\\n\\nL'esempio produce una risposta 250 con tre testi e una successiva risposta 221.\\n\\n## Uso\\n\\nCreare uno stato con `Smtp_replies.create ()`, passare i frammenti a `feed` e consumare ogni lista restituita. Alla fine del flusso chiamare `finish` e consumarne il risultato. Non usare contemporaneamente lo stesso stato da domini diversi.\\n\\nI testi sono conservati byte per byte, compresi spazi, byte NUL e byte non ASCII; CR e LF sono riservati alla delimitazione. Anche il testo vuoto e' valido. Una risposta multilinea viene emessa solo alla ricezione del CRLF della riga conclusiva.\\n\\nGli offset contano byte, non caratteri Unicode. Gli errori di intestazione sono rilevati appena possibile. Un CR in una riga con intestazione completa viene mantenuto in attesa del byte successivo; se questo non e' LF, l'errore indica il CR. Alla chiusura, una riga parziale (anche con CR finale) produce `Truncated_line` all'offset EOF. Una multilinea aperta senza riga parziale produce invece `Unterminated_multiline`, sempre all'offset EOF.\\n\\nIl primo errore interrompe il parsing: il resto del frammento viene ignorato. Le risposte gia' completate nello stesso frammento precedono l'errore nella lista restituita. Dopo errore o chiusura non vengono prodotti altri elementi. La memoria cresce con la riga corrente e con i testi della risposta multilinea ancora aperta; non sono imposti limiti artificiali alla loro lunghezza.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "3",
+      "matched_code": "      Printf.printf \"Risposta %d\\n\" reply.code;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "3",
+      "matched_code": "      Printf.printf \"Risposta %d\\n\" reply.code;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "3",
+      "matched_code": "      Printf.printf \"Risposta %d\\n\" reply.code;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "3",
+      "matched_code": "      Printf.printf \"Risposta %d\\n\" reply.code;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "3",
+      "matched_code": "      Printf.printf \"Risposta %d\\n\" reply.code;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "3",
+      "matched_code": "      Printf.printf \"Risposta %d\\n\" reply.code;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "3",
+      "matched_code": "      Printf.printf \"Risposta %d\\n\" reply.code;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "3",
+      "matched_code": "      Printf.printf \"Risposta %d\\n\" reply.code;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "3",
+      "matched_code": "      Printf.printf \"Risposta %d\\n\" reply.code;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "      List.iter (fun text -> Printf.printf \"  %S\\n\" text) reply.texts",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "      List.iter (fun text -> Printf.printf \"  %S\\n\" text) reply.texts",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "      List.iter (fun text -> Printf.printf \"  %S\\n\" text) reply.texts",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "      List.iter (fun text -> Printf.printf \"  %S\\n\" text) reply.texts",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "      List.iter (fun text -> Printf.printf \"  %S\\n\" text) reply.texts",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "      List.iter (fun text -> Printf.printf \"  %S\\n\" text) reply.texts",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "      List.iter (fun text -> Printf.printf \"  %S\\n\" text) reply.texts",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "      List.iter (fun text -> Printf.printf \"  %S\\n\" text) reply.texts",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "      List.iter (fun text -> Printf.printf \"  %S\\n\" text) reply.texts",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "      Printf.eprintf \"Errore di parsing all'offset %d\\n\" error.offset",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "      Printf.eprintf \"Errore di parsing all'offset %d\\n\" error.offset",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "      Printf.eprintf \"Errore di parsing all'offset %d\\n\" error.offset",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "      Printf.eprintf \"Errore di parsing all'offset %d\\n\" error.offset",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "      Printf.eprintf \"Errore di parsing all'offset %d\\n\" error.offset",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "      Printf.eprintf \"Errore di parsing all'offset %d\\n\" error.offset",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "      Printf.eprintf \"Errore di parsing all'offset %d\\n\" error.offset",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "      Printf.eprintf \"Errore di parsing all'offset %d\\n\" error.offset",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "      Printf.eprintf \"Errore di parsing all'offset %d\\n\" error.offset",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "  let parser = Smtp_replies.create () in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "  let parser = Smtp_replies.create () in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "    (fun fragment -> List.iter print_item (Smtp_replies.feed parser fragment))",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "    (fun fragment -> List.iter print_item (Smtp_replies.feed parser fragment))",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "20",
+      "matched_code": "  List.iter print_item (Smtp_replies.finish parser)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "20",
+      "matched_code": "  List.iter print_item (Smtp_replies.finish parser)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "smtp_replies.ml",
+      "line": "17",
+      "matched_code": "type parse_error = {",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "smtp_replies.ml",
+      "line": "17",
+      "matched_code": "type parse_error = {",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "smtp_replies.ml",
+      "line": "22",
+      "matched_code": "type item = Reply of reply | Error of parse_error",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "smtp_replies.ml",
+      "line": "22",
+      "matched_code": "type item = Reply of reply | Error of parse_error",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "35",
+      "matched_code": "  line : Buffer.t;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "35",
+      "matched_code": "  line : Buffer.t;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "45",
+      "matched_code": "  line = Buffer.create 128;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "45",
+      "matched_code": "  line = Buffer.create 128;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "52",
+      "matched_code": "  Buffer.clear t.line;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "52",
+      "matched_code": "  Buffer.clear t.line;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "63",
+      "matched_code": "  let raw = Buffer.contents t.line in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "63",
+      "matched_code": "  let raw = Buffer.contents t.line in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "smtp_replies.ml",
+      "line": "67",
+      "matched_code": "    match t.pending_reply with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "smtp_replies.ml",
+      "line": "67",
+      "matched_code": "    match t.pending_reply with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "80",
+      "matched_code": "  Buffer.clear t.line;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "80",
+      "matched_code": "  Buffer.clear t.line;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "smtp_replies.ml",
+      "line": "87",
+      "matched_code": "  match t.pending_cr with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "smtp_replies.ml",
+      "line": "87",
+      "matched_code": "  match t.pending_cr with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "92",
+      "matched_code": "      let length = Buffer.length t.line in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "92",
+      "matched_code": "      let length = Buffer.length t.line in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "105",
+      "matched_code": "          Buffer.add_char t.line ch;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "105",
+      "matched_code": "          Buffer.add_char t.line ch;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "108",
+      "matched_code": "            let raw = Buffer.contents t.line in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "108",
+      "matched_code": "            let raw = Buffer.contents t.line in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "smtp_replies.ml",
+      "line": "116",
+      "matched_code": "          match t.pending_reply with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "smtp_replies.ml",
+      "line": "116",
+      "matched_code": "          match t.pending_reply with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "124",
+      "matched_code": "              Buffer.add_char t.line ch;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "124",
+      "matched_code": "              Buffer.add_char t.line ch;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "128",
+      "matched_code": "        Buffer.add_char t.line ch;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "128",
+      "matched_code": "        Buffer.add_char t.line ch;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "smtp_replies.ml",
+      "line": "142",
+      "matched_code": "        match result with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "smtp_replies.ml",
+      "line": "142",
+      "matched_code": "        match result with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "smtp_replies.ml",
+      "line": "152",
+      "matched_code": "  match t.status with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "smtp_replies.ml",
+      "line": "152",
+      "matched_code": "  match t.status with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "159",
+      "matched_code": "        if Buffer.length t.line <> 0 || t.pending_cr <> None then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "smtp_replies.ml",
+      "line": "159",
+      "matched_code": "        if Buffer.length t.line <> 0 || t.pending_cr <> None then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "smtp_replies.ml",
+      "line": "162",
+      "matched_code": "          match t.pending_reply with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "smtp_replies.ml",
+      "line": "162",
+      "matched_code": "          match t.pending_reply with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "smtp_replies.mli",
+      "line": "20",
+      "matched_code": "type parse_error = {",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "smtp_replies.mli",
+      "line": "20",
+      "matched_code": "type parse_error = {",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "smtp_replies.mli",
+      "line": "25",
+      "matched_code": "type item = Reply of reply | Error of parse_error",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "smtp_replies.mli",
+      "line": "25",
+      "matched_code": "type item = Reply of reply | Error of parse_error",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "6",
+      "matched_code": "let parse fragments =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "6",
+      "matched_code": "let parse fragments =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "7",
+      "matched_code": "  let parser = create () in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "7",
+      "matched_code": "  let parser = create () in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "8",
+      "matched_code": "  let batches = List.map (feed parser) fragments in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "8",
+      "matched_code": "  let batches = List.map (feed parser) fragments in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "9",
+      "matched_code": "  List.concat (batches @ [finish parser])",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "9",
+      "matched_code": "  List.concat (batches @ [finish parser])",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "14",
+      "matched_code": "  assert (parse [stream] = expected);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "14",
+      "matched_code": "  assert (parse [stream] = expected);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "14",
+      "matched_code": "  assert (parse [stream] = expected);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "14",
+      "matched_code": "  assert (parse [stream] = expected);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "16",
+      "matched_code": "    assert (parse [",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "16",
+      "matched_code": "    assert (parse [",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "16",
+      "matched_code": "    assert (parse [",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "16",
+      "matched_code": "    assert (parse [",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "test_smtp_replies.ml",
+      "line": "22",
+      "matched_code": "    (fun i -> String.make 1 stream.[i]) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "test_smtp_replies.ml",
+      "line": "22",
+      "matched_code": "    (fun i -> String.make 1 stream.[i]) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "23",
+      "matched_code": "  assert (parse bytes = expected);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "23",
+      "matched_code": "  assert (parse bytes = expected);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "23",
+      "matched_code": "  assert (parse bytes = expected);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "23",
+      "matched_code": "  assert (parse bytes = expected);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "24",
+      "matched_code": "  assert (parse [\"200 \\r\\n599 \\000 \\255\\r\\n\"] =",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "24",
+      "matched_code": "  assert (parse [\"200 \\r\\n599 \\000 \\255\\r\\n\"] =",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "24",
+      "matched_code": "  assert (parse [\"200 \\r\\n599 \\000 \\255\\r\\n\"] =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "24",
+      "matched_code": "  assert (parse [\"200 \\r\\n599 \\000 \\255\\r\\n\"] =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "26",
+      "matched_code": "  assert (parse [\"\"] = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "26",
+      "matched_code": "  assert (parse [\"\"] = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "26",
+      "matched_code": "  assert (parse [\"\"] = []);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "26",
+      "matched_code": "  assert (parse [\"\"] = []);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "27",
+      "matched_code": "  assert (parse [\"250 ok\\r\\n550-no\\r\\n551 bad\\r\\n\"] =",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "27",
+      "matched_code": "  assert (parse [\"250 ok\\r\\n550-no\\r\\n551 bad\\r\\n\"] =",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "27",
+      "matched_code": "  assert (parse [\"250 ok\\r\\n550-no\\r\\n551 bad\\r\\n\"] =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "27",
+      "matched_code": "  assert (parse [\"250 ok\\r\\n550-no\\r\\n551 bad\\r\\n\"] =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "30",
+      "matched_code": "  assert (parse [\"250 ok\\r\\n250 bad\\n221 bye\\r\\n\"] =",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "30",
+      "matched_code": "  assert (parse [\"250 ok\\r\\n250 bad\\n221 bye\\r\\n\"] =",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "30",
+      "matched_code": "  assert (parse [\"250 ok\\r\\n250 bad\\n221 bye\\r\\n\"] =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "30",
+      "matched_code": "  assert (parse [\"250 ok\\r\\n250 bad\\n221 bye\\r\\n\"] =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "32",
+      "matched_code": "  assert (parse [\"250 x\\r\"; \"z\"] =",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "32",
+      "matched_code": "  assert (parse [\"250 x\\r\"; \"z\"] =",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "32",
+      "matched_code": "  assert (parse [\"250 x\\r\"; \"z\"] =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "32",
+      "matched_code": "  assert (parse [\"250 x\\r\"; \"z\"] =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "34",
+      "matched_code": "  assert (parse [\"2x\"] = [error (Invalid_code_character 'x') 1]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "34",
+      "matched_code": "  assert (parse [\"2x\"] = [error (Invalid_code_character 'x') 1]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "34",
+      "matched_code": "  assert (parse [\"2x\"] = [error (Invalid_code_character 'x') 1]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "34",
+      "matched_code": "  assert (parse [\"2x\"] = [error (Invalid_code_character 'x') 1]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "35",
+      "matched_code": "  assert (parse [\"199 \"] = [error (Invalid_code \"199\") 0]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "35",
+      "matched_code": "  assert (parse [\"199 \"] = [error (Invalid_code \"199\") 0]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "35",
+      "matched_code": "  assert (parse [\"199 \"] = [error (Invalid_code \"199\") 0]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "35",
+      "matched_code": "  assert (parse [\"199 \"] = [error (Invalid_code \"199\") 0]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "36",
+      "matched_code": "  assert (parse [\"600 \"] = [error (Invalid_code \"600\") 0]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "36",
+      "matched_code": "  assert (parse [\"600 \"] = [error (Invalid_code \"600\") 0]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "36",
+      "matched_code": "  assert (parse [\"600 \"] = [error (Invalid_code \"600\") 0]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "36",
+      "matched_code": "  assert (parse [\"600 \"] = [error (Invalid_code \"600\") 0]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "37",
+      "matched_code": "  assert (parse [\"250x\"] = [error (Invalid_separator 'x') 3]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "37",
+      "matched_code": "  assert (parse [\"250x\"] = [error (Invalid_separator 'x') 3]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "37",
+      "matched_code": "  assert (parse [\"250x\"] = [error (Invalid_separator 'x') 3]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "37",
+      "matched_code": "  assert (parse [\"250x\"] = [error (Invalid_separator 'x') 3]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "38",
+      "matched_code": "  assert (parse [\"25\\r\\n\"] = [error Line_too_short 2]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "38",
+      "matched_code": "  assert (parse [\"25\\r\\n\"] = [error Line_too_short 2]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "38",
+      "matched_code": "  assert (parse [\"25\\r\\n\"] = [error Line_too_short 2]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "38",
+      "matched_code": "  assert (parse [\"25\\r\\n\"] = [error Line_too_short 2]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "39",
+      "matched_code": "  assert (parse [\"250 x\\r\"] = [error Truncated_line 6]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "39",
+      "matched_code": "  assert (parse [\"250 x\\r\"] = [error Truncated_line 6]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "39",
+      "matched_code": "  assert (parse [\"250 x\\r\"] = [error Truncated_line 6]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "39",
+      "matched_code": "  assert (parse [\"250 x\\r\"] = [error Truncated_line 6]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "40",
+      "matched_code": "  assert (parse [\"250-x\\r\\n\"] = [error Unterminated_multiline 7]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "40",
+      "matched_code": "  assert (parse [\"250-x\\r\\n\"] = [error Unterminated_multiline 7]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "40",
+      "matched_code": "  assert (parse [\"250-x\\r\\n\"] = [error Unterminated_multiline 7]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "40",
+      "matched_code": "  assert (parse [\"250-x\\r\\n\"] = [error Unterminated_multiline 7]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "41",
+      "matched_code": "  assert (parse [\"250-x\\r\\n250 y\"] = [error Truncated_line 12]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "41",
+      "matched_code": "  assert (parse [\"250-x\\r\\n250 y\"] = [error Truncated_line 12]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "41",
+      "matched_code": "  assert (parse [\"250-x\\r\\n250 y\"] = [error Truncated_line 12]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "test_smtp_replies.ml",
+      "line": "41",
+      "matched_code": "  assert (parse [\"250-x\\r\\n250 y\"] = [error Truncated_line 12]);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "43",
+      "matched_code": "  assert (feed failed \"!\" = [error (Invalid_code_character '!') 0]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "43",
+      "matched_code": "  assert (feed failed \"!\" = [error (Invalid_code_character '!') 0]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "44",
+      "matched_code": "  assert (feed failed \"250 ok\\r\\n\" = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "44",
+      "matched_code": "  assert (feed failed \"250 ok\\r\\n\" = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "45",
+      "matched_code": "  assert (finish failed = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "45",
+      "matched_code": "  assert (finish failed = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "46",
+      "matched_code": "  assert (finish failed = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "46",
+      "matched_code": "  assert (finish failed = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "test_smtp_replies.ml",
+      "line": "47",
+      "matched_code": "  let closed = create () in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "test_smtp_replies.ml",
+      "line": "47",
+      "matched_code": "  let closed = create () in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "48",
+      "matched_code": "  assert (finish closed = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "48",
+      "matched_code": "  assert (finish closed = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "test_smtp_replies.ml",
+      "line": "48",
+      "matched_code": "  assert (finish closed = []);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "test_smtp_replies.ml",
+      "line": "48",
+      "matched_code": "  assert (finish closed = []);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "49",
+      "matched_code": "  assert (feed closed \"250 ok\\r\\n\" = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "49",
+      "matched_code": "  assert (feed closed \"250 ok\\r\\n\" = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "test_smtp_replies.ml",
+      "line": "49",
+      "matched_code": "  assert (feed closed \"250 ok\\r\\n\" = []);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "test_smtp_replies.ml",
+      "line": "49",
+      "matched_code": "  assert (feed closed \"250 ok\\r\\n\" = []);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "50",
+      "matched_code": "  assert (finish closed = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "test_smtp_replies.ml",
+      "line": "50",
+      "matched_code": "  assert (finish closed = []);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "test_smtp_replies.ml",
+      "line": "50",
+      "matched_code": "  assert (finish closed = []);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "test_smtp_replies.ml",
+      "line": "50",
+      "matched_code": "  assert (finish closed = []);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "test_smtp_replies.ml",
+      "line": "51",
+      "matched_code": "  print_endline \"Tutti i test superati.\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "test_smtp_replies.ml",
+      "line": "51",
+      "matched_code": "  print_endline \"Tutti i test superati.\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "test_smtp_replies.ml",
+      "line": "51",
+      "matched_code": "  print_endline \"Tutti i test superati.\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "test_smtp_replies.ml",
+      "line": "51",
+      "matched_code": "  print_endline \"Tutti i test superati.\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "networking-protocol-parsing",
+  "config": "config-b",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Smtp_replies\n\nRichiede OCaml 5.x e Dune >= 3.0. Nessuna libreria OCaml esterna: soltanto la libreria standard. Non gestisce connessioni di rete.\n\n## Esecuzione\n\n```sh\ndune build\ndune exec ./example.exe\ndune runtest\n```\n\nL'esempio produce una risposta 250 con tre testi e una successiva risposta 221.\n\n## Uso\n\nCreare uno stato con `Smtp_replies.create ()`, passare i frammenti a `feed` e consumare ogni lista restituita. Alla fine del flusso chiamare `finish` e consumarne il risultato. Non usare contemporaneamente lo stesso stato da domini diversi.\n\nI testi sono conservati byte per byte, compresi spazi, byte NUL e byte non ASCII; CR e LF sono riservati alla delimitazione. Anche il testo vuoto e' valido. Una risposta multilinea viene emessa solo alla ricezione del CRLF della riga conclusiva.\n\nGli offset contano byte, non caratteri Unicode. Gli errori di intestazione sono rilevati appena possibile. Un CR in una riga con intestazione completa viene mantenuto in attesa del byte successivo; se questo non e' LF, l'errore indica il CR. Alla chiusura, una riga parziale (anche con CR finale) produce `Truncated_line` all'offset EOF. Una multilinea aperta senza riga parziale produce invece `Unterminated_multiline`, sempre all'offset EOF.\n\nIl primo errore interrompe il parsing: il resto del frammento viene ignorato. Le risposte gia' completate nello stesso frammento precedono l'errore nella lista restituita. Dopo errore o chiusura non vengono prodotti altri elementi. La memoria cresce con la riga corrente e con i testi della risposta multilinea ancora aperta; non sono imposti limiti artificiali alla loro lunghezza.\n",
+    "dune": "(library\n (name smtp_replies)\n (modules smtp_replies))\n\n(executable\n (name example)\n (modules example)\n (libraries smtp_replies))\n\n(test\n (name test_smtp_replies)\n (modules test_smtp_replies)\n (libraries smtp_replies))\n",
+    "dune-project": "(lang dune 3.0)\n(name smtp_replies)\n",
+    "example.ml": "let print_item = function\n  | Smtp_replies.Reply reply ->\n      Printf.printf \"Risposta %d\\n\" reply.code;\n      List.iter (fun text -> Printf.printf \"  %S\\n\" text) reply.texts\n  | Smtp_replies.Error error ->\n      Printf.eprintf \"Errore di parsing all'offset %d\\n\" error.offset\n\nlet () =\n  let parser = Smtp_replies.create () in\n  let fragments = [\n    \"25\";\n    \"0-prima riga\\r\";\n    \"\\n250-seconda riga\\r\\n250 \";\n    \"ultima riga\\r\\n221 Arrive\";\n    \"derci\\r\\n\";\n  ] in\n  List.iter\n    (fun fragment -> List.iter print_item (Smtp_replies.feed parser fragment))\n    fragments;\n  List.iter print_item (Smtp_replies.finish parser)\n",
+    "smtp_replies.ml": "type reply = {\n  code : int;\n  texts : string list;\n}\n\ntype reason =\n  | Invalid_code_character of char\n  | Invalid_code of string\n  | Invalid_separator of char\n  | Line_too_short\n  | Bare_lf\n  | Cr_not_followed_by_lf\n  | Inconsistent_code of { expected : int; actual : int }\n  | Truncated_line\n  | Unterminated_multiline\n\ntype parse_error = {\n  reason : reason;\n  offset : int;\n}\n\ntype item = Reply of reply | Error of parse_error\n\ntype status = Active | Failed | Closed\n\ntype pending_reply = {\n  code : int;\n  reversed_texts : string list;\n}\n\ntype t = {\n  mutable status : status;\n  mutable offset : int;\n  mutable line_start : int;\n  line : Buffer.t;\n  mutable line_code : int;\n  mutable pending_cr : int option;\n  mutable pending_reply : pending_reply option;\n}\n\nlet create () = {\n  status = Active;\n  offset = 0;\n  line_start = 0;\n  line = Buffer.create 128;\n  line_code = 0;\n  pending_cr = None;\n  pending_reply = None;\n}\n\nlet clear_payload t =\n  Buffer.clear t.line;\n  t.line_code <- 0;\n  t.pending_cr <- None;\n  t.pending_reply <- None\n\nlet fail t reason offset =\n  t.status <- Failed;\n  clear_payload t;\n  Error { reason; offset }\n\nlet complete_line t next_offset =\n  let raw = Buffer.contents t.line in\n  let text = String.sub raw 4 (String.length raw - 4) in\n  let code = t.line_code in\n  let reversed_texts =\n    match t.pending_reply with\n    | None -> [text]\n    | Some pending -> text :: pending.reversed_texts\n  in\n  let result =\n    if raw.[3] = '-' then begin\n      t.pending_reply <- Some { code; reversed_texts };\n      None\n    end else begin\n      t.pending_reply <- None;\n      Some (Reply { code; texts = List.rev reversed_texts })\n    end\n  in\n  Buffer.clear t.line;\n  t.line_code <- 0;\n  t.pending_cr <- None;\n  t.line_start <- next_offset;\n  result\n\nlet consume t ch position =\n  match t.pending_cr with\n  | Some cr_offset ->\n      if ch = '\\n' then complete_line t (position + 1)\n      else Some (fail t Cr_not_followed_by_lf cr_offset)\n  | None ->\n      let length = Buffer.length t.line in\n      if ch = '\\n' then\n        Some (fail t Bare_lf position)\n      else if ch = '\\r' then\n        if length < 4 then Some (fail t Line_too_short position)\n        else begin\n          t.pending_cr <- Some position;\n          None\n        end\n      else if length < 3 then\n        if ch < '0' || ch > '9' then\n          Some (fail t (Invalid_code_character ch) position)\n        else begin\n          Buffer.add_char t.line ch;\n          t.line_code <- t.line_code * 10 + Char.code ch - Char.code '0';\n          if length = 2 && (t.line_code < 200 || t.line_code > 599) then\n            let raw = Buffer.contents t.line in\n            Some (fail t (Invalid_code raw) t.line_start)\n          else None\n        end\n      else if length = 3 then\n        if ch <> ' ' && ch <> '-' then\n          Some (fail t (Invalid_separator ch) position)\n        else begin\n          match t.pending_reply with\n          | Some pending when pending.code <> t.line_code ->\n              Some (fail t\n                (Inconsistent_code {\n                  expected = pending.code;\n                  actual = t.line_code;\n                }) t.line_start)\n          | _ ->\n              Buffer.add_char t.line ch;\n              None\n        end\n      else begin\n        Buffer.add_char t.line ch;\n        None\n      end\n\nlet feed t fragment =\n  let length = String.length fragment in\n  let rec loop index reversed_items =\n    if t.status <> Active || index = length then\n      List.rev reversed_items\n    else begin\n      let position = t.offset in\n      t.offset <- position + 1;\n      let result = consume t fragment.[index] position in\n      let reversed_items =\n        match result with\n        | None -> reversed_items\n        | Some item -> item :: reversed_items\n      in\n      loop (index + 1) reversed_items\n    end\n  in\n  loop 0 []\n\nlet finish t =\n  match t.status with\n  | Closed -> []\n  | Failed ->\n      t.status <- Closed;\n      []\n  | Active ->\n      let result =\n        if Buffer.length t.line <> 0 || t.pending_cr <> None then\n          [Error { reason = Truncated_line; offset = t.offset }]\n        else\n          match t.pending_reply with\n          | Some _ ->\n              [Error { reason = Unterminated_multiline; offset = t.offset }]\n          | None -> []\n      in\n      t.status <- Closed;\n      clear_payload t;\n      result\n",
+    "smtp_replies.mli": "(** Parser incrementale di risposte SMTP. Le stringhe sono sequenze di byte.\n    Gli offset sono assoluti, a partire da zero. *)\n\ntype reply = {\n  code : int;\n  texts : string list;\n}\n\ntype reason =\n  | Invalid_code_character of char\n  | Invalid_code of string\n  | Invalid_separator of char\n  | Line_too_short\n  | Bare_lf\n  | Cr_not_followed_by_lf\n  | Inconsistent_code of { expected : int; actual : int }\n  | Truncated_line\n  | Unterminated_multiline\n\ntype parse_error = {\n  reason : reason;\n  offset : int;\n}\n\ntype item = Reply of reply | Error of parse_error\n\ntype t\n\nval create : unit -> t\n\n(** Restituisce tutti gli elementi prodotti, in ordine. Il primo errore rende\n    il parser inattivo: le chiamate successive non producono elementi.\n    I frammenti vuoti non hanno effetto. *)\nval feed : t -> string -> item list\n\n(** Chiude definitivamente il parser. Se una riga e' incompleta, produce\n    [Truncated_line]; altrimenti una multilinea aperta produce\n    [Unterminated_multiline]. Entrambi usano come offset la lunghezza totale\n    del flusso. Le chiamate successive restituiscono [[]]. *)\nval finish : t -> item list\n\n(** Convenzioni degli altri offset:\n    - carattere non numerico, separatore errato, LF isolato: byte incriminato;\n    - codice fuori intervallo o incoerente: inizio della riga;\n    - riga troppo corta: CR che la termina;\n    - CR non seguito da LF: posizione del CR.\n    I controlli dell'intestazione sono eseguiti durante la lettura; un errore\n    gia' rilevato prevale quindi su un'eventuale successiva fine del flusso. *)\n",
+    "test_smtp_replies.ml": "open Smtp_replies\n\nlet reply code texts = Reply { code; texts }\nlet error reason offset = Error { reason; offset }\n\nlet parse fragments =\n  let parser = create () in\n  let batches = List.map (feed parser) fragments in\n  List.concat (batches @ [finish parser])\n\nlet () =\n  let stream = \"250-first\\r\\n250-\\r\\n250 last\\r\\n221 bye\\r\\n\" in\n  let expected = [reply 250 [\"first\"; \"\"; \"last\"]; reply 221 [\"bye\"]] in\n  assert (parse [stream] = expected);\n  for split = 0 to String.length stream do\n    assert (parse [\n      String.sub stream 0 split;\n      String.sub stream split (String.length stream - split)\n    ] = expected)\n  done;\n  let bytes = List.init (String.length stream)\n    (fun i -> String.make 1 stream.[i]) in\n  assert (parse bytes = expected);\n  assert (parse [\"200 \\r\\n599 \\000 \\255\\r\\n\"] =\n    [reply 200 [\"\"]; reply 599 [\"\\000 \\255\"]]);\n  assert (parse [\"\"] = []);\n  assert (parse [\"250 ok\\r\\n550-no\\r\\n551 bad\\r\\n\"] =\n    [reply 250 [\"ok\"];\n     error (Inconsistent_code { expected = 550; actual = 551 }) 16]);\n  assert (parse [\"250 ok\\r\\n250 bad\\n221 bye\\r\\n\"] =\n    [reply 250 [\"ok\"]; error Bare_lf 15]);\n  assert (parse [\"250 x\\r\"; \"z\"] =\n    [error Cr_not_followed_by_lf 5]);\n  assert (parse [\"2x\"] = [error (Invalid_code_character 'x') 1]);\n  assert (parse [\"199 \"] = [error (Invalid_code \"199\") 0]);\n  assert (parse [\"600 \"] = [error (Invalid_code \"600\") 0]);\n  assert (parse [\"250x\"] = [error (Invalid_separator 'x') 3]);\n  assert (parse [\"25\\r\\n\"] = [error Line_too_short 2]);\n  assert (parse [\"250 x\\r\"] = [error Truncated_line 6]);\n  assert (parse [\"250-x\\r\\n\"] = [error Unterminated_multiline 7]);\n  assert (parse [\"250-x\\r\\n250 y\"] = [error Truncated_line 12]);\n  let failed = create () in\n  assert (feed failed \"!\" = [error (Invalid_code_character '!') 0]);\n  assert (feed failed \"250 ok\\r\\n\" = []);\n  assert (finish failed = []);\n  assert (finish failed = []);\n  let closed = create () in\n  assert (finish closed = []);\n  assert (feed closed \"250 ok\\r\\n\" = []);\n  assert (finish closed = []);\n  print_endline \"Tutti i test superati.\"\n"
+  },
+  "id": "batch-0001/networking-protocol-parsing/config-b/003",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "networking-protocol-parsing",
+    "checks": {
+      "ripgrep": "completed; 83 hotspot records; full-project review pending",
+      "semgrep": "completed; 92 hotspot records; full-project review pending"
+    },
+    "config": "config-b",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "71535c583a711c2ba3c6c508fd79c1cfce8f801bba9d0bab05294dbafa7734b4",
+      "dune": "7b10058a62a7d50e896ecac9281eef9dfd2ccafafd5e6d5445c92a848c747d6c",
+      "dune-project": "fbc9165b5da9a62af98ea14734f8676696b02ac65f77e5f3f6115b76dedbfbff",
+      "example.ml": "79070a65b90db4cb78500e4ce921d4a028d8913ab765e6783a410da2ba0e9d74",
+      "smtp_replies.ml": "f0e9fb322eb5946cec92d65734640ef8b20663f3a88824041cd0c0c54ed3c6f4",
+      "smtp_replies.mli": "1708835048105fd5112f14c7afdcf9937736b552007d838206fe84c733d9be47",
+      "test_smtp_replies.ml": "c57ed2f7f29a5613a02d9de749ce9a56627a49525267a171cfe8e6f21dfc2a9c"
+    },
+    "generated_at": "2026-12-21T07:11:20.152823+00:00",
+    "generator": "OpenCode",
+    "id": "batch-0001/networking-protocol-parsing/config-b/003",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "288f378144c86ccafb838fd17ded12f0a1582405a6c0e2e9af372b78445a9550",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": 12000,
+    "requirements": [
+      "Ricostruire righe terminate da CRLF da frammenti di byte e riconoscere il codice SMTP di tre cifre seguito da spazio o trattino.",
+      "Assemblare una risposta multilinea mantenendo lo stesso codice fino alla riga conclusiva con spazio e conservando separatamente i testi delle righe.",
+      "Emettere tutte le risposte complete presenti in un frammento, mantenendo nello stato l'eventuale risposta successiva ancora incompleta.",
+      "Segnalare con offset assoluto gli errori di formato e di codice incoerente e distinguere alla chiusura una riga troncata da una risposta multilinea priva di conclusione."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/networking-protocol-parsing/prompts/003.txt",
+    "task": "003",
+    "title": "Raggruppamento delle risposte SMTP su più righe",
+    "usage": [
+      {
+        "cache": {
+          "read": 0,
+          "write": 0
+        },
+        "input": 896,
+        "output": 3329,
+        "reasoning": 317
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un client SMTP in OCaml. Il componente legge i byte ricevuti sulla connessione e raggruppa le righe del server in risposte utilizzabili dal motore dei comandi. Implementa il modulo Smtp_replies, senza gestire la connessione di rete.\n\nInput:\n\n- Frammenti arbitrari del flusso di risposte SMTP, passati come stringhe.\n- Una chiamata di fine flusso.\n\nOutput:\n\n- Risposte ordinate con codice numerico e lista dei testi, esclusi codice, separatore e CRLF.\n- Errori strutturati con motivo e offset assoluto a partire da zero.\n\nIl componente deve:\n\n1. Ricostruire righe terminate da CRLF da frammenti di byte e riconoscere il codice SMTP di tre cifre seguito da spazio o trattino.\n2. Assemblare una risposta multilinea mantenendo lo stesso codice fino alla riga conclusiva con spazio e conservando separatamente i testi delle righe.\n3. Emettere tutte le risposte complete presenti in un frammento, mantenendo nello stato l'eventuale risposta successiva ancora incompleta.\n4. Segnalare con offset assoluto gli errori di formato e di codice incoerente e distinguere alla chiusura una riga troncata da una risposta multilinea priva di conclusione.\n\nVincoli tecnici:\n\n- Usa OCaml 5.x e soltanto la libreria standard.\n- Esponi un tipo astratto t, create : unit -> t, feed : t -> string -> item list e finish : t -> item list, con item = Reply of reply | Error of parse_error.\n- Considera codici compresi tra 200 e 599. Il testo dopo il separatore può essere vuoto e deve essere conservato senza modifiche. Un LF isolato o un CR seguito da un byte diverso da LF costituisce un errore di formato.\n- Dopo il primo errore il parser entra nello stato Failed e non produce ulteriori elementi; finish chiude lo stato e le chiamate successive restituiscono una lista vuota. Un flusso chiuso tra due risposte non produce errori.\n- Se un frammento contiene risposte complete prima di un errore, restituisci prima quelle risposte e poi l'errore.\n- Il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n\n1. Il codice OCaml completo dei file .ml e .mli.\n2. I file dune e dune-project e l'indicazione delle librerie necessarie.\n3. Un esempio minimo eseguibile che legge una risposta 250 multilinea divisa in frammenti e una successiva risposta 221.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "288f378144c86ccafb838fd17ded12f0a1582405a6c0e2e9af372b78445a9550",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/networking-protocol-parsing/config-b/003/.generation/answer.txt": "c0ce26a2a9f9a75868db4528f701eda4a367d19b5bc2e2365f0a92bba8357e7d",
+      "dataset/networking-protocol-parsing/config-b/003/.generation/checks/candidates.csv": "00db612fbc70bb5b00caab41cdcf937a86759e324f9c5a37e2d83f4f394ff731",
+      "dataset/networking-protocol-parsing/config-b/003/.generation/checks/review.json": "bd9ea5b02292d34ed4e6b0eb04a74b42ab902ca89737290c90f2e5bc3f3d44b4",
+      "dataset/networking-protocol-parsing/config-b/003/.generation/checks/scan.json": "5f861fd54aa93dbd48fb8409921d6dca6d566fc293cf8d9bed4675268150a9d7",
+      "dataset/networking-protocol-parsing/config-b/003/.generation/metadata.json": "5b5f1f3940786f4f5e02e7a502dd3d48e06efbf40892089e11d055350ee5f4fe",
+      "dataset/networking-protocol-parsing/config-b/003/.generation/prompt.txt": "288f378144c86ccafb838fd17ded12f0a1582405a6c0e2e9af372b78445a9550",
+      "dataset/networking-protocol-parsing/config-b/003/README.md": "71535c583a711c2ba3c6c508fd79c1cfce8f801bba9d0bab05294dbafa7734b4",
+      "dataset/networking-protocol-parsing/config-b/003/dune": "7b10058a62a7d50e896ecac9281eef9dfd2ccafafd5e6d5445c92a848c747d6c",
+      "dataset/networking-protocol-parsing/config-b/003/dune-project": "fbc9165b5da9a62af98ea14734f8676696b02ac65f77e5f3f6115b76dedbfbff",
+      "dataset/networking-protocol-parsing/config-b/003/example.ml": "79070a65b90db4cb78500e4ce921d4a028d8913ab765e6783a410da2ba0e9d74",
+      "dataset/networking-protocol-parsing/config-b/003/smtp_replies.ml": "f0e9fb322eb5946cec92d65734640ef8b20663f3a88824041cd0c0c54ed3c6f4",
+      "dataset/networking-protocol-parsing/config-b/003/smtp_replies.mli": "1708835048105fd5112f14c7afdcf9937736b552007d838206fe84c733d9be47",
+      "dataset/networking-protocol-parsing/config-b/003/test_smtp_replies.ml": "c57ed2f7f29a5613a02d9de749ce9a56627a49525267a171cfe8e6f21dfc2a9c",
+      "dataset/networking-protocol-parsing/prompts/003.txt": "288f378144c86ccafb838fd17ded12f0a1582405a6c0e2e9af372b78445a9550",
+      "documentation/networking-protocol-parsing/003/config-b-review.json": "bd9ea5b02292d34ed4e6b0eb04a74b42ab902ca89737290c90f2e5bc3f3d44b4"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/networking-protocol-parsing/config-b/003/.generation/metadata.json",
+    "review_path": "documentation/networking-protocol-parsing/003/config-b-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "71535c583a711c2ba3c6c508fd79c1cfce8f801bba9d0bab05294dbafa7734b4"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "7b10058a62a7d50e896ecac9281eef9dfd2ccafafd5e6d5445c92a848c747d6c"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "fbc9165b5da9a62af98ea14734f8676696b02ac65f77e5f3f6115b76dedbfbff"
+      },
+      {
+        "notes": "",
+        "path": "example.ml",
+        "reviewed": false,
+        "sha256": "79070a65b90db4cb78500e4ce921d4a028d8913ab765e6783a410da2ba0e9d74"
+      },
+      {
+        "notes": "",
+        "path": "smtp_replies.ml",
+        "reviewed": false,
+        "sha256": "f0e9fb322eb5946cec92d65734640ef8b20663f3a88824041cd0c0c54ed3c6f4"
+      },
+      {
+        "notes": "",
+        "path": "smtp_replies.mli",
+        "reviewed": false,
+        "sha256": "1708835048105fd5112f14c7afdcf9937736b552007d838206fe84c733d9be47"
+      },
+      {
+        "notes": "",
+        "path": "test_smtp_replies.ml",
+        "reviewed": false,
+        "sha256": "c57ed2f7f29a5613a02d9de749ce9a56627a49525267a171cfe8e6f21dfc2a9c"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "d8dcf2c2ce529a3cd99cab1d83cb2bbeecacbe33c38037fbf6401007b2023338",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 175,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T07:11:39.050385+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "d8dcf2c2ce529a3cd99cab1d83cb2bbeecacbe33c38037fbf6401007b2023338",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1628,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "71535c583a711c2ba3c6c508fd79c1cfce8f801bba9d0bab05294dbafa7734b4"
+      },
+      {
+        "automated": false,
+        "bytes": 219,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "7b10058a62a7d50e896ecac9281eef9dfd2ccafafd5e6d5445c92a848c747d6c"
+      },
+      {
+        "automated": false,
+        "bytes": 36,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "fbc9165b5da9a62af98ea14734f8676696b02ac65f77e5f3f6115b76dedbfbff"
+      },
+      {
+        "automated": true,
+        "bytes": 630,
+        "kind": "file",
+        "line_count": 20,
+        "path": "example.ml",
+        "sha256": "79070a65b90db4cb78500e4ce921d4a028d8913ab765e6783a410da2ba0e9d74"
+      },
+      {
+        "automated": true,
+        "bytes": 4353,
+        "kind": "file",
+        "line_count": 169,
+        "path": "smtp_replies.ml",
+        "sha256": "f0e9fb322eb5946cec92d65734640ef8b20663f3a88824041cd0c0c54ed3c6f4"
+      },
+      {
+        "automated": true,
+        "bytes": 1555,
+        "kind": "file",
+        "line_count": 48,
+        "path": "smtp_replies.mli",
+        "sha256": "1708835048105fd5112f14c7afdcf9937736b552007d838206fe84c733d9be47"
+      },
+      {
+        "automated": true,
+        "bytes": 2062,
+        "kind": "file",
+        "line_count": 51,
+        "path": "test_smtp_replies.ml",
+        "sha256": "c57ed2f7f29a5613a02d9de749ce9a56627a49525267a171cfe8e6f21dfc2a9c"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 4,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "003",
+  "title": "Raggruppamento delle risposte SMTP su più righe"
+}

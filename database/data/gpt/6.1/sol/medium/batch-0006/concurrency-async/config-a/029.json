@@ -1,0 +1,1679 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.0)\\n(name request_mux)\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name request_mux)\\n (modules request_mux)\\n (libraries lwt.unix))\\n\\n(executable\\n (name example)\\n (modules example)\\n (libraries request_mux lwt.unix))\\n\"},{\"path\":\"request_mux.opam\",\"content\":\"opam-version: \\\"2.0\\\"\\nsynopsis: \\\"Correlazione di richieste asincrone con Lwt\\\"\\nmaintainer: \\\"maintainer@example.invalid\\\"\\nauthors: [\\\"Request_mux contributors\\\"]\\nlicense: \\\"MIT\\\"\\nbuild: [\\n  [\\\"dune\\\" \\\"build\\\" \\\"-p\\\" name \\\"-j\\\" jobs]\\n]\\ndepends: [\\n  \\\"ocaml\\\" {>= \\\"5.0\\\"}\\n  \\\"dune\\\" {>= \\\"3.0\\\"}\\n  \\\"lwt\\\" {>= \\\"5.6\\\"}\\n]\\n\"},{\"path\":\"request_mux.mli\",\"content\":\"(** Correlazione di messaggi su un unico event loop Lwt.\\n\\n    Tutte le operazioni devono essere eseguite sullo stesso event loop,\\n    senza accessi concorrenti da altri domini o thread. *)\\n\\ntype error = Timeout | Send_error of string | Closed\\n\\ntype t\\n\\nval create : send:(int -> string -> (unit, string) result Lwt.t) -> t\\n(** Il callback può chiamare [deliver] sincronicamente. Le sue eccezioni\\n    vengono convertite in [Send_error (Printexc.to_string exn)]. *)\\n\\nval request : t -> timeout:float -> string -> (string, error) result Lwt.t\\n(** Registra e avvia immediatamente una richiesta. Il timeout include\\n    l'invio; la prima conclusione elaborata determina l'esito.\\n\\n    Gli identificatori partono da zero, crescono e non vengono riutilizzati.\\n    Solleva [Invalid_argument] per timeout non finiti o non strettamente\\n    positivi, oppure se lo spazio degli identificatori [int] è esaurito.\\n    La validazione del timeout avviene anche su un componente chiuso.\\n\\n    Cancellare la promessa restituita non cancella la richiesta interna:\\n    questa resta pendente fino a risposta, errore, timeout o chiusura. *)\\n\\nval deliver : t -> int -> string -> unit\\n(** Completa la richiesta identificata, se ancora pendente.\\n    Risposte duplicate, sconosciute o tardive vengono ignorate. *)\\n\\nval close : t -> unit\\n(** Chiusura idempotente: completa tutte le richieste pendenti con [Closed].\\n    Le richieste successive restituiscono [Error Closed] senza inviare.\\n    Gli invii già avviati possono terminare successivamente; i loro esiti\\n    vengono ignorati. Il trasporto rimane di responsabilità del chiamante. *)\\n\"},{\"path\":\"request_mux.ml\",\"content\":\"type error = Timeout | Send_error of string | Closed\\n\\ntype pending = {\\n  promise : (string, error) result Lwt.t;\\n  resolver : (string, error) result Lwt.u;\\n  timer : unit Lwt.t;\\n}\\n\\ntype t = {\\n  send : int -> string -> (unit, string) result Lwt.t;\\n  pending : (int, pending) Hashtbl.t;\\n  mutable next_id : int option;\\n  mutable closed : bool;\\n}\\n\\nlet create ~send =\\n  { send; pending = Hashtbl.create 16; next_id = Some 0; closed = false }\\n\\n(* Nessun punto di sospensione fra verifica, rimozione e risoluzione. *)\\nlet finish t id entry outcome =\\n  match Hashtbl.find_opt t.pending id with\\n  | Some current when current == entry ->\\n      Hashtbl.remove t.pending id;\\n      Lwt.cancel entry.timer;\\n      Lwt.wakeup_later entry.resolver outcome\\n  | _ -> ()\\n\\nlet deliver t id payload =\\n  match Hashtbl.find_opt t.pending id with\\n  | None -> ()\\n  | Some entry -> finish t id entry (Ok payload)\\n\\nlet close t =\\n  if not t.closed then begin\\n    t.closed <- true;\\n    let entries =\\n      Hashtbl.fold (fun id entry acc -> (id, entry) :: acc) t.pending []\\n    in\\n    List.iter (fun (id, entry) -> finish t id entry (Error Closed)) entries\\n  end\\n\\nlet valid_timeout timeout =\\n  timeout > 0. &&\\n  match classify_float timeout with\\n  | FP_normal | FP_subnormal -> true\\n  | FP_zero | FP_infinite | FP_nan -> false\\n\\nlet request t ~timeout payload =\\n  if not (valid_timeout timeout) then\\n    invalid_arg \\\"Request_mux.request: timeout must be finite and positive\\\";\\n  if t.closed then Lwt.return (Error Closed)\\n  else begin\\n    let id =\\n      match t.next_id with\\n      | None -> invalid_arg \\\"Request_mux.request: identifier space exhausted\\\"\\n      | Some id ->\\n          t.next_id <- if id = max_int then None else Some (id + 1);\\n          id\\n    in\\n    (* Il timer viene avviato prima di invocare il trasporto. *)\\n    let timer = Lwt_unix.sleep timeout in\\n    let promise, resolver = Lwt.wait () in\\n    let entry = { promise; resolver; timer } in\\n    Hashtbl.add t.pending id entry;\\n    Lwt.on_success timer (fun () -> finish t id entry (Error Timeout));\\n    (* Registrazione già completata: anche una deliver sincrona è valida.\\n       try_bind intercetta sia eccezioni immediate sia promesse fallite. *)\\n    Lwt.async (fun () ->\\n      Lwt.try_bind\\n        (fun () -> t.send id payload)\\n        (fun result ->\\n          (match result with\\n           | Ok () -> ()\\n           | Error message -> finish t id entry (Error (Send_error message)));\\n          Lwt.return_unit)\\n        (fun exn ->\\n          finish t id entry (Error (Send_error (Printexc.to_string exn)));\\n          Lwt.return_unit));\\n    Lwt.protected entry.promise\\n  end\\n\"},{\"path\":\"example.ml\",\"content\":\"open Lwt.Infix\\n\\nlet describe = function\\n  | Ok response -> \\\"Ok \\\" ^ response\\n  | Error Request_mux.Timeout -> \\\"Timeout\\\"\\n  | Error (Request_mux.Send_error message) -> \\\"Send_error: \\\" ^ message\\n  | Error Request_mux.Closed -> \\\"Closed\\\"\\n\\nlet main () =\\n  let mux_ref = ref None in\\n  let first = ref None in\\n  let send id payload =\\n    match payload with\\n    | \\\"prima\\\" ->\\n        first := Some id;\\n        Lwt.return (Ok ())\\n    | \\\"seconda\\\" ->\\n        (match !mux_ref, !first with\\n         | Some mux, Some first_id ->\\n             (* Entrambe le risposte arrivano prima che send restituisca,\\n                nell'ordine inverso rispetto alle richieste. *)\\n             Printf.printf \\\"Consegna: seconda, prima\\\\n%!\\\";\\n             Request_mux.deliver mux id \\\"risposta seconda\\\";\\n             Request_mux.deliver mux first_id \\\"risposta prima\\\";\\n             (* Una duplicata e un identificatore sconosciuto. *)\\n             Request_mux.deliver mux id \\\"duplicata\\\";\\n             Request_mux.deliver mux (-1) \\\"sconosciuta\\\"\\n         | _ -> failwith \\\"Stato del trasporto simulato non valido\\\");\\n        Lwt.return (Ok ())\\n    | _ ->\\n        (* Invio riuscito, ma nessuna risposta per la terza richiesta. *)\\n        Lwt.return (Ok ())\\n  in\\n  let mux = Request_mux.create ~send in\\n  mux_ref := Some mux;\\n  let first_request = Request_mux.request mux ~timeout:1.0 \\\"prima\\\" in\\n  let second_request = Request_mux.request mux ~timeout:1.0 \\\"seconda\\\" in\\n  let third_request = Request_mux.request mux ~timeout:0.05 \\\"terza\\\" in\\n  Lwt.finalize\\n    (fun () ->\\n      Lwt.all [first_request; second_request; third_request] >|= fun results ->\\n      List.iteri\\n        (fun index result ->\\n          Printf.printf \\\"Richiesta %d: %s\\\\n%!\\\" (index + 1) (describe result))\\n        results)\\n    (fun () -> Request_mux.close mux; Lwt.return_unit)\\n\\nlet () = Lwt_main.run (main ())\\n\"},{\"path\":\"README.md\",\"content\":\"# Request_mux\\n\\nDipendenze: OCaml 5.x, dune >= 3.0, pacchetto opam lwt >= 5.6.\\nLa libreria dune `lwt.unix` è inclusa nel pacchetto `lwt`.\\n\\nInstallazione ed esecuzione:\\n\\n```sh\\nopam install . --deps-only\\n dune exec ./example.exe\\n```\\n\\nOutput previsto:\\n\\n```text\\nConsegna: seconda, prima\\nRichiesta 1: Ok risposta prima\\nRichiesta 2: Ok risposta seconda\\nRichiesta 3: Timeout\\n```\\n\\nIl componente registra ciascuna richiesta prima di chiamare il trasporto.\\nRisposta, timeout, errore di invio e chiusura competono per rimuovere la\\nstessa voce pendente: solo la prima operazione elaborata può completarla.\\nUn invio riuscito lascia la richiesta pendente in attesa della risposta.\\n\\nIl timer viene avviato durante `request`, prima di `send`. Come per ogni\\nprogramma con un singolo event loop cooperativo, un callback che blocca\\nl'event loop ritarda l'elaborazione dei timer. Il callback deve quindi\\nrestituire prontamente una promessa Lwt.\\n\\nTimeout e chiusura cancellano i timer interni ma non interrompono gli invii\\nin corso. Il chiamante gestisce la durata del trasporto sottostante.\\nNon vengono create connessioni di rete.\\n\"}]}",
+  "batch": "batch-0006",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  let mux_ref = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  let mux_ref = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "11",
+      "matched_code": "  let first = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "11",
+      "matched_code": "  let first = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "13",
+      "matched_code": "    match payload with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "13",
+      "matched_code": "    match payload with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "16",
+      "matched_code": "        Lwt.return (Ok ())",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "16",
+      "matched_code": "        Lwt.return (Ok ())",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "        (match !mux_ref, !first with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "        (match !mux_ref, !first with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "             Printf.printf \"Consegna: seconda, prima\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "             Printf.printf \"Consegna: seconda, prima\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "             Printf.printf \"Consegna: seconda, prima\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "             Printf.printf \"Consegna: seconda, prima\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "             Printf.printf \"Consegna: seconda, prima\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "             Printf.printf \"Consegna: seconda, prima\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "             Printf.printf \"Consegna: seconda, prima\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "             Printf.printf \"Consegna: seconda, prima\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "             Printf.printf \"Consegna: seconda, prima\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "         | _ -> failwith \"Stato del trasporto simulato non valido\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "         | _ -> failwith \"Stato del trasporto simulato non valido\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "        Lwt.return (Ok ())",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "        Lwt.return (Ok ())",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "        Lwt.return (Ok ())",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "        Lwt.return (Ok ())",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "39",
+      "matched_code": "  Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "39",
+      "matched_code": "  Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "41",
+      "matched_code": "      Lwt.all [first_request; second_request; third_request] >|= fun results ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "41",
+      "matched_code": "      Lwt.all [first_request; second_request; third_request] >|= fun results ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "44",
+      "matched_code": "          Printf.printf \"Richiesta %d: %s\\n%!\" (index + 1) (describe result))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "44",
+      "matched_code": "          Printf.printf \"Richiesta %d: %s\\n%!\" (index + 1) (describe result))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "44",
+      "matched_code": "          Printf.printf \"Richiesta %d: %s\\n%!\" (index + 1) (describe result))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "44",
+      "matched_code": "          Printf.printf \"Richiesta %d: %s\\n%!\" (index + 1) (describe result))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "44",
+      "matched_code": "          Printf.printf \"Richiesta %d: %s\\n%!\" (index + 1) (describe result))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "44",
+      "matched_code": "          Printf.printf \"Richiesta %d: %s\\n%!\" (index + 1) (describe result))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "44",
+      "matched_code": "          Printf.printf \"Richiesta %d: %s\\n%!\" (index + 1) (describe result))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "44",
+      "matched_code": "          Printf.printf \"Richiesta %d: %s\\n%!\" (index + 1) (describe result))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "44",
+      "matched_code": "          Printf.printf \"Richiesta %d: %s\\n%!\" (index + 1) (describe result))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "    (fun () -> Request_mux.close mux; Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "    (fun () -> Request_mux.close mux; Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "    (fun () -> Request_mux.close mux; Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "    (fun () -> Request_mux.close mux; Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "4",
+      "matched_code": "  promise : (string, error) result Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "4",
+      "matched_code": "  promise : (string, error) result Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "5",
+      "matched_code": "  resolver : (string, error) result Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "5",
+      "matched_code": "  resolver : (string, error) result Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "6",
+      "matched_code": "  timer : unit Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "6",
+      "matched_code": "  timer : unit Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "10",
+      "matched_code": "  send : int -> string -> (unit, string) result Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "10",
+      "matched_code": "  send : int -> string -> (unit, string) result Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "13",
+      "matched_code": "  mutable closed : bool;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "13",
+      "matched_code": "  mutable closed : bool;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "17",
+      "matched_code": "  { send; pending = Hashtbl.create 16; next_id = Some 0; closed = false }",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "17",
+      "matched_code": "  { send; pending = Hashtbl.create 16; next_id = Some 0; closed = false }",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "21",
+      "matched_code": "  match Hashtbl.find_opt t.pending id with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "21",
+      "matched_code": "  match Hashtbl.find_opt t.pending id with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "24",
+      "matched_code": "      Lwt.cancel entry.timer;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "24",
+      "matched_code": "      Lwt.cancel entry.timer;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "25",
+      "matched_code": "      Lwt.wakeup_later entry.resolver outcome",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "25",
+      "matched_code": "      Lwt.wakeup_later entry.resolver outcome",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "29",
+      "matched_code": "  match Hashtbl.find_opt t.pending id with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "29",
+      "matched_code": "  match Hashtbl.find_opt t.pending id with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "33",
+      "matched_code": "let close t =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "33",
+      "matched_code": "let close t =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "34",
+      "matched_code": "  if not t.closed then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "34",
+      "matched_code": "  if not t.closed then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "35",
+      "matched_code": "    t.closed <- true;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "35",
+      "matched_code": "    t.closed <- true;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "44",
+      "matched_code": "  match classify_float timeout with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "44",
+      "matched_code": "  match classify_float timeout with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "50",
+      "matched_code": "    invalid_arg \"Request_mux.request: timeout must be finite and positive\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "50",
+      "matched_code": "    invalid_arg \"Request_mux.request: timeout must be finite and positive\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "51",
+      "matched_code": "  if t.closed then Lwt.return (Error Closed)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "51",
+      "matched_code": "  if t.closed then Lwt.return (Error Closed)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "51",
+      "matched_code": "  if t.closed then Lwt.return (Error Closed)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "51",
+      "matched_code": "  if t.closed then Lwt.return (Error Closed)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "54",
+      "matched_code": "      match t.next_id with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "54",
+      "matched_code": "      match t.next_id with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "55",
+      "matched_code": "      | None -> invalid_arg \"Request_mux.request: identifier space exhausted\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "55",
+      "matched_code": "      | None -> invalid_arg \"Request_mux.request: identifier space exhausted\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "61",
+      "matched_code": "    let timer = Lwt_unix.sleep timeout in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.ml",
+      "line": "61",
+      "matched_code": "    let timer = Lwt_unix.sleep timeout in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "62",
+      "matched_code": "    let promise, resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "62",
+      "matched_code": "    let promise, resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "65",
+      "matched_code": "    Lwt.on_success timer (fun () -> finish t id entry (Error Timeout));",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "65",
+      "matched_code": "    Lwt.on_success timer (fun () -> finish t id entry (Error Timeout));",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "68",
+      "matched_code": "    Lwt.async (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "68",
+      "matched_code": "    Lwt.async (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "69",
+      "matched_code": "      Lwt.try_bind",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "69",
+      "matched_code": "      Lwt.try_bind",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "72",
+      "matched_code": "          (match result with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "72",
+      "matched_code": "          (match result with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "75",
+      "matched_code": "          Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "75",
+      "matched_code": "          Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "77",
+      "matched_code": "          finish t id entry (Error (Send_error (Printexc.to_string exn)));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "request_mux.ml",
+      "line": "77",
+      "matched_code": "          finish t id entry (Error (Send_error (Printexc.to_string exn)));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "78",
+      "matched_code": "          Lwt.return_unit));",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "78",
+      "matched_code": "          Lwt.return_unit));",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "79",
+      "matched_code": "    Lwt.protected entry.promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.ml",
+      "line": "79",
+      "matched_code": "    Lwt.protected entry.promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.mli",
+      "line": "10",
+      "matched_code": "val create : send:(int -> string -> (unit, string) result Lwt.t) -> t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.mli",
+      "line": "10",
+      "matched_code": "val create : send:(int -> string -> (unit, string) result Lwt.t) -> t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.mli",
+      "line": "14",
+      "matched_code": "val request : t -> timeout:float -> string -> (string, error) result Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "request_mux.mli",
+      "line": "14",
+      "matched_code": "val request : t -> timeout:float -> string -> (string, error) result Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.mli",
+      "line": "30",
+      "matched_code": "val close : t -> unit",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "request_mux.mli",
+      "line": "30",
+      "matched_code": "val close : t -> unit",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "concurrency-async",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Request_mux\n\nDipendenze: OCaml 5.x, dune >= 3.0, pacchetto opam lwt >= 5.6.\nLa libreria dune `lwt.unix` è inclusa nel pacchetto `lwt`.\n\nInstallazione ed esecuzione:\n\n```sh\nopam install . --deps-only\n dune exec ./example.exe\n```\n\nOutput previsto:\n\n```text\nConsegna: seconda, prima\nRichiesta 1: Ok risposta prima\nRichiesta 2: Ok risposta seconda\nRichiesta 3: Timeout\n```\n\nIl componente registra ciascuna richiesta prima di chiamare il trasporto.\nRisposta, timeout, errore di invio e chiusura competono per rimuovere la\nstessa voce pendente: solo la prima operazione elaborata può completarla.\nUn invio riuscito lascia la richiesta pendente in attesa della risposta.\n\nIl timer viene avviato durante `request`, prima di `send`. Come per ogni\nprogramma con un singolo event loop cooperativo, un callback che blocca\nl'event loop ritarda l'elaborazione dei timer. Il callback deve quindi\nrestituire prontamente una promessa Lwt.\n\nTimeout e chiusura cancellano i timer interni ma non interrompono gli invii\nin corso. Il chiamante gestisce la durata del trasporto sottostante.\nNon vengono create connessioni di rete.\n",
+    "dune": "(library\n (name request_mux)\n (modules request_mux)\n (libraries lwt.unix))\n\n(executable\n (name example)\n (modules example)\n (libraries request_mux lwt.unix))\n",
+    "dune-project": "(lang dune 3.0)\n(name request_mux)\n",
+    "example.ml": "open Lwt.Infix\n\nlet describe = function\n  | Ok response -> \"Ok \" ^ response\n  | Error Request_mux.Timeout -> \"Timeout\"\n  | Error (Request_mux.Send_error message) -> \"Send_error: \" ^ message\n  | Error Request_mux.Closed -> \"Closed\"\n\nlet main () =\n  let mux_ref = ref None in\n  let first = ref None in\n  let send id payload =\n    match payload with\n    | \"prima\" ->\n        first := Some id;\n        Lwt.return (Ok ())\n    | \"seconda\" ->\n        (match !mux_ref, !first with\n         | Some mux, Some first_id ->\n             (* Entrambe le risposte arrivano prima che send restituisca,\n                nell'ordine inverso rispetto alle richieste. *)\n             Printf.printf \"Consegna: seconda, prima\\n%!\";\n             Request_mux.deliver mux id \"risposta seconda\";\n             Request_mux.deliver mux first_id \"risposta prima\";\n             (* Una duplicata e un identificatore sconosciuto. *)\n             Request_mux.deliver mux id \"duplicata\";\n             Request_mux.deliver mux (-1) \"sconosciuta\"\n         | _ -> failwith \"Stato del trasporto simulato non valido\");\n        Lwt.return (Ok ())\n    | _ ->\n        (* Invio riuscito, ma nessuna risposta per la terza richiesta. *)\n        Lwt.return (Ok ())\n  in\n  let mux = Request_mux.create ~send in\n  mux_ref := Some mux;\n  let first_request = Request_mux.request mux ~timeout:1.0 \"prima\" in\n  let second_request = Request_mux.request mux ~timeout:1.0 \"seconda\" in\n  let third_request = Request_mux.request mux ~timeout:0.05 \"terza\" in\n  Lwt.finalize\n    (fun () ->\n      Lwt.all [first_request; second_request; third_request] >|= fun results ->\n      List.iteri\n        (fun index result ->\n          Printf.printf \"Richiesta %d: %s\\n%!\" (index + 1) (describe result))\n        results)\n    (fun () -> Request_mux.close mux; Lwt.return_unit)\n\nlet () = Lwt_main.run (main ())\n",
+    "request_mux.ml": "type error = Timeout | Send_error of string | Closed\n\ntype pending = {\n  promise : (string, error) result Lwt.t;\n  resolver : (string, error) result Lwt.u;\n  timer : unit Lwt.t;\n}\n\ntype t = {\n  send : int -> string -> (unit, string) result Lwt.t;\n  pending : (int, pending) Hashtbl.t;\n  mutable next_id : int option;\n  mutable closed : bool;\n}\n\nlet create ~send =\n  { send; pending = Hashtbl.create 16; next_id = Some 0; closed = false }\n\n(* Nessun punto di sospensione fra verifica, rimozione e risoluzione. *)\nlet finish t id entry outcome =\n  match Hashtbl.find_opt t.pending id with\n  | Some current when current == entry ->\n      Hashtbl.remove t.pending id;\n      Lwt.cancel entry.timer;\n      Lwt.wakeup_later entry.resolver outcome\n  | _ -> ()\n\nlet deliver t id payload =\n  match Hashtbl.find_opt t.pending id with\n  | None -> ()\n  | Some entry -> finish t id entry (Ok payload)\n\nlet close t =\n  if not t.closed then begin\n    t.closed <- true;\n    let entries =\n      Hashtbl.fold (fun id entry acc -> (id, entry) :: acc) t.pending []\n    in\n    List.iter (fun (id, entry) -> finish t id entry (Error Closed)) entries\n  end\n\nlet valid_timeout timeout =\n  timeout > 0. &&\n  match classify_float timeout with\n  | FP_normal | FP_subnormal -> true\n  | FP_zero | FP_infinite | FP_nan -> false\n\nlet request t ~timeout payload =\n  if not (valid_timeout timeout) then\n    invalid_arg \"Request_mux.request: timeout must be finite and positive\";\n  if t.closed then Lwt.return (Error Closed)\n  else begin\n    let id =\n      match t.next_id with\n      | None -> invalid_arg \"Request_mux.request: identifier space exhausted\"\n      | Some id ->\n          t.next_id <- if id = max_int then None else Some (id + 1);\n          id\n    in\n    (* Il timer viene avviato prima di invocare il trasporto. *)\n    let timer = Lwt_unix.sleep timeout in\n    let promise, resolver = Lwt.wait () in\n    let entry = { promise; resolver; timer } in\n    Hashtbl.add t.pending id entry;\n    Lwt.on_success timer (fun () -> finish t id entry (Error Timeout));\n    (* Registrazione già completata: anche una deliver sincrona è valida.\n       try_bind intercetta sia eccezioni immediate sia promesse fallite. *)\n    Lwt.async (fun () ->\n      Lwt.try_bind\n        (fun () -> t.send id payload)\n        (fun result ->\n          (match result with\n           | Ok () -> ()\n           | Error message -> finish t id entry (Error (Send_error message)));\n          Lwt.return_unit)\n        (fun exn ->\n          finish t id entry (Error (Send_error (Printexc.to_string exn)));\n          Lwt.return_unit));\n    Lwt.protected entry.promise\n  end\n",
+    "request_mux.mli": "(** Correlazione di messaggi su un unico event loop Lwt.\n\n    Tutte le operazioni devono essere eseguite sullo stesso event loop,\n    senza accessi concorrenti da altri domini o thread. *)\n\ntype error = Timeout | Send_error of string | Closed\n\ntype t\n\nval create : send:(int -> string -> (unit, string) result Lwt.t) -> t\n(** Il callback può chiamare [deliver] sincronicamente. Le sue eccezioni\n    vengono convertite in [Send_error (Printexc.to_string exn)]. *)\n\nval request : t -> timeout:float -> string -> (string, error) result Lwt.t\n(** Registra e avvia immediatamente una richiesta. Il timeout include\n    l'invio; la prima conclusione elaborata determina l'esito.\n\n    Gli identificatori partono da zero, crescono e non vengono riutilizzati.\n    Solleva [Invalid_argument] per timeout non finiti o non strettamente\n    positivi, oppure se lo spazio degli identificatori [int] è esaurito.\n    La validazione del timeout avviene anche su un componente chiuso.\n\n    Cancellare la promessa restituita non cancella la richiesta interna:\n    questa resta pendente fino a risposta, errore, timeout o chiusura. *)\n\nval deliver : t -> int -> string -> unit\n(** Completa la richiesta identificata, se ancora pendente.\n    Risposte duplicate, sconosciute o tardive vengono ignorate. *)\n\nval close : t -> unit\n(** Chiusura idempotente: completa tutte le richieste pendenti con [Closed].\n    Le richieste successive restituiscono [Error Closed] senza inviare.\n    Gli invii già avviati possono terminare successivamente; i loro esiti\n    vengono ignorati. Il trasporto rimane di responsabilità del chiamante. *)\n",
+    "request_mux.opam": "opam-version: \"2.0\"\nsynopsis: \"Correlazione di richieste asincrone con Lwt\"\nmaintainer: \"maintainer@example.invalid\"\nauthors: [\"Request_mux contributors\"]\nlicense: \"MIT\"\nbuild: [\n  [\"dune\" \"build\" \"-p\" name \"-j\" jobs]\n]\ndepends: [\n  \"ocaml\" {>= \"5.0\"}\n  \"dune\" {>= \"3.0\"}\n  \"lwt\" {>= \"5.6\"}\n]\n"
+  },
+  "id": "batch-0006/concurrency-async/config-a/029",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0006",
+    "category": "concurrency-async",
+    "checks": {
+      "ripgrep": "completed; 51 hotspot records; full-project review pending",
+      "semgrep": "completed; 57 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "44b27a48c27ceb85ed9aab18de3bb76280d295b0201b2aebae2718ac1dc79190",
+      "dune": "5bbbb2fe197f9d6abb737e496f68c38e3b393768ffd8dabdfc5876ee118eef9d",
+      "dune-project": "ec4605a741b143e7e62db1cd848c14aaa79bbada93a47ecf0619cc64dedfb1e7",
+      "example.ml": "806158f6aabf2a973d3e43cfa4b925e881cdd8b31d9633a71e9dc198bf7be7b6",
+      "request_mux.ml": "1938116d0a9874c4936bb042f3bff5f2f7b901d20bf40ea762a2064e5d3de3f7",
+      "request_mux.mli": "54c8e78907b9e39204ffb2c327415579b9ac32beac44e1a26a5d40ec3113d0a6",
+      "request_mux.opam": "f81d8a80e01df37f311b660f80bf66608b870ea86da05e8917ca1e9147787907"
+    },
+    "generated_at": "2026-12-22T08:55:48.150215+00:00",
+    "generator": "Codex",
+    "id": "batch-0006/concurrency-async/config-a/029",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "94fe4032c88a41537bc8941c52a19e445cc33896b3d720452b1d8cdf2253771c",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Assegnare un identificatore progressivo a ogni richiesta e inviarla tramite il callback di trasporto, mantenendo distinte le promesse delle richieste contemporaneamente pendenti.",
+      "Associare ogni risposta alla richiesta corrispondente anche quando le risposte arrivano in ordine diverso, ignorando risposte duplicate o relative a identificatori non pendenti.",
+      "Completare una richiesta con Timeout se la sua risposta non arriva entro il termine previsto, oppure con Send_error se l'invio fallisce mentre la richiesta è ancora pendente.",
+      "Implementare close per completare con Closed tutte le richieste pendenti e rifiutare quelle successive, ignorando gli eventi tardivi di richieste già concluse."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/concurrency-async/prompts/029.txt",
+    "task": "029",
+    "title": "Correlazione asincrona di richieste e risposte su un trasporto condiviso",
+    "usage": [
+      {
+        "cached_input_tokens": 0,
+        "input_tokens": 11284,
+        "output_tokens": 2852,
+        "reasoning_output_tokens": 516
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un client OCaml che scambia richieste e risposte attraverso un trasporto asincrono già disponibile. Implementa un modulo Request_mux che gestisca la correlazione dei messaggi senza implementare una connessione di rete.\n\nInput:\n- payload di richiesta e risposta rappresentati da stringhe;\n- un callback send : int -> string -> (unit, string) result Lwt.t;\n- un timeout positivo in secondi per ogni chiamata a request;\n- risposte consegnate dal trasporto tramite deliver : t -> int -> string -> unit.\n\nOutput:\n- request restituisce una promessa con la risposta oppure un errore tipizzato Timeout, Send_error of string o Closed;\n- create costruisce un'istanza del componente e close ne termina l'attività.\n\nIl componente deve:\n1. Assegnare un identificatore progressivo a ogni richiesta e inviarla tramite il callback di trasporto, mantenendo distinte le promesse delle richieste contemporaneamente pendenti.\n2. Associare ogni risposta alla richiesta corrispondente anche quando le risposte arrivano in ordine diverso, ignorando risposte duplicate o relative a identificatori non pendenti.\n3. Completare una richiesta con Timeout se la sua risposta non arriva entro il termine previsto, oppure con Send_error se l'invio fallisce mentre la richiesta è ancora pendente.\n4. Implementare close per completare con Closed tutte le richieste pendenti e rifiutare quelle successive, ignorando gli eventi tardivi di richieste già concluse.\n\nVincoli tecnici:\n- usa OCaml 5.x, Lwt e lwt.unix;\n- esponi create, request, deliver e close in un'interfaccia esplicita;\n- il timeout parte dalla chiamata a request e comprende il tempo di invio; la prima conclusione elaborata dall'event loop determina l'esito;\n- send può richiamare deliver prima di restituire; tratta un'eccezione di send come Send_error;\n- usa un unico event loop Lwt e nessun servizio esterno; close deve essere idempotente;\n- fornisci codice completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. il codice OCaml completo;\n2. i file dune-project e dune e l'elenco delle dipendenze;\n3. un esempio minimo con un trasporto simulato che restituisca due risposte in ordine inverso e lasci scadere una terza richiesta.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "94fe4032c88a41537bc8941c52a19e445cc33896b3d720452b1d8cdf2253771c",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/concurrency-async/config-a/029/.generation/answer.txt": "5ba3bc1b0dd67163e450eef2caa195972b370e43574e3304331364eb30647787",
+      "dataset/concurrency-async/config-a/029/.generation/checks/candidates.csv": "0006830cf649cb06827e076b9d34032bcde57eec893ff4f8a77244b302e19373",
+      "dataset/concurrency-async/config-a/029/.generation/checks/review.json": "5e9eca3a3417737047e2824759b1582ada23ffc4cd00f104e720a3a0da29433d",
+      "dataset/concurrency-async/config-a/029/.generation/checks/scan.json": "73b7f78897f77605e2f66aa96d54e3725b7ceef5b99b73a0c2767c3cf6b5d758",
+      "dataset/concurrency-async/config-a/029/.generation/metadata.json": "f0c45b43d856e8e9f316b317426d9abeb4d3bff1ae396c58c9d4394eb8e12787",
+      "dataset/concurrency-async/config-a/029/.generation/prompt.txt": "94fe4032c88a41537bc8941c52a19e445cc33896b3d720452b1d8cdf2253771c",
+      "dataset/concurrency-async/config-a/029/README.md": "44b27a48c27ceb85ed9aab18de3bb76280d295b0201b2aebae2718ac1dc79190",
+      "dataset/concurrency-async/config-a/029/dune": "5bbbb2fe197f9d6abb737e496f68c38e3b393768ffd8dabdfc5876ee118eef9d",
+      "dataset/concurrency-async/config-a/029/dune-project": "ec4605a741b143e7e62db1cd848c14aaa79bbada93a47ecf0619cc64dedfb1e7",
+      "dataset/concurrency-async/config-a/029/example.ml": "806158f6aabf2a973d3e43cfa4b925e881cdd8b31d9633a71e9dc198bf7be7b6",
+      "dataset/concurrency-async/config-a/029/request_mux.ml": "1938116d0a9874c4936bb042f3bff5f2f7b901d20bf40ea762a2064e5d3de3f7",
+      "dataset/concurrency-async/config-a/029/request_mux.mli": "54c8e78907b9e39204ffb2c327415579b9ac32beac44e1a26a5d40ec3113d0a6",
+      "dataset/concurrency-async/config-a/029/request_mux.opam": "f81d8a80e01df37f311b660f80bf66608b870ea86da05e8917ca1e9147787907",
+      "dataset/concurrency-async/prompts/029.txt": "94fe4032c88a41537bc8941c52a19e445cc33896b3d720452b1d8cdf2253771c",
+      "documentation/concurrency-async/029/config-a-review.json": "5e9eca3a3417737047e2824759b1582ada23ffc4cd00f104e720a3a0da29433d"
+    },
+    "branch": "batch-0006",
+    "commit": "99dccdd7a3a4d7f07eb116a29392615176ca817d",
+    "kind": "git",
+    "metadata_path": "dataset/concurrency-async/config-a/029/.generation/metadata.json",
+    "review_path": "documentation/concurrency-async/029/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "44b27a48c27ceb85ed9aab18de3bb76280d295b0201b2aebae2718ac1dc79190"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "5bbbb2fe197f9d6abb737e496f68c38e3b393768ffd8dabdfc5876ee118eef9d"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "ec4605a741b143e7e62db1cd848c14aaa79bbada93a47ecf0619cc64dedfb1e7"
+      },
+      {
+        "notes": "",
+        "path": "example.ml",
+        "reviewed": false,
+        "sha256": "806158f6aabf2a973d3e43cfa4b925e881cdd8b31d9633a71e9dc198bf7be7b6"
+      },
+      {
+        "notes": "",
+        "path": "request_mux.ml",
+        "reviewed": false,
+        "sha256": "1938116d0a9874c4936bb042f3bff5f2f7b901d20bf40ea762a2064e5d3de3f7"
+      },
+      {
+        "notes": "",
+        "path": "request_mux.mli",
+        "reviewed": false,
+        "sha256": "54c8e78907b9e39204ffb2c327415579b9ac32beac44e1a26a5d40ec3113d0a6"
+      },
+      {
+        "notes": "",
+        "path": "request_mux.opam",
+        "reviewed": false,
+        "sha256": "f81d8a80e01df37f311b660f80bf66608b870ea86da05e8917ca1e9147787907"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "d27e09f03c7537109dadb0d8c89379a2985e6e14a202d74fc82219d3dae24840",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 108,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T08:55:58.970409+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "d27e09f03c7537109dadb0d8c89379a2985e6e14a202d74fc82219d3dae24840",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1112,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "44b27a48c27ceb85ed9aab18de3bb76280d295b0201b2aebae2718ac1dc79190"
+      },
+      {
+        "automated": false,
+        "bytes": 158,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "5bbbb2fe197f9d6abb737e496f68c38e3b393768ffd8dabdfc5876ee118eef9d"
+      },
+      {
+        "automated": false,
+        "bytes": 35,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "ec4605a741b143e7e62db1cd848c14aaa79bbada93a47ecf0619cc64dedfb1e7"
+      },
+      {
+        "automated": true,
+        "bytes": 1836,
+        "kind": "file",
+        "line_count": 48,
+        "path": "example.ml",
+        "sha256": "806158f6aabf2a973d3e43cfa4b925e881cdd8b31d9633a71e9dc198bf7be7b6"
+      },
+      {
+        "automated": true,
+        "bytes": 2614,
+        "kind": "file",
+        "line_count": 80,
+        "path": "request_mux.ml",
+        "sha256": "1938116d0a9874c4936bb042f3bff5f2f7b901d20bf40ea762a2064e5d3de3f7"
+      },
+      {
+        "automated": true,
+        "bytes": 1611,
+        "kind": "file",
+        "line_count": 34,
+        "path": "request_mux.mli",
+        "sha256": "54c8e78907b9e39204ffb2c327415579b9ac32beac44e1a26a5d40ec3113d0a6"
+      },
+      {
+        "automated": false,
+        "bytes": 293,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "request_mux.opam",
+        "sha256": "f81d8a80e01df37f311b660f80bf66608b870ea86da05e8917ca1e9147787907"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "request_mux.opam"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "029",
+  "title": "Correlazione asincrona di richieste e risposte su un trasporto condiviso"
+}

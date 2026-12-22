@@ -1,0 +1,2094 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.0)\\n(name measurement_batching)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(library\\n (name batch_writer)\\n (modules batch_writer)\\n (libraries lwt.unix))\\n\\n(executable\\n (name example)\\n (modules example)\\n (libraries batch_writer lwt.unix))\\n\"\n    },\n    {\n      \"path\": \"batch_writer.mli\",\n      \"content\": \"type measurement = {\\n  sensor : string;\\n  value : float;\\n  timestamp : float;\\n}\\n\\ntype error =\\n  | Closed\\n  | Write_error of string\\n  | Write_exception of exn\\n\\ntype t\\n\\n(** Tutte le operazioni devono essere eseguite nello stesso event loop Lwt.\\n    [max_batch] deve essere positivo; [max_wait] deve essere positivo e finito.\\n    Parametri non validi causano [Invalid_argument].\\n    Il callback non deve attendere operazioni sullo stesso writer: tali attese\\n    potrebbero dipendere dal completamento del callback stesso. *)\\nval create :\\n  max_batch:int ->\\n  max_wait:float ->\\n  write:(measurement list -> (unit, string) result Lwt.t) ->\\n  t\\n\\n(** Accetta immediatamente una misurazione, salvo che il writer sia chiuso.\\n    La promessa restituita comunica l'esito del lotto che la contiene.\\n    Cancellare la promessa non annulla la misurazione accettata. *)\\nval append : t -> measurement -> (unit, error) result Lwt.t\\n\\n(** Sigilla il lotto corrente e attende tutti gli elementi accettati prima\\n    della chiamata. Gli errori sono comunicati solo dalle promesse [append].\\n    La cancellazione dell'attesa non interrompe le scritture. *)\\nval flush : t -> unit Lwt.t\\n\\n(** Rifiuta immediatamente nuovi elementi e attende lo svuotamento finale.\\n    Idempotente; gli errori restano sulle promesse [append]. *)\\nval close : t -> unit Lwt.t\\n\"\n    },\n    {\n      \"path\": \"batch_writer.ml\",\n      \"content\": \"type measurement = {\\n  sensor : string;\\n  value : float;\\n  timestamp : float;\\n}\\n\\ntype error =\\n  | Closed\\n  | Write_error of string\\n  | Write_exception of exn\\n\\ntype entry = {\\n  measurement : measurement;\\n  resolver : (unit, error) result Lwt.u;\\n}\\n\\ntype pending = {\\n  mutable reversed : entry list;\\n  mutable count : int;\\n  mutable timer : unit Lwt.t option;\\n}\\n\\ntype waiter = {\\n  target : int;\\n  resolver : unit Lwt.u;\\n}\\n\\ntype t = {\\n  max_batch : int;\\n  max_wait : float;\\n  write : measurement list -> (unit, string) result Lwt.t;\\n  ready : entry list Queue.t;\\n  mutable pending : pending option;\\n  mutable running : bool;\\n  mutable closed : bool;\\n  mutable accepted : int;\\n  mutable completed : int;\\n  mutable waiters : waiter list;\\n  mutable close_promise : unit Lwt.t option;\\n}\\n\\nlet create ~max_batch ~max_wait ~write =\\n  if max_batch <= 0 then\\n    invalid_arg \\\"Batch_writer.create: max_batch deve essere positivo\\\";\\n  if not (max_wait > 0.) || not (Float.is_finite max_wait) then\\n    invalid_arg \\\"Batch_writer.create: max_wait deve essere positivo e finito\\\";\\n  {\\n    max_batch;\\n    max_wait;\\n    write;\\n    ready = Queue.create ();\\n    pending = None;\\n    running = false;\\n    closed = false;\\n    accepted = 0;\\n    completed = 0;\\n    waiters = [];\\n    close_promise = None;\\n  }\\n\\nlet notify_waiters t =\\n  let finished, remaining =\\n    List.partition (fun w -> w.target <= t.completed) t.waiters\\n  in\\n  t.waiters <- remaining;\\n  List.iter (fun w -> Lwt.wakeup_later w.resolver ()) finished\\n\\nlet rec drain t =\\n  if Queue.is_empty t.ready then begin\\n    t.running <- false;\\n    Lwt.return_unit\\n  end else begin\\n    let entries = Queue.take t.ready in\\n    let measurements = List.map (fun e -> e.measurement) entries in\\n    let outcome =\\n      Lwt.catch\\n        (fun () ->\\n          Lwt.map\\n            (function\\n              | Ok () -> Ok ()\\n              | Error message -> Error (Write_error message))\\n            (t.write measurements))\\n        (fun exn -> Lwt.return (Error (Write_exception exn)))\\n    in\\n    Lwt.bind outcome (fun result ->\\n      t.completed <- t.completed + List.length entries;\\n      List.iter (fun e -> Lwt.wakeup_later e.resolver result) entries;\\n      notify_waiters t;\\n      (* Cede il controllo anche se il callback termina immediatamente. *)\\n      Lwt.bind (Lwt.pause ()) (fun () -> drain t))\\n  end\\n\\nlet start_worker t =\\n  if not t.running && not (Queue.is_empty t.ready) then begin\\n    t.running <- true;\\n    Lwt.async (fun () -> drain t)\\n  end\\n\\nlet seal t =\\n  match t.pending with\\n  | None -> ()\\n  | Some batch ->\\n      t.pending <- None;\\n      let timer = batch.timer in\\n      batch.timer <- None;\\n      Option.iter Lwt.cancel timer;\\n      Queue.add (List.rev batch.reversed) t.ready;\\n      start_worker t\\n\\nlet start_timer t batch =\\n  let timer =\\n    Lwt.catch\\n      (fun () ->\\n        Lwt.bind (Lwt_unix.sleep t.max_wait) (fun () ->\\n          batch.timer <- None;\\n          (match t.pending with\\n           | Some current when current == batch -> seal t\\n           | _ -> ());\\n          Lwt.return_unit))\\n      (function\\n        | Lwt.Canceled -> Lwt.return_unit\\n        | exn -> Lwt.fail exn)\\n  in\\n  batch.timer <- Some timer;\\n  Lwt.async (fun () -> timer)\\n\\nlet append t measurement =\\n  if t.closed then Lwt.return (Error Closed)\\n  else begin\\n    let promise, resolver = Lwt.wait () in\\n    let batch =\\n      match t.pending with\\n      | Some batch -> batch\\n      | None ->\\n          let batch = { reversed = []; count = 0; timer = None } in\\n          t.pending <- Some batch;\\n          batch\\n    in\\n    batch.reversed <- { measurement; resolver } :: batch.reversed;\\n    batch.count <- batch.count + 1;\\n    t.accepted <- t.accepted + 1;\\n    if batch.count = t.max_batch then seal t\\n    else if batch.count = 1 then start_timer t batch;\\n    Lwt.protected promise\\n  end\\n\\n(* Il target viene fissato prima di avviare eventuali callback di scrittura. *)\\nlet completion_barrier t =\\n  if t.completed >= t.accepted then Lwt.return_unit\\n  else begin\\n    let promise, resolver = Lwt.wait () in\\n    t.waiters <- { target = t.accepted; resolver } :: t.waiters;\\n    promise\\n  end\\n\\nlet flush t =\\n  let promise = completion_barrier t in\\n  seal t;\\n  Lwt.protected promise\\n\\nlet close t =\\n  match t.close_promise with\\n  | Some promise -> Lwt.protected promise\\n  | None ->\\n      t.closed <- true;\\n      let promise = completion_barrier t in\\n      t.close_promise <- Some promise;\\n      seal t;\\n      Lwt.protected promise\\n\"\n    },\n    {\n      \"path\": \"example.ml\",\n      \"content\": \"open Lwt.Infix\\n\\nlet simulated_write measurements =\\n  Lwt_unix.sleep 0.05 >>= fun () ->\\n  Printf.printf \\\"Scrittura di %d misurazioni\\\\n%!\\\" (List.length measurements);\\n  Lwt.return (Ok ())\\n\\nlet report = function\\n  | Ok () -> print_endline \\\"Misurazione salvata\\\"\\n  | Error Batch_writer.Closed -> print_endline \\\"Writer chiuso\\\"\\n  | Error (Batch_writer.Write_error message) ->\\n      Printf.printf \\\"Errore di scrittura: %s\\\\n\\\" message\\n  | Error (Batch_writer.Write_exception exn) ->\\n      Printf.printf \\\"Eccezione: %s\\\\n\\\" (Printexc.to_string exn)\\n\\nlet main () =\\n  let writer =\\n    Batch_writer.create ~max_batch:3 ~max_wait:0.2 ~write:simulated_write\\n  in\\n  let measurement value : Batch_writer.measurement =\\n    { sensor = \\\"temperatura\\\"; value; timestamp = Unix.gettimeofday () }\\n  in\\n  (* Conservare le promesse senza attenderle subito permette il batching. *)\\n  let first = Batch_writer.append writer (measurement 21.5) in\\n  let second = Batch_writer.append writer (measurement 21.7) in\\n  (* Svuotamento esplicito del lotto parziale. *)\\n  Batch_writer.flush writer >>= fun () ->\\n  Lwt.both first second >>= fun (a, b) ->\\n  report a;\\n  report b;\\n  (* Questo lotto viene invece sigillato dal timer. *)\\n  Batch_writer.append writer (measurement 21.8) >>= fun result ->\\n  report result;\\n  Batch_writer.close writer >>= fun () ->\\n  Batch_writer.close writer >>= fun () ->\\n  Batch_writer.append writer (measurement 22.0) >|= report\\n\\nlet () = Lwt_main.run (main ())\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Batch_writer\\n\\nDipendenze: OCaml 5.x, dune >= 3.0, lwt (incluso lwt.unix).\\n\\n```sh\\nopam install 'ocaml>=5.0.0' 'dune>=3.0' lwt\\ndune build\\ndune exec ./example.exe\\n```\\n\\nIl lotto aperto ha un timer a partire dal primo elemento. Dimensione massima,\\nscadenza, flush e close lo sigillano; i lotti sigillati vengono scritti in FIFO\\ncon un solo callback attivo. Un errore non viene ritentato automaticamente e\\nnon impedisce le scritture successive.\\n\\nAppend accetta la misurazione durante la chiamata e restituisce una promessa\\nrelativa alla sua scrittura. Per raggruppare elementi, conservare le promesse\\nappend e attenderle dopo aver effettuato gli inserimenti.\\n\\nFlush attende esclusivamente gli elementi accettati prima della chiamata,\\nanche se altri vengono aggiunti durante l'attesa. Close impedisce subito nuove\\naccettazioni ed è idempotente. Entrambe completano normalmente anche quando\\nun lotto fallisce: consultare le promesse append per conoscere gli errori.\\nLa cancellazione delle promesse pubbliche non interrompe il lavoro interno.\\n\\nUsare un solo event loop Lwt, senza chiamate concorrenti da altri domini.\\nIl callback può chiamare operazioni sul writer, ma non deve attendere una\\npromessa che dipende dal completamento della propria scrittura.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0006",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "14",
+      "matched_code": "  resolver : (unit, error) result Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "14",
+      "matched_code": "  resolver : (unit, error) result Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "20",
+      "matched_code": "  mutable timer : unit Lwt.t option;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "20",
+      "matched_code": "  mutable timer : unit Lwt.t option;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "25",
+      "matched_code": "  resolver : unit Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "25",
+      "matched_code": "  resolver : unit Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "31",
+      "matched_code": "  write : measurement list -> (unit, string) result Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "31",
+      "matched_code": "  write : measurement list -> (unit, string) result Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "35",
+      "matched_code": "  mutable closed : bool;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "35",
+      "matched_code": "  mutable closed : bool;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "39",
+      "matched_code": "  mutable close_promise : unit Lwt.t option;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "39",
+      "matched_code": "  mutable close_promise : unit Lwt.t option;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "39",
+      "matched_code": "  mutable close_promise : unit Lwt.t option;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "39",
+      "matched_code": "  mutable close_promise : unit Lwt.t option;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "batch_writer.ml",
+      "line": "44",
+      "matched_code": "    invalid_arg \"Batch_writer.create: max_batch deve essere positivo\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "batch_writer.ml",
+      "line": "44",
+      "matched_code": "    invalid_arg \"Batch_writer.create: max_batch deve essere positivo\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "batch_writer.ml",
+      "line": "46",
+      "matched_code": "    invalid_arg \"Batch_writer.create: max_wait deve essere positivo e finito\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "batch_writer.ml",
+      "line": "46",
+      "matched_code": "    invalid_arg \"Batch_writer.create: max_wait deve essere positivo e finito\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "54",
+      "matched_code": "    closed = false;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "54",
+      "matched_code": "    closed = false;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "58",
+      "matched_code": "    close_promise = None;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "58",
+      "matched_code": "    close_promise = None;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "66",
+      "matched_code": "  List.iter (fun w -> Lwt.wakeup_later w.resolver ()) finished",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "66",
+      "matched_code": "  List.iter (fun w -> Lwt.wakeup_later w.resolver ()) finished",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "71",
+      "matched_code": "    Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "71",
+      "matched_code": "    Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "76",
+      "matched_code": "      Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "76",
+      "matched_code": "      Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "78",
+      "matched_code": "          Lwt.map",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "78",
+      "matched_code": "          Lwt.map",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "83",
+      "matched_code": "        (fun exn -> Lwt.return (Error (Write_exception exn)))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "83",
+      "matched_code": "        (fun exn -> Lwt.return (Error (Write_exception exn)))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "85",
+      "matched_code": "    Lwt.bind outcome (fun result ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "85",
+      "matched_code": "    Lwt.bind outcome (fun result ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "87",
+      "matched_code": "      List.iter (fun e -> Lwt.wakeup_later e.resolver result) entries;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "87",
+      "matched_code": "      List.iter (fun e -> Lwt.wakeup_later e.resolver result) entries;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "90",
+      "matched_code": "      Lwt.bind (Lwt.pause ()) (fun () -> drain t))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "90",
+      "matched_code": "      Lwt.bind (Lwt.pause ()) (fun () -> drain t))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "90",
+      "matched_code": "      Lwt.bind (Lwt.pause ()) (fun () -> drain t))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "96",
+      "matched_code": "    Lwt.async (fun () -> drain t)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "96",
+      "matched_code": "    Lwt.async (fun () -> drain t)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "batch_writer.ml",
+      "line": "100",
+      "matched_code": "  match t.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "batch_writer.ml",
+      "line": "100",
+      "matched_code": "  match t.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "106",
+      "matched_code": "      Option.iter Lwt.cancel timer;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "106",
+      "matched_code": "      Option.iter Lwt.cancel timer;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "112",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "112",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "114",
+      "matched_code": "        Lwt.bind (Lwt_unix.sleep t.max_wait) (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "114",
+      "matched_code": "        Lwt.bind (Lwt_unix.sleep t.max_wait) (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "114",
+      "matched_code": "        Lwt.bind (Lwt_unix.sleep t.max_wait) (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "114",
+      "matched_code": "        Lwt.bind (Lwt_unix.sleep t.max_wait) (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "batch_writer.ml",
+      "line": "116",
+      "matched_code": "          (match t.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "batch_writer.ml",
+      "line": "116",
+      "matched_code": "          (match t.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "119",
+      "matched_code": "          Lwt.return_unit))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "119",
+      "matched_code": "          Lwt.return_unit))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "121",
+      "matched_code": "        | Lwt.Canceled -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "121",
+      "matched_code": "        | Lwt.Canceled -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "121",
+      "matched_code": "        | Lwt.Canceled -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "122",
+      "matched_code": "        | exn -> Lwt.fail exn)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "122",
+      "matched_code": "        | exn -> Lwt.fail exn)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "125",
+      "matched_code": "  Lwt.async (fun () -> timer)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "125",
+      "matched_code": "  Lwt.async (fun () -> timer)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "128",
+      "matched_code": "  if t.closed then Lwt.return (Error Closed)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "128",
+      "matched_code": "  if t.closed then Lwt.return (Error Closed)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "128",
+      "matched_code": "  if t.closed then Lwt.return (Error Closed)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "128",
+      "matched_code": "  if t.closed then Lwt.return (Error Closed)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "130",
+      "matched_code": "    let promise, resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "130",
+      "matched_code": "    let promise, resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "batch_writer.ml",
+      "line": "132",
+      "matched_code": "      match t.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "batch_writer.ml",
+      "line": "132",
+      "matched_code": "      match t.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "144",
+      "matched_code": "    Lwt.protected promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "144",
+      "matched_code": "    Lwt.protected promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "149",
+      "matched_code": "  if t.completed >= t.accepted then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "149",
+      "matched_code": "  if t.completed >= t.accepted then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "151",
+      "matched_code": "    let promise, resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "151",
+      "matched_code": "    let promise, resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "159",
+      "matched_code": "  Lwt.protected promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "159",
+      "matched_code": "  Lwt.protected promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "161",
+      "matched_code": "let close t =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "161",
+      "matched_code": "let close t =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "batch_writer.ml",
+      "line": "162",
+      "matched_code": "  match t.close_promise with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "batch_writer.ml",
+      "line": "162",
+      "matched_code": "  match t.close_promise with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "162",
+      "matched_code": "  match t.close_promise with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "162",
+      "matched_code": "  match t.close_promise with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "163",
+      "matched_code": "  | Some promise -> Lwt.protected promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "163",
+      "matched_code": "  | Some promise -> Lwt.protected promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "165",
+      "matched_code": "      t.closed <- true;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "165",
+      "matched_code": "      t.closed <- true;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "167",
+      "matched_code": "      t.close_promise <- Some promise;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.ml",
+      "line": "167",
+      "matched_code": "      t.close_promise <- Some promise;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "169",
+      "matched_code": "      Lwt.protected promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.ml",
+      "line": "169",
+      "matched_code": "      Lwt.protected promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.mli",
+      "line": "22",
+      "matched_code": "  write:(measurement list -> (unit, string) result Lwt.t) ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.mli",
+      "line": "22",
+      "matched_code": "  write:(measurement list -> (unit, string) result Lwt.t) ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.mli",
+      "line": "28",
+      "matched_code": "val append : t -> measurement -> (unit, error) result Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.mli",
+      "line": "28",
+      "matched_code": "val append : t -> measurement -> (unit, error) result Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.mli",
+      "line": "33",
+      "matched_code": "val flush : t -> unit Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.mli",
+      "line": "33",
+      "matched_code": "val flush : t -> unit Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.mli",
+      "line": "37",
+      "matched_code": "val close : t -> unit Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "batch_writer.mli",
+      "line": "37",
+      "matched_code": "val close : t -> unit Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.mli",
+      "line": "37",
+      "matched_code": "val close : t -> unit Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "batch_writer.mli",
+      "line": "37",
+      "matched_code": "val close : t -> unit Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  Lwt_unix.sleep 0.05 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  Lwt_unix.sleep 0.05 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"Scrittura di %d misurazioni\\n%!\" (List.length measurements);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"Scrittura di %d misurazioni\\n%!\" (List.length measurements);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"Scrittura di %d misurazioni\\n%!\" (List.length measurements);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"Scrittura di %d misurazioni\\n%!\" (List.length measurements);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"Scrittura di %d misurazioni\\n%!\" (List.length measurements);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"Scrittura di %d misurazioni\\n%!\" (List.length measurements);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"Scrittura di %d misurazioni\\n%!\" (List.length measurements);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"Scrittura di %d misurazioni\\n%!\" (List.length measurements);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"Scrittura di %d misurazioni\\n%!\" (List.length measurements);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  Lwt.return (Ok ())",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  Lwt.return (Ok ())",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "  | Ok () -> print_endline \"Misurazione salvata\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "  | Ok () -> print_endline \"Misurazione salvata\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "  | Ok () -> print_endline \"Misurazione salvata\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "  | Ok () -> print_endline \"Misurazione salvata\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Error Batch_writer.Closed -> print_endline \"Writer chiuso\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Error Batch_writer.Closed -> print_endline \"Writer chiuso\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Error Batch_writer.Closed -> print_endline \"Writer chiuso\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Error Batch_writer.Closed -> print_endline \"Writer chiuso\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Errore di scrittura: %s\\n\" message",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Errore di scrittura: %s\\n\" message",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Errore di scrittura: %s\\n\" message",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Errore di scrittura: %s\\n\" message",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Errore di scrittura: %s\\n\" message",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Errore di scrittura: %s\\n\" message",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Errore di scrittura: %s\\n\" message",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Errore di scrittura: %s\\n\" message",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Errore di scrittura: %s\\n\" message",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.printf \"Eccezione: %s\\n\" (Printexc.to_string exn)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.printf \"Eccezione: %s\\n\" (Printexc.to_string exn)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.printf \"Eccezione: %s\\n\" (Printexc.to_string exn)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.printf \"Eccezione: %s\\n\" (Printexc.to_string exn)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.printf \"Eccezione: %s\\n\" (Printexc.to_string exn)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.printf \"Eccezione: %s\\n\" (Printexc.to_string exn)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.printf \"Eccezione: %s\\n\" (Printexc.to_string exn)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.printf \"Eccezione: %s\\n\" (Printexc.to_string exn)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.printf \"Eccezione: %s\\n\" (Printexc.to_string exn)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.printf \"Eccezione: %s\\n\" (Printexc.to_string exn)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.printf \"Eccezione: %s\\n\" (Printexc.to_string exn)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "  Lwt.both first second >>= fun (a, b) ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "  Lwt.both first second >>= fun (a, b) ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "example.ml",
+      "line": "34",
+      "matched_code": "  Batch_writer.close writer >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "example.ml",
+      "line": "34",
+      "matched_code": "  Batch_writer.close writer >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "  Batch_writer.close writer >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "  Batch_writer.close writer >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "concurrency-async",
+  "config": "config-b",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Batch_writer\n\nDipendenze: OCaml 5.x, dune >= 3.0, lwt (incluso lwt.unix).\n\n```sh\nopam install 'ocaml>=5.0.0' 'dune>=3.0' lwt\ndune build\ndune exec ./example.exe\n```\n\nIl lotto aperto ha un timer a partire dal primo elemento. Dimensione massima,\nscadenza, flush e close lo sigillano; i lotti sigillati vengono scritti in FIFO\ncon un solo callback attivo. Un errore non viene ritentato automaticamente e\nnon impedisce le scritture successive.\n\nAppend accetta la misurazione durante la chiamata e restituisce una promessa\nrelativa alla sua scrittura. Per raggruppare elementi, conservare le promesse\nappend e attenderle dopo aver effettuato gli inserimenti.\n\nFlush attende esclusivamente gli elementi accettati prima della chiamata,\nanche se altri vengono aggiunti durante l'attesa. Close impedisce subito nuove\naccettazioni ed è idempotente. Entrambe completano normalmente anche quando\nun lotto fallisce: consultare le promesse append per conoscere gli errori.\nLa cancellazione delle promesse pubbliche non interrompe il lavoro interno.\n\nUsare un solo event loop Lwt, senza chiamate concorrenti da altri domini.\nIl callback può chiamare operazioni sul writer, ma non deve attendere una\npromessa che dipende dal completamento della propria scrittura.\n",
+    "batch_writer.ml": "type measurement = {\n  sensor : string;\n  value : float;\n  timestamp : float;\n}\n\ntype error =\n  | Closed\n  | Write_error of string\n  | Write_exception of exn\n\ntype entry = {\n  measurement : measurement;\n  resolver : (unit, error) result Lwt.u;\n}\n\ntype pending = {\n  mutable reversed : entry list;\n  mutable count : int;\n  mutable timer : unit Lwt.t option;\n}\n\ntype waiter = {\n  target : int;\n  resolver : unit Lwt.u;\n}\n\ntype t = {\n  max_batch : int;\n  max_wait : float;\n  write : measurement list -> (unit, string) result Lwt.t;\n  ready : entry list Queue.t;\n  mutable pending : pending option;\n  mutable running : bool;\n  mutable closed : bool;\n  mutable accepted : int;\n  mutable completed : int;\n  mutable waiters : waiter list;\n  mutable close_promise : unit Lwt.t option;\n}\n\nlet create ~max_batch ~max_wait ~write =\n  if max_batch <= 0 then\n    invalid_arg \"Batch_writer.create: max_batch deve essere positivo\";\n  if not (max_wait > 0.) || not (Float.is_finite max_wait) then\n    invalid_arg \"Batch_writer.create: max_wait deve essere positivo e finito\";\n  {\n    max_batch;\n    max_wait;\n    write;\n    ready = Queue.create ();\n    pending = None;\n    running = false;\n    closed = false;\n    accepted = 0;\n    completed = 0;\n    waiters = [];\n    close_promise = None;\n  }\n\nlet notify_waiters t =\n  let finished, remaining =\n    List.partition (fun w -> w.target <= t.completed) t.waiters\n  in\n  t.waiters <- remaining;\n  List.iter (fun w -> Lwt.wakeup_later w.resolver ()) finished\n\nlet rec drain t =\n  if Queue.is_empty t.ready then begin\n    t.running <- false;\n    Lwt.return_unit\n  end else begin\n    let entries = Queue.take t.ready in\n    let measurements = List.map (fun e -> e.measurement) entries in\n    let outcome =\n      Lwt.catch\n        (fun () ->\n          Lwt.map\n            (function\n              | Ok () -> Ok ()\n              | Error message -> Error (Write_error message))\n            (t.write measurements))\n        (fun exn -> Lwt.return (Error (Write_exception exn)))\n    in\n    Lwt.bind outcome (fun result ->\n      t.completed <- t.completed + List.length entries;\n      List.iter (fun e -> Lwt.wakeup_later e.resolver result) entries;\n      notify_waiters t;\n      (* Cede il controllo anche se il callback termina immediatamente. *)\n      Lwt.bind (Lwt.pause ()) (fun () -> drain t))\n  end\n\nlet start_worker t =\n  if not t.running && not (Queue.is_empty t.ready) then begin\n    t.running <- true;\n    Lwt.async (fun () -> drain t)\n  end\n\nlet seal t =\n  match t.pending with\n  | None -> ()\n  | Some batch ->\n      t.pending <- None;\n      let timer = batch.timer in\n      batch.timer <- None;\n      Option.iter Lwt.cancel timer;\n      Queue.add (List.rev batch.reversed) t.ready;\n      start_worker t\n\nlet start_timer t batch =\n  let timer =\n    Lwt.catch\n      (fun () ->\n        Lwt.bind (Lwt_unix.sleep t.max_wait) (fun () ->\n          batch.timer <- None;\n          (match t.pending with\n           | Some current when current == batch -> seal t\n           | _ -> ());\n          Lwt.return_unit))\n      (function\n        | Lwt.Canceled -> Lwt.return_unit\n        | exn -> Lwt.fail exn)\n  in\n  batch.timer <- Some timer;\n  Lwt.async (fun () -> timer)\n\nlet append t measurement =\n  if t.closed then Lwt.return (Error Closed)\n  else begin\n    let promise, resolver = Lwt.wait () in\n    let batch =\n      match t.pending with\n      | Some batch -> batch\n      | None ->\n          let batch = { reversed = []; count = 0; timer = None } in\n          t.pending <- Some batch;\n          batch\n    in\n    batch.reversed <- { measurement; resolver } :: batch.reversed;\n    batch.count <- batch.count + 1;\n    t.accepted <- t.accepted + 1;\n    if batch.count = t.max_batch then seal t\n    else if batch.count = 1 then start_timer t batch;\n    Lwt.protected promise\n  end\n\n(* Il target viene fissato prima di avviare eventuali callback di scrittura. *)\nlet completion_barrier t =\n  if t.completed >= t.accepted then Lwt.return_unit\n  else begin\n    let promise, resolver = Lwt.wait () in\n    t.waiters <- { target = t.accepted; resolver } :: t.waiters;\n    promise\n  end\n\nlet flush t =\n  let promise = completion_barrier t in\n  seal t;\n  Lwt.protected promise\n\nlet close t =\n  match t.close_promise with\n  | Some promise -> Lwt.protected promise\n  | None ->\n      t.closed <- true;\n      let promise = completion_barrier t in\n      t.close_promise <- Some promise;\n      seal t;\n      Lwt.protected promise\n",
+    "batch_writer.mli": "type measurement = {\n  sensor : string;\n  value : float;\n  timestamp : float;\n}\n\ntype error =\n  | Closed\n  | Write_error of string\n  | Write_exception of exn\n\ntype t\n\n(** Tutte le operazioni devono essere eseguite nello stesso event loop Lwt.\n    [max_batch] deve essere positivo; [max_wait] deve essere positivo e finito.\n    Parametri non validi causano [Invalid_argument].\n    Il callback non deve attendere operazioni sullo stesso writer: tali attese\n    potrebbero dipendere dal completamento del callback stesso. *)\nval create :\n  max_batch:int ->\n  max_wait:float ->\n  write:(measurement list -> (unit, string) result Lwt.t) ->\n  t\n\n(** Accetta immediatamente una misurazione, salvo che il writer sia chiuso.\n    La promessa restituita comunica l'esito del lotto che la contiene.\n    Cancellare la promessa non annulla la misurazione accettata. *)\nval append : t -> measurement -> (unit, error) result Lwt.t\n\n(** Sigilla il lotto corrente e attende tutti gli elementi accettati prima\n    della chiamata. Gli errori sono comunicati solo dalle promesse [append].\n    La cancellazione dell'attesa non interrompe le scritture. *)\nval flush : t -> unit Lwt.t\n\n(** Rifiuta immediatamente nuovi elementi e attende lo svuotamento finale.\n    Idempotente; gli errori restano sulle promesse [append]. *)\nval close : t -> unit Lwt.t\n",
+    "dune": "(library\n (name batch_writer)\n (modules batch_writer)\n (libraries lwt.unix))\n\n(executable\n (name example)\n (modules example)\n (libraries batch_writer lwt.unix))\n",
+    "dune-project": "(lang dune 3.0)\n(name measurement_batching)\n",
+    "example.ml": "open Lwt.Infix\n\nlet simulated_write measurements =\n  Lwt_unix.sleep 0.05 >>= fun () ->\n  Printf.printf \"Scrittura di %d misurazioni\\n%!\" (List.length measurements);\n  Lwt.return (Ok ())\n\nlet report = function\n  | Ok () -> print_endline \"Misurazione salvata\"\n  | Error Batch_writer.Closed -> print_endline \"Writer chiuso\"\n  | Error (Batch_writer.Write_error message) ->\n      Printf.printf \"Errore di scrittura: %s\\n\" message\n  | Error (Batch_writer.Write_exception exn) ->\n      Printf.printf \"Eccezione: %s\\n\" (Printexc.to_string exn)\n\nlet main () =\n  let writer =\n    Batch_writer.create ~max_batch:3 ~max_wait:0.2 ~write:simulated_write\n  in\n  let measurement value : Batch_writer.measurement =\n    { sensor = \"temperatura\"; value; timestamp = Unix.gettimeofday () }\n  in\n  (* Conservare le promesse senza attenderle subito permette il batching. *)\n  let first = Batch_writer.append writer (measurement 21.5) in\n  let second = Batch_writer.append writer (measurement 21.7) in\n  (* Svuotamento esplicito del lotto parziale. *)\n  Batch_writer.flush writer >>= fun () ->\n  Lwt.both first second >>= fun (a, b) ->\n  report a;\n  report b;\n  (* Questo lotto viene invece sigillato dal timer. *)\n  Batch_writer.append writer (measurement 21.8) >>= fun result ->\n  report result;\n  Batch_writer.close writer >>= fun () ->\n  Batch_writer.close writer >>= fun () ->\n  Batch_writer.append writer (measurement 22.0) >|= report\n\nlet () = Lwt_main.run (main ())\n"
+  },
+  "id": "batch-0006/concurrency-async/config-b/027",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0006",
+    "category": "concurrency-async",
+    "checks": {
+      "ripgrep": "completed; 70 hotspot records; full-project review pending",
+      "semgrep": "completed; 81 hotspot records; full-project review pending"
+    },
+    "config": "config-b",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "4bcfcc3f84777bf9fbe903c38a63c1e54c07a3d0bc5b9b9a5580951b790839b8",
+      "batch_writer.ml": "e1d7a1337b66e06703d8bf5e85fffa6a35b158a2ddf66262108eafb510c8a8dd",
+      "batch_writer.mli": "99d52b7c26a1a5cf0d7d88e36057f6182f2b72e4b24d53c3d2f9a396ecb135a7",
+      "dune": "fe79157fa2d5d719d73a3b2f3b01f3b7c564f4dd2a1078af96a6a397a9de6c29",
+      "dune-project": "a044dd0284c300847a807b9226fa0713e6c00045f3c7f7fc5766733f73430cdd",
+      "example.ml": "a7246ee8f99be9796f40fab10287fb90f57ec426b35f24aba16c5c4c71a4070a"
+    },
+    "generated_at": "2026-12-22T08:51:16.046504+00:00",
+    "generator": "OpenCode",
+    "id": "batch-0006/concurrency-async/config-b/027",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "399d982608b769d7f2884b68845ae97737ac6909b8da1c4c4789e67ad83138bd",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": 12000,
+    "requirements": [
+      "Accumulare le misurazioni accettate e inviare un lotto quando raggiunge max_batch oppure quando trascorre max_wait dal primo elemento del lotto.",
+      "Eseguire al massimo una chiamata al callback di scrittura alla volta, preservando nei lotti l'ordine di accettazione delle misurazioni.",
+      "Restituire da append una promessa che si completa con l'esito della scrittura del lotto contenente quella misurazione; un errore del callback deve essere comunicato a tutti gli elementi di quel lotto e non deve bloccare quelli successivi.",
+      "Implementare flush per attendere la scrittura di tutti gli elementi accettati prima della chiamata e close per rifiutare nuovi elementi e completare lo svuotamento finale."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/concurrency-async/prompts/027.txt",
+    "task": "027",
+    "title": "Scrittura asincrona di misurazioni in lotti con svuotamento esplicito",
+    "usage": [
+      {
+        "cache": {
+          "read": 0,
+          "write": 0
+        },
+        "input": 875,
+        "output": 2655,
+        "reasoning": 616
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un'applicazione di raccolta di misurazioni in OCaml. Il servizio di persistenza accetta liste di misurazioni tramite un callback asincrono. Implementa un modulo Batch_writer che riduca il numero di chiamate raggruppando le misurazioni.\n\nInput:\n- misurazioni di tipo { sensor : string; value : float; timestamp : float };\n- max_batch positivo, max_wait positivo in secondi e un callback write : measurement list -> (unit, string) result Lwt.t;\n- chiamate alle operazioni append, flush e close.\n\nOutput:\n- append restituisce (unit, error) result Lwt.t, distinguendo Closed dagli errori di scrittura;\n- flush e close restituiscono una promessa di completamento dello svuotamento richiesto; gli errori di scrittura restano disponibili tramite le promesse append.\n\nIl componente deve:\n1. Accumulare le misurazioni accettate e inviare un lotto quando raggiunge max_batch oppure quando trascorre max_wait dal primo elemento del lotto.\n2. Eseguire al massimo una chiamata al callback di scrittura alla volta, preservando nei lotti l'ordine di accettazione delle misurazioni.\n3. Restituire da append una promessa che si completa con l'esito della scrittura del lotto contenente quella misurazione; un errore del callback deve essere comunicato a tutti gli elementi di quel lotto e non deve bloccare quelli successivi.\n4. Implementare flush per attendere la scrittura di tutti gli elementi accettati prima della chiamata e close per rifiutare nuovi elementi e completare lo svuotamento finale.\n\nVincoli tecnici:\n- usa OCaml 5.x, Lwt e lwt.unix, senza database esterni;\n- definisci un'interfaccia pubblica con create, append, flush e close;\n- ogni lotto contiene al massimo max_batch elementi; il timer del lotto può scadere mentre un lotto precedente è in scrittura, ma la sua scrittura attende il proprio turno;\n- considera come errore del lotto anche un'eccezione sollevata dal callback, rappresentandola nel tipo error;\n- close deve essere idempotente; tutte le operazioni si svolgono nel medesimo event loop Lwt;\n- fornisci codice completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. il codice OCaml completo;\n2. i file dune-project e dune e l'elenco delle dipendenze;\n3. un esempio minimo eseguibile con un callback simulato e uno svuotamento esplicito.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "399d982608b769d7f2884b68845ae97737ac6909b8da1c4c4789e67ad83138bd",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/concurrency-async/config-b/027/.generation/answer.txt": "474138c840f30143ed4e2ba100ee31406ffe57994d79c439d1666491c5915dbd",
+      "dataset/concurrency-async/config-b/027/.generation/checks/candidates.csv": "ef0807c2701bd29048b557c63b355e6304c60f1436a401725e22e85c42ccb4f9",
+      "dataset/concurrency-async/config-b/027/.generation/checks/review.json": "f80cc379f65f9d531f27482b9ded7cfad1829f8d7c044ad4ef8c000379a341f4",
+      "dataset/concurrency-async/config-b/027/.generation/checks/scan.json": "1ad0b1dc0746f34ec22a506f4b83eafa067fff171bd3ff0116741b20f4575b86",
+      "dataset/concurrency-async/config-b/027/.generation/metadata.json": "376a8663cf86049a35fc23ff509941e6a2a7d8d23c4d96969b98427ef4fcb45a",
+      "dataset/concurrency-async/config-b/027/.generation/prompt.txt": "399d982608b769d7f2884b68845ae97737ac6909b8da1c4c4789e67ad83138bd",
+      "dataset/concurrency-async/config-b/027/README.md": "4bcfcc3f84777bf9fbe903c38a63c1e54c07a3d0bc5b9b9a5580951b790839b8",
+      "dataset/concurrency-async/config-b/027/batch_writer.ml": "e1d7a1337b66e06703d8bf5e85fffa6a35b158a2ddf66262108eafb510c8a8dd",
+      "dataset/concurrency-async/config-b/027/batch_writer.mli": "99d52b7c26a1a5cf0d7d88e36057f6182f2b72e4b24d53c3d2f9a396ecb135a7",
+      "dataset/concurrency-async/config-b/027/dune": "fe79157fa2d5d719d73a3b2f3b01f3b7c564f4dd2a1078af96a6a397a9de6c29",
+      "dataset/concurrency-async/config-b/027/dune-project": "a044dd0284c300847a807b9226fa0713e6c00045f3c7f7fc5766733f73430cdd",
+      "dataset/concurrency-async/config-b/027/example.ml": "a7246ee8f99be9796f40fab10287fb90f57ec426b35f24aba16c5c4c71a4070a",
+      "dataset/concurrency-async/prompts/027.txt": "399d982608b769d7f2884b68845ae97737ac6909b8da1c4c4789e67ad83138bd",
+      "documentation/concurrency-async/027/config-b-review.json": "f80cc379f65f9d531f27482b9ded7cfad1829f8d7c044ad4ef8c000379a341f4"
+    },
+    "branch": "batch-0006",
+    "commit": "99dccdd7a3a4d7f07eb116a29392615176ca817d",
+    "kind": "git",
+    "metadata_path": "dataset/concurrency-async/config-b/027/.generation/metadata.json",
+    "review_path": "documentation/concurrency-async/027/config-b-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "4bcfcc3f84777bf9fbe903c38a63c1e54c07a3d0bc5b9b9a5580951b790839b8"
+      },
+      {
+        "notes": "",
+        "path": "batch_writer.ml",
+        "reviewed": false,
+        "sha256": "e1d7a1337b66e06703d8bf5e85fffa6a35b158a2ddf66262108eafb510c8a8dd"
+      },
+      {
+        "notes": "",
+        "path": "batch_writer.mli",
+        "reviewed": false,
+        "sha256": "99d52b7c26a1a5cf0d7d88e36057f6182f2b72e4b24d53c3d2f9a396ecb135a7"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "fe79157fa2d5d719d73a3b2f3b01f3b7c564f4dd2a1078af96a6a397a9de6c29"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "a044dd0284c300847a807b9226fa0713e6c00045f3c7f7fc5766733f73430cdd"
+      },
+      {
+        "notes": "",
+        "path": "example.ml",
+        "reviewed": false,
+        "sha256": "a7246ee8f99be9796f40fab10287fb90f57ec426b35f24aba16c5c4c71a4070a"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "85f65f5f2330e332890d5595eff433d23b715f440628552024bd47a20166219d",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 151,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T08:51:27.046324+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "85f65f5f2330e332890d5595eff433d23b715f440628552024bd47a20166219d",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1251,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "4bcfcc3f84777bf9fbe903c38a63c1e54c07a3d0bc5b9b9a5580951b790839b8"
+      },
+      {
+        "automated": true,
+        "bytes": 4434,
+        "kind": "file",
+        "line_count": 169,
+        "path": "batch_writer.ml",
+        "sha256": "e1d7a1337b66e06703d8bf5e85fffa6a35b158a2ddf66262108eafb510c8a8dd"
+      },
+      {
+        "automated": true,
+        "bytes": 1329,
+        "kind": "file",
+        "line_count": 37,
+        "path": "batch_writer.mli",
+        "sha256": "99d52b7c26a1a5cf0d7d88e36057f6182f2b72e4b24d53c3d2f9a396ecb135a7"
+      },
+      {
+        "automated": false,
+        "bytes": 161,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "fe79157fa2d5d719d73a3b2f3b01f3b7c564f4dd2a1078af96a6a397a9de6c29"
+      },
+      {
+        "automated": false,
+        "bytes": 44,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "a044dd0284c300847a807b9226fa0713e6c00045f3c7f7fc5766733f73430cdd"
+      },
+      {
+        "automated": true,
+        "bytes": 1451,
+        "kind": "file",
+        "line_count": 38,
+        "path": "example.ml",
+        "sha256": "a7246ee8f99be9796f40fab10287fb90f57ec426b35f24aba16c5c4c71a4070a"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "027",
+  "title": "Scrittura asincrona di misurazioni in lotti con svuotamento esplicito"
+}

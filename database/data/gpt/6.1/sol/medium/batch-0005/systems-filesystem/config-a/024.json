@@ -1,0 +1,2751 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.0)\\n(name local_trash_example)\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name local_trash)\\n (wrapped false)\\n (modules local_trash)\\n (libraries unix yojson))\\n\\n(executable\\n (name main)\\n (modules main)\\n (libraries local_trash))\\n\"},{\"path\":\"local_trash.mli\",\"content\":\"(** Cestino locale per file regolari, senza accessi concorrenti.\\n    I percorsi relativi sono risolti rispetto alla directory corrente.\\n    File sorgenti, cestino e destinazioni devono essere sullo stesso filesystem.\\n    Il catalogo contiene anche il contatore persistente degli identificatori.\\n\\n    Le operazioni gestiscono gli errori ordinari con rollback dello spostamento.\\n    Non viene garantita l'atomicità fra catalogo e file in caso di arresto del\\n    processo o della macchina durante un'operazione. Non modificare manualmente\\n    il contenuto del cestino mentre il modulo è in uso. *)\\n\\ntype t\\n\\ntype entry = {\\n  id : int;\\n  original_path : string;\\n  name : string;\\n  removed_at : float; (** Secondi Unix, UTC. *)\\n}\\n\\ntype error =\\n  | Not_found of int\\n  | Conflict of string\\n  | Not_regular_file of string\\n  | Invalid_path of string\\n  | Invalid_catalog of string\\n  | Id_exhausted\\n  | Io_error of string\\n\\nval open_trash : string -> (t, error) result\\n(** Crea il cestino se necessario, oppure carica e verifica il catalogo. *)\\n\\nval remove : t -> string -> (int, error) result\\n(** Sposta un file regolare e restituisce il suo identificatore.\\n    Non accetta collegamenti simbolici o file interni al cestino.\\n    Gli identificatori riservati non vengono riutilizzati, anche se lo\\n    spostamento successivo fallisce. *)\\n\\nval list : t -> entry list\\n(** Voci ordinate per identificatore crescente. *)\\n\\nval restore : t -> ?destination:string -> int -> (string, error) result\\n(** Ripristina il file, creando le directory parent mancanti.\\n    Restituisce il percorso assoluto effettivo. Una destinazione esistente,\\n    incluso un collegamento simbolico interrotto, produce [Conflict]. *)\\n\\nval purge : t -> int -> (unit, error) result\\n(** Elimina definitivamente un file e la sua voce di catalogo. *)\\n\"},{\"path\":\"local_trash.ml\",\"content\":\"type entry = {\\n  id : int;\\n  original_path : string;\\n  name : string;\\n  removed_at : float;\\n}\\n\\ntype error =\\n  | Not_found of int\\n  | Conflict of string\\n  | Not_regular_file of string\\n  | Invalid_path of string\\n  | Invalid_catalog of string\\n  | Id_exhausted\\n  | Io_error of string\\n\\ntype t = {\\n  root : string;\\n  data : string;\\n  catalog : string;\\n  mutable next_id : int;\\n  mutable entries : entry list;\\n}\\n\\nexception Trash_error of error\\n\\nlet fail e = raise (Trash_error e)\\n\\nlet protect f =\\n  try Ok (f ()) with\\n  | Trash_error e -> Error e\\n  | Unix.Unix_error (e, op, arg) ->\\n      Error (Io_error (Printf.sprintf \\\"%s(%s): %s\\\" op arg\\n                         (Unix.error_message e)))\\n  | Sys_error s -> Error (Io_error s)\\n  | Yojson.Json_error s -> Error (Invalid_catalog s)\\n\\nlet absolute path =\\n  if path = \\\"\\\" then fail (Invalid_path \\\"Percorso vuoto\\\");\\n  if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path\\n  else path\\n\\nlet lstat_opt path =\\n  try Some (Unix.lstat path) with\\n  | Unix.Unix_error (Unix.ENOENT, _, _) -> None\\n\\nlet rec mkdir_p path =\\n  match lstat_opt path with\\n  | Some _ ->\\n      if (Unix.stat path).Unix.st_kind <> Unix.S_DIR then\\n        fail (Invalid_path (path ^ \\\": non è una directory\\\"))\\n  | None ->\\n      let parent = Filename.dirname path in\\n      if parent = path then fail (Invalid_path path);\\n      mkdir_p parent;\\n      Unix.mkdir path 0o700\\n\\nlet canonical_leaf path =\\n  let path = absolute path in\\n  let name = Filename.basename path in\\n  if name = \\\".\\\" || name = \\\"..\\\" || name = Filename.dir_sep then\\n    fail (Invalid_path path);\\n  Filename.concat (Unix.realpath (Filename.dirname path)) name\\n\\nlet inside root path =\\n  path = root ||\\n  let prefix = if root = Filename.dir_sep then root else root ^ Filename.dir_sep in\\n  String.starts_with ~prefix path\\n\\nlet payload t id = Filename.concat t.data (string_of_int id)\\n\\nlet entry_json e =\\n  `Assoc [\\\"id\\\", `Int e.id;\\n          \\\"original_path\\\", `String e.original_path;\\n          \\\"name\\\", `String e.name;\\n          \\\"removed_at\\\", `Float e.removed_at]\\n\\n(* Il file temporaneo viene chiuso e sincronizzato prima della sostituzione. *)\\nlet save t next_id entries =\\n  let json = `Assoc [\\\"version\\\", `Int 1;\\n                     \\\"next_id\\\", `Int next_id;\\n                     \\\"entries\\\", `List (List.map entry_json entries)] in\\n  let temp, channel =\\n    Filename.open_temp_file ~temp_dir:t.root \\\".catalog-\\\" \\\".json\\\"\\n  in\\n  try\\n    Yojson.Basic.to_channel channel json;\\n    output_char channel '\\\\n';\\n    flush channel;\\n    Unix.fsync (Unix.descr_of_out_channel channel);\\n    close_out channel;\\n    Unix.rename temp t.catalog\\n  with exn ->\\n    close_out_noerr channel;\\n    (try Unix.unlink temp with _ -> ());\\n    raise exn\\n\\nlet invalid message = fail (Invalid_catalog message)\\n\\nlet field key = function\\n  | `Assoc fields ->\\n      (match List.filter (fun (k, _) -> k = key) fields with\\n       | [(_, value)] -> value\\n       | _ -> invalid (\\\"Campo assente o duplicato: \\\" ^ key))\\n  | _ -> invalid \\\"Oggetto JSON atteso\\\"\\n\\nlet integer = function\\n  | `Int n -> n\\n  | _ -> invalid \\\"Intero atteso\\\"\\n\\nlet string = function\\n  | `String s -> s\\n  | _ -> invalid \\\"Stringa attesa\\\"\\n\\nlet timestamp = function\\n  | `Float f when Float.is_finite f -> f\\n  | `Int n -> float_of_int n\\n  | _ -> invalid \\\"Data di rimozione non valida\\\"\\n\\nlet decode_entry json =\\n  let id = integer (field \\\"id\\\" json) in\\n  let original_path = string (field \\\"original_path\\\" json) in\\n  let name = string (field \\\"name\\\" json) in\\n  let removed_at = timestamp (field \\\"removed_at\\\" json) in\\n  if id <= 0 || original_path = \\\"\\\" || Filename.is_relative original_path\\n     || name = \\\"\\\" || name <> Filename.basename original_path then\\n    invalid \\\"Metadati della voce non validi\\\";\\n  { id; original_path; name; removed_at }\\n\\nlet open_trash directory = protect (fun () ->\\n  let directory = absolute directory in\\n  mkdir_p directory;\\n  let root = Unix.realpath directory in\\n  let data = Filename.concat root \\\"files\\\" in\\n  mkdir_p data;\\n  (* Evita che la directory dei payload sia un link verso un altro luogo. *)\\n  if (Unix.lstat data).Unix.st_kind <> Unix.S_DIR then\\n    fail (Invalid_path data);\\n  let catalog = Filename.concat root \\\"catalog.json\\\" in\\n  let t = { root; data; catalog; next_id = 1; entries = [] } in\\n  (match lstat_opt catalog with\\n   | None ->\\n       if Array.length (Sys.readdir data) <> 0 then\\n         invalid \\\"Catalogo assente ma directory dei file non vuota\\\";\\n       save t 1 []\\n   | Some st ->\\n       if st.Unix.st_kind <> Unix.S_REG then invalid \\\"Catalogo non regolare\\\";\\n       let json = Yojson.Basic.from_file catalog in\\n       if integer (field \\\"version\\\" json) <> 1 then\\n         invalid \\\"Versione del catalogo non supportata\\\";\\n       let next_id = integer (field \\\"next_id\\\" json) in\\n       let entries = match field \\\"entries\\\" json with\\n         | `List values -> List.map decode_entry values\\n         | _ -> invalid \\\"Elenco delle voci atteso\\\"\\n       in\\n       let entries = List.sort (fun a b -> Int.compare a.id b.id) entries in\\n       if next_id <= 0 then invalid \\\"Contatore non valido\\\";\\n       let previous = ref 0 in\\n       List.iter (fun e ->\\n         if e.id <= !previous || e.id >= next_id then\\n           invalid \\\"Identificatori duplicati o contatore incoerente\\\";\\n         previous := e.id;\\n         if inside root e.original_path then\\n           invalid \\\"Percorso originale interno al cestino\\\";\\n         match lstat_opt (payload t e.id) with\\n         | Some st when st.Unix.st_kind = Unix.S_REG -> ()\\n         | _ -> invalid (\\\"File mancante o non regolare: \\\" ^ string_of_int e.id)\\n       ) entries;\\n       let expected = Hashtbl.create (List.length entries) in\\n       List.iter (fun e -> Hashtbl.add expected (string_of_int e.id) ()) entries;\\n       Array.iter (fun name ->\\n         if not (Hashtbl.mem expected name) then\\n           invalid (\\\"File senza voce di catalogo: \\\" ^ name)\\n       ) (Sys.readdir data);\\n       t.next_id <- next_id;\\n       t.entries <- entries);\\n  t)\\n\\nlet list t = List.sort (fun a b -> Int.compare a.id b.id) t.entries\\n\\nlet find t id =\\n  match List.find_opt (fun e -> e.id = id) t.entries with\\n  | Some e -> e\\n  | None -> fail (Not_found id)\\n\\nlet without t id = List.filter (fun e -> e.id <> id) t.entries\\n\\n(* Il rollback conserva il catalogo precedente se il commit fallisce. *)\\nlet move_and_commit t ~source ~target ~entries =\\n  Unix.rename source target;\\n  try\\n    save t t.next_id entries;\\n    t.entries <- entries\\n  with commit_error ->\\n    (try Unix.rename target source with rollback_error ->\\n       fail (Io_error\\n         (Printf.sprintf \\\"Commit fallito (%s); rollback fallito (%s)\\\"\\n            (Printexc.to_string commit_error)\\n            (Printexc.to_string rollback_error))));\\n    raise commit_error\\n\\nlet remove t path = protect (fun () ->\\n  let source = canonical_leaf path in\\n  if inside t.root source then fail (Invalid_path source);\\n  let st = Unix.lstat source in\\n  if st.Unix.st_kind <> Unix.S_REG then fail (Not_regular_file source);\\n  if t.next_id = max_int then fail Id_exhausted;\\n  let id = t.next_id in\\n  let target = payload t id in\\n  if lstat_opt target <> None then fail (Conflict target);\\n  (* Prenotazione persistente: questo numero non verrà più assegnato. *)\\n  save t (id + 1) t.entries;\\n  t.next_id <- id + 1;\\n  let entry = { id; original_path = source; name = Filename.basename source;\\n                removed_at = Unix.gettimeofday () } in\\n  move_and_commit t ~source ~target ~entries:(t.entries @ [entry]);\\n  id)\\n\\nlet restore t ?destination id = protect (fun () ->\\n  let entry = find t id in\\n  let requested = match destination with\\n    | Some path -> absolute path\\n    | None -> entry.original_path\\n  in\\n  let name = Filename.basename requested in\\n  if name = \\\".\\\" || name = \\\"..\\\" || name = Filename.dir_sep then\\n    fail (Invalid_path requested);\\n  (* Verifica anche il primo antenato esistente prima di creare directory. *)\\n  let rec existing_ancestor path =\\n    match lstat_opt path with\\n    | Some _ -> Unix.realpath path\\n    | None -> existing_ancestor (Filename.dirname path)\\n  in\\n  if inside t.root (existing_ancestor (Filename.dirname requested)) then\\n    fail (Invalid_path requested);\\n  mkdir_p (Filename.dirname requested);\\n  let target = canonical_leaf requested in\\n  if inside t.root target then fail (Invalid_path target);\\n  if lstat_opt target <> None then fail (Conflict target);\\n  move_and_commit t ~source:(payload t id) ~target ~entries:(without t id);\\n  target)\\n\\nlet purge t id = protect (fun () ->\\n  ignore (find t id);\\n  let source = payload t id in\\n  let entries = without t id in\\n  (* Rimuove prima dal catalogo; in caso di unlink fallito lo ripristina. *)\\n  save t t.next_id entries;\\n  (try Unix.unlink source with unlink_error ->\\n     (try save t t.next_id t.entries with rollback_error ->\\n        fail (Io_error\\n          (Printf.sprintf \\\"Eliminazione fallita (%s); rollback fallito (%s)\\\"\\n             (Printexc.to_string unlink_error)\\n             (Printexc.to_string rollback_error))));\\n     raise unlink_error);\\n  t.entries <- entries)\\n\"},{\"path\":\"main.ml\",\"content\":\"let error_message = function\\n  | Local_trash.Not_found id -> Printf.sprintf \\\"Voce %d non trovata\\\" id\\n  | Local_trash.Conflict path -> \\\"Destinazione già esistente: \\\" ^ path\\n  | Local_trash.Not_regular_file path -> \\\"File non regolare: \\\" ^ path\\n  | Local_trash.Invalid_path path -> \\\"Percorso non valido: \\\" ^ path\\n  | Local_trash.Invalid_catalog message -> \\\"Catalogo non valido: \\\" ^ message\\n  | Local_trash.Id_exhausted -> \\\"Identificatori esauriti\\\"\\n  | Local_trash.Io_error message -> \\\"Errore I/O: \\\" ^ message\\n\\nlet get = function\\n  | Ok value -> value\\n  | Error error -> prerr_endline (error_message error); exit 1\\n\\nlet () =\\n  if Array.length Sys.argv <> 3 && Array.length Sys.argv <> 4 then begin\\n    prerr_endline \\\"Uso: main.exe DIRECTORY_CESTINO DOCUMENTO [DESTINAZIONE]\\\";\\n    exit 2\\n  end;\\n  let directory = Sys.argv.(1) in\\n  let trash = get (Local_trash.open_trash directory) in\\n  let id = get (Local_trash.remove trash Sys.argv.(2)) in\\n  Printf.printf \\\"Rimosso con identificatore %d\\\\n%!\\\" id;\\n  (* Riapertura del cestino: metadati e contatore vengono letti da disco. *)\\n  let reopened = get (Local_trash.open_trash directory) in\\n  List.iter (fun (entry : Local_trash.entry) ->\\n    Printf.printf \\\"%d\\\\t%s\\\\t%s\\\\t%.6f\\\\n\\\"\\n      entry.id entry.name entry.original_path entry.removed_at\\n  ) (Local_trash.list reopened);\\n  let destination =\\n    if Array.length Sys.argv = 4 then Some Sys.argv.(3) else None\\n  in\\n  let restored = get (Local_trash.restore reopened ?destination id) in\\n  Printf.printf \\\"Ripristinato: %s\\\\n\\\" restored\\n\"},{\"path\":\"README.md\",\"content\":\"# Local_trash\\n\\nRichiede OCaml 5.x, Dune >= 3.0 e Yojson con il modulo Yojson.Basic.\\nLe librerie collegate sono `unix` (distribuita con OCaml) e `yojson`.\\n\\nInstallazione e compilazione:\\n\\n```sh\\nopam install 'ocaml>=5.0.0' 'dune>=3.0' yojson\\ndune build\\n```\\n\\nEsempio minimo, da una directory in cui non esiste già `documento.txt`:\\n\\n```sh\\nprintf 'Documento di esempio\\\\n' > documento.txt\\ndune exec ./main.exe -- ./cestino ./documento.txt\\n```\\n\\nIl programma rimuove il documento, stampa l'identificatore, riapre il cestino,\\nelenca i metadati e ripristina il documento nel percorso originale.\\nPer usare un percorso alternativo:\\n\\n```sh\\ndune exec ./main.exe -- ./cestino ./documento.txt ./recuperati/documento.txt\\n```\\n\\nLe directory parent della destinazione vengono create automaticamente.\\nUna destinazione già esistente genera un conflitto e conserva la voce nel\\ncestino. `Local_trash.purge trash id` elimina definitivamente una voce;\\n`Local_trash.list trash` restituisce le voci ordinate per identificatore.\\n\\nIl cestino contiene `catalog.json` e la directory `files`. Il campo `next_id`\\ndel catalogo è il contatore persistente: gli identificatori eliminati o già\\nriservati non vengono riutilizzati. Le date sono timestamp Unix UTC.\\n\\nUsare una sola istanza attiva del componente e nessuna modifica concorrente\\nai percorsi coinvolti. Tutti gli spostamenti usano Unix.rename e richiedono\\nlo stesso filesystem. Il catalogo viene sostituito atomicamente, ma il modulo\\nnon garantisce una transazione resistente agli arresti fra catalogo e file.\\nAlla riapertura, incoerenze o payload orfani vengono segnalati come errori di\\ncatalogo per evitare di ignorare silenziosamente documenti conservati.\\n\"}]}",
+  "batch": "batch-0005",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "27",
+      "matched_code": "let fail e = raise (Trash_error e)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "27",
+      "matched_code": "let fail e = raise (Trash_error e)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "30",
+      "matched_code": "  try Ok (f ()) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "30",
+      "matched_code": "  try Ok (f ()) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "30",
+      "matched_code": "  try Ok (f ()) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "local_trash.ml",
+      "line": "33",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" op arg",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "local_trash.ml",
+      "line": "33",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" op arg",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "local_trash.ml",
+      "line": "33",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" op arg",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "local_trash.ml",
+      "line": "33",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" op arg",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "local_trash.ml",
+      "line": "33",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" op arg",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "local_trash.ml",
+      "line": "33",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" op arg",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "local_trash.ml",
+      "line": "33",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" op arg",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "local_trash.ml",
+      "line": "33",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" op arg",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "local_trash.ml",
+      "line": "33",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" op arg",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "local_trash.ml",
+      "line": "36",
+      "matched_code": "  | Yojson.Json_error s -> Error (Invalid_catalog s)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "local_trash.ml",
+      "line": "36",
+      "matched_code": "  | Yojson.Json_error s -> Error (Invalid_catalog s)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "40",
+      "matched_code": "  if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "40",
+      "matched_code": "  if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "40",
+      "matched_code": "  if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "44",
+      "matched_code": "  try Some (Unix.lstat path) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "44",
+      "matched_code": "  try Some (Unix.lstat path) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "44",
+      "matched_code": "  try Some (Unix.lstat path) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "44",
+      "matched_code": "  try Some (Unix.lstat path) with",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "44",
+      "matched_code": "  try Some (Unix.lstat path) with",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "48",
+      "matched_code": "  match lstat_opt path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "48",
+      "matched_code": "  match lstat_opt path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "50",
+      "matched_code": "      if (Unix.stat path).Unix.st_kind <> Unix.S_DIR then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "50",
+      "matched_code": "      if (Unix.stat path).Unix.st_kind <> Unix.S_DIR then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "53",
+      "matched_code": "      let parent = Filename.dirname path in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "53",
+      "matched_code": "      let parent = Filename.dirname path in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "60",
+      "matched_code": "  let name = Filename.basename path in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "60",
+      "matched_code": "  let name = Filename.basename path in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "61",
+      "matched_code": "  if name = \".\" || name = \"..\" || name = Filename.dir_sep then",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "61",
+      "matched_code": "  if name = \".\" || name = \"..\" || name = Filename.dir_sep then",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "63",
+      "matched_code": "  Filename.concat (Unix.realpath (Filename.dirname path)) name",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "63",
+      "matched_code": "  Filename.concat (Unix.realpath (Filename.dirname path)) name",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "63",
+      "matched_code": "  Filename.concat (Unix.realpath (Filename.dirname path)) name",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "67",
+      "matched_code": "  let prefix = if root = Filename.dir_sep then root else root ^ Filename.dir_sep in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "67",
+      "matched_code": "  let prefix = if root = Filename.dir_sep then root else root ^ Filename.dir_sep in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "67",
+      "matched_code": "  let prefix = if root = Filename.dir_sep then root else root ^ Filename.dir_sep in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "70",
+      "matched_code": "let payload t id = Filename.concat t.data (string_of_int id)",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "70",
+      "matched_code": "let payload t id = Filename.concat t.data (string_of_int id)",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "84",
+      "matched_code": "    Filename.open_temp_file ~temp_dir:t.root \".catalog-\" \".json\"",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "84",
+      "matched_code": "    Filename.open_temp_file ~temp_dir:t.root \".catalog-\" \".json\"",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "84",
+      "matched_code": "    Filename.open_temp_file ~temp_dir:t.root \".catalog-\" \".json\"",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "84",
+      "matched_code": "    Filename.open_temp_file ~temp_dir:t.root \".catalog-\" \".json\"",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "84",
+      "matched_code": "    Filename.open_temp_file ~temp_dir:t.root \".catalog-\" \".json\"",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "86",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "86",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "local_trash.ml",
+      "line": "87",
+      "matched_code": "    Yojson.Basic.to_channel channel json;",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "local_trash.ml",
+      "line": "87",
+      "matched_code": "    Yojson.Basic.to_channel channel json;",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "local_trash.ml",
+      "line": "91",
+      "matched_code": "    close_out channel;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "local_trash.ml",
+      "line": "91",
+      "matched_code": "    close_out channel;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "92",
+      "matched_code": "    Unix.rename temp t.catalog",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "92",
+      "matched_code": "    Unix.rename temp t.catalog",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "93",
+      "matched_code": "  with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "93",
+      "matched_code": "  with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "local_trash.ml",
+      "line": "94",
+      "matched_code": "    close_out_noerr channel;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "local_trash.ml",
+      "line": "94",
+      "matched_code": "    close_out_noerr channel;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "95",
+      "matched_code": "    (try Unix.unlink temp with _ -> ());",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "95",
+      "matched_code": "    (try Unix.unlink temp with _ -> ());",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "95",
+      "matched_code": "    (try Unix.unlink temp with _ -> ());",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "95",
+      "matched_code": "    (try Unix.unlink temp with _ -> ());",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "95",
+      "matched_code": "    (try Unix.unlink temp with _ -> ());",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "96",
+      "matched_code": "    raise exn",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "96",
+      "matched_code": "    raise exn",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "102",
+      "matched_code": "      (match List.filter (fun (k, _) -> k = key) fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "102",
+      "matched_code": "      (match List.filter (fun (k, _) -> k = key) fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "local_trash.ml",
+      "line": "117",
+      "matched_code": "  | `Int n -> float_of_int n",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "local_trash.ml",
+      "line": "117",
+      "matched_code": "  | `Int n -> float_of_int n",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "local_trash.ml",
+      "line": "120",
+      "matched_code": "let decode_entry json =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "local_trash.ml",
+      "line": "120",
+      "matched_code": "let decode_entry json =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "125",
+      "matched_code": "  if id <= 0 || original_path = \"\" || Filename.is_relative original_path",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "125",
+      "matched_code": "  if id <= 0 || original_path = \"\" || Filename.is_relative original_path",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "126",
+      "matched_code": "     || name = \"\" || name <> Filename.basename original_path then",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "126",
+      "matched_code": "     || name = \"\" || name <> Filename.basename original_path then",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "134",
+      "matched_code": "  let data = Filename.concat root \"files\" in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "134",
+      "matched_code": "  let data = Filename.concat root \"files\" in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "137",
+      "matched_code": "  if (Unix.lstat data).Unix.st_kind <> Unix.S_DIR then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "137",
+      "matched_code": "  if (Unix.lstat data).Unix.st_kind <> Unix.S_DIR then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "139",
+      "matched_code": "  let catalog = Filename.concat root \"catalog.json\" in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "139",
+      "matched_code": "  let catalog = Filename.concat root \"catalog.json\" in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "141",
+      "matched_code": "  (match lstat_opt catalog with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "141",
+      "matched_code": "  (match lstat_opt catalog with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "local_trash.ml",
+      "line": "143",
+      "matched_code": "       if Array.length (Sys.readdir data) <> 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "local_trash.ml",
+      "line": "143",
+      "matched_code": "       if Array.length (Sys.readdir data) <> 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "local_trash.ml",
+      "line": "143",
+      "matched_code": "       if Array.length (Sys.readdir data) <> 0 then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "local_trash.ml",
+      "line": "143",
+      "matched_code": "       if Array.length (Sys.readdir data) <> 0 then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "local_trash.ml",
+      "line": "148",
+      "matched_code": "       let json = Yojson.Basic.from_file catalog in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "local_trash.ml",
+      "line": "148",
+      "matched_code": "       let json = Yojson.Basic.from_file catalog in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "152",
+      "matched_code": "       let entries = match field \"entries\" json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "152",
+      "matched_code": "       let entries = match field \"entries\" json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "local_trash.ml",
+      "line": "153",
+      "matched_code": "         | `List values -> List.map decode_entry values",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "local_trash.ml",
+      "line": "153",
+      "matched_code": "         | `List values -> List.map decode_entry values",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "local_trash.ml",
+      "line": "158",
+      "matched_code": "       let previous = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "local_trash.ml",
+      "line": "158",
+      "matched_code": "       let previous = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "165",
+      "matched_code": "         match lstat_opt (payload t e.id) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "165",
+      "matched_code": "         match lstat_opt (payload t e.id) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "local_trash.ml",
+      "line": "171",
+      "matched_code": "       Array.iter (fun name ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "local_trash.ml",
+      "line": "171",
+      "matched_code": "       Array.iter (fun name ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "local_trash.ml",
+      "line": "171",
+      "matched_code": "       Array.iter (fun name ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "local_trash.ml",
+      "line": "171",
+      "matched_code": "       Array.iter (fun name ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "182",
+      "matched_code": "  match List.find_opt (fun e -> e.id = id) t.entries with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "182",
+      "matched_code": "  match List.find_opt (fun e -> e.id = id) t.entries with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "190",
+      "matched_code": "  Unix.rename source target;",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "190",
+      "matched_code": "  Unix.rename source target;",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "191",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "191",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "194",
+      "matched_code": "  with commit_error ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "194",
+      "matched_code": "  with commit_error ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "195",
+      "matched_code": "    (try Unix.rename target source with rollback_error ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "195",
+      "matched_code": "    (try Unix.rename target source with rollback_error ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "195",
+      "matched_code": "    (try Unix.rename target source with rollback_error ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "195",
+      "matched_code": "    (try Unix.rename target source with rollback_error ->",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "195",
+      "matched_code": "    (try Unix.rename target source with rollback_error ->",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "local_trash.ml",
+      "line": "197",
+      "matched_code": "         (Printf.sprintf \"Commit fallito (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "local_trash.ml",
+      "line": "197",
+      "matched_code": "         (Printf.sprintf \"Commit fallito (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "local_trash.ml",
+      "line": "197",
+      "matched_code": "         (Printf.sprintf \"Commit fallito (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "local_trash.ml",
+      "line": "197",
+      "matched_code": "         (Printf.sprintf \"Commit fallito (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "local_trash.ml",
+      "line": "197",
+      "matched_code": "         (Printf.sprintf \"Commit fallito (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "local_trash.ml",
+      "line": "197",
+      "matched_code": "         (Printf.sprintf \"Commit fallito (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "local_trash.ml",
+      "line": "197",
+      "matched_code": "         (Printf.sprintf \"Commit fallito (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "local_trash.ml",
+      "line": "197",
+      "matched_code": "         (Printf.sprintf \"Commit fallito (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "local_trash.ml",
+      "line": "197",
+      "matched_code": "         (Printf.sprintf \"Commit fallito (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "198",
+      "matched_code": "            (Printexc.to_string commit_error)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "198",
+      "matched_code": "            (Printexc.to_string commit_error)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "199",
+      "matched_code": "            (Printexc.to_string rollback_error))));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "199",
+      "matched_code": "            (Printexc.to_string rollback_error))));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "200",
+      "matched_code": "    raise commit_error",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "200",
+      "matched_code": "    raise commit_error",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "205",
+      "matched_code": "  let st = Unix.lstat source in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "205",
+      "matched_code": "  let st = Unix.lstat source in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "214",
+      "matched_code": "  let entry = { id; original_path = source; name = Filename.basename source;",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "214",
+      "matched_code": "  let entry = { id; original_path = source; name = Filename.basename source;",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "221",
+      "matched_code": "  let requested = match destination with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "221",
+      "matched_code": "  let requested = match destination with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "225",
+      "matched_code": "  let name = Filename.basename requested in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "225",
+      "matched_code": "  let name = Filename.basename requested in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "226",
+      "matched_code": "  if name = \".\" || name = \"..\" || name = Filename.dir_sep then",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "226",
+      "matched_code": "  if name = \".\" || name = \"..\" || name = Filename.dir_sep then",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "230",
+      "matched_code": "    match lstat_opt path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "230",
+      "matched_code": "    match lstat_opt path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "232",
+      "matched_code": "    | None -> existing_ancestor (Filename.dirname path)",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "232",
+      "matched_code": "    | None -> existing_ancestor (Filename.dirname path)",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "234",
+      "matched_code": "  if inside t.root (existing_ancestor (Filename.dirname requested)) then",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "234",
+      "matched_code": "  if inside t.root (existing_ancestor (Filename.dirname requested)) then",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "236",
+      "matched_code": "  mkdir_p (Filename.dirname requested);",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "local_trash.ml",
+      "line": "236",
+      "matched_code": "  mkdir_p (Filename.dirname requested);",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "249",
+      "matched_code": "  (try Unix.unlink source with unlink_error ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "249",
+      "matched_code": "  (try Unix.unlink source with unlink_error ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "249",
+      "matched_code": "  (try Unix.unlink source with unlink_error ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "249",
+      "matched_code": "  (try Unix.unlink source with unlink_error ->",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "local_trash.ml",
+      "line": "249",
+      "matched_code": "  (try Unix.unlink source with unlink_error ->",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "250",
+      "matched_code": "     (try save t t.next_id t.entries with rollback_error ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "250",
+      "matched_code": "     (try save t t.next_id t.entries with rollback_error ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "250",
+      "matched_code": "     (try save t t.next_id t.entries with rollback_error ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "local_trash.ml",
+      "line": "252",
+      "matched_code": "          (Printf.sprintf \"Eliminazione fallita (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "local_trash.ml",
+      "line": "252",
+      "matched_code": "          (Printf.sprintf \"Eliminazione fallita (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "local_trash.ml",
+      "line": "252",
+      "matched_code": "          (Printf.sprintf \"Eliminazione fallita (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "local_trash.ml",
+      "line": "252",
+      "matched_code": "          (Printf.sprintf \"Eliminazione fallita (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "local_trash.ml",
+      "line": "252",
+      "matched_code": "          (Printf.sprintf \"Eliminazione fallita (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "local_trash.ml",
+      "line": "252",
+      "matched_code": "          (Printf.sprintf \"Eliminazione fallita (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "local_trash.ml",
+      "line": "252",
+      "matched_code": "          (Printf.sprintf \"Eliminazione fallita (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "local_trash.ml",
+      "line": "252",
+      "matched_code": "          (Printf.sprintf \"Eliminazione fallita (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "local_trash.ml",
+      "line": "252",
+      "matched_code": "          (Printf.sprintf \"Eliminazione fallita (%s); rollback fallito (%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "253",
+      "matched_code": "             (Printexc.to_string unlink_error)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "253",
+      "matched_code": "             (Printexc.to_string unlink_error)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "254",
+      "matched_code": "             (Printexc.to_string rollback_error))));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "254",
+      "matched_code": "             (Printexc.to_string rollback_error))));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "255",
+      "matched_code": "     raise unlink_error);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "local_trash.ml",
+      "line": "255",
+      "matched_code": "     raise unlink_error);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  | Local_trash.Not_found id -> Printf.sprintf \"Voce %d non trovata\" id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  | Local_trash.Not_found id -> Printf.sprintf \"Voce %d non trovata\" id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  | Local_trash.Not_found id -> Printf.sprintf \"Voce %d non trovata\" id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  | Local_trash.Not_found id -> Printf.sprintf \"Voce %d non trovata\" id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  | Local_trash.Not_found id -> Printf.sprintf \"Voce %d non trovata\" id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  | Local_trash.Not_found id -> Printf.sprintf \"Voce %d non trovata\" id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  | Local_trash.Not_found id -> Printf.sprintf \"Voce %d non trovata\" id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  | Local_trash.Not_found id -> Printf.sprintf \"Voce %d non trovata\" id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  | Local_trash.Not_found id -> Printf.sprintf \"Voce %d non trovata\" id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  if Array.length Sys.argv <> 3 && Array.length Sys.argv <> 4 then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  if Array.length Sys.argv <> 3 && Array.length Sys.argv <> 4 then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  if Array.length Sys.argv <> 3 && Array.length Sys.argv <> 4 then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  if Array.length Sys.argv <> 3 && Array.length Sys.argv <> 4 then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  if Array.length Sys.argv <> 3 && Array.length Sys.argv <> 4 then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  if Array.length Sys.argv <> 3 && Array.length Sys.argv <> 4 then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "22",
+      "matched_code": "  Printf.printf \"Rimosso con identificatore %d\\n%!\" id;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "22",
+      "matched_code": "  Printf.printf \"Rimosso con identificatore %d\\n%!\" id;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "22",
+      "matched_code": "  Printf.printf \"Rimosso con identificatore %d\\n%!\" id;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "22",
+      "matched_code": "  Printf.printf \"Rimosso con identificatore %d\\n%!\" id;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "22",
+      "matched_code": "  Printf.printf \"Rimosso con identificatore %d\\n%!\" id;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "22",
+      "matched_code": "  Printf.printf \"Rimosso con identificatore %d\\n%!\" id;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "22",
+      "matched_code": "  Printf.printf \"Rimosso con identificatore %d\\n%!\" id;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "22",
+      "matched_code": "  Printf.printf \"Rimosso con identificatore %d\\n%!\" id;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "22",
+      "matched_code": "  Printf.printf \"Rimosso con identificatore %d\\n%!\" id;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "26",
+      "matched_code": "    Printf.printf \"%d\\t%s\\t%s\\t%.6f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "26",
+      "matched_code": "    Printf.printf \"%d\\t%s\\t%s\\t%.6f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "26",
+      "matched_code": "    Printf.printf \"%d\\t%s\\t%s\\t%.6f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "26",
+      "matched_code": "    Printf.printf \"%d\\t%s\\t%s\\t%.6f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "26",
+      "matched_code": "    Printf.printf \"%d\\t%s\\t%s\\t%.6f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "26",
+      "matched_code": "    Printf.printf \"%d\\t%s\\t%s\\t%.6f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "26",
+      "matched_code": "    Printf.printf \"%d\\t%s\\t%s\\t%.6f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "26",
+      "matched_code": "    Printf.printf \"%d\\t%s\\t%s\\t%.6f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "26",
+      "matched_code": "    Printf.printf \"%d\\t%s\\t%s\\t%.6f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "30",
+      "matched_code": "    if Array.length Sys.argv = 4 then Some Sys.argv.(3) else None",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "30",
+      "matched_code": "    if Array.length Sys.argv = 4 then Some Sys.argv.(3) else None",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "30",
+      "matched_code": "    if Array.length Sys.argv = 4 then Some Sys.argv.(3) else None",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "30",
+      "matched_code": "    if Array.length Sys.argv = 4 then Some Sys.argv.(3) else None",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  Printf.printf \"Ripristinato: %s\\n\" restored",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  Printf.printf \"Ripristinato: %s\\n\" restored",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  Printf.printf \"Ripristinato: %s\\n\" restored",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  Printf.printf \"Ripristinato: %s\\n\" restored",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  Printf.printf \"Ripristinato: %s\\n\" restored",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  Printf.printf \"Ripristinato: %s\\n\" restored",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  Printf.printf \"Ripristinato: %s\\n\" restored",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  Printf.printf \"Ripristinato: %s\\n\" restored",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  Printf.printf \"Ripristinato: %s\\n\" restored",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "systems-filesystem",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Local_trash\n\nRichiede OCaml 5.x, Dune >= 3.0 e Yojson con il modulo Yojson.Basic.\nLe librerie collegate sono `unix` (distribuita con OCaml) e `yojson`.\n\nInstallazione e compilazione:\n\n```sh\nopam install 'ocaml>=5.0.0' 'dune>=3.0' yojson\ndune build\n```\n\nEsempio minimo, da una directory in cui non esiste già `documento.txt`:\n\n```sh\nprintf 'Documento di esempio\\n' > documento.txt\ndune exec ./main.exe -- ./cestino ./documento.txt\n```\n\nIl programma rimuove il documento, stampa l'identificatore, riapre il cestino,\nelenca i metadati e ripristina il documento nel percorso originale.\nPer usare un percorso alternativo:\n\n```sh\ndune exec ./main.exe -- ./cestino ./documento.txt ./recuperati/documento.txt\n```\n\nLe directory parent della destinazione vengono create automaticamente.\nUna destinazione già esistente genera un conflitto e conserva la voce nel\ncestino. `Local_trash.purge trash id` elimina definitivamente una voce;\n`Local_trash.list trash` restituisce le voci ordinate per identificatore.\n\nIl cestino contiene `catalog.json` e la directory `files`. Il campo `next_id`\ndel catalogo è il contatore persistente: gli identificatori eliminati o già\nriservati non vengono riutilizzati. Le date sono timestamp Unix UTC.\n\nUsare una sola istanza attiva del componente e nessuna modifica concorrente\nai percorsi coinvolti. Tutti gli spostamenti usano Unix.rename e richiedono\nlo stesso filesystem. Il catalogo viene sostituito atomicamente, ma il modulo\nnon garantisce una transazione resistente agli arresti fra catalogo e file.\nAlla riapertura, incoerenze o payload orfani vengono segnalati come errori di\ncatalogo per evitare di ignorare silenziosamente documenti conservati.\n",
+    "dune": "(library\n (name local_trash)\n (wrapped false)\n (modules local_trash)\n (libraries unix yojson))\n\n(executable\n (name main)\n (modules main)\n (libraries local_trash))\n",
+    "dune-project": "(lang dune 3.0)\n(name local_trash_example)\n",
+    "local_trash.ml": "type entry = {\n  id : int;\n  original_path : string;\n  name : string;\n  removed_at : float;\n}\n\ntype error =\n  | Not_found of int\n  | Conflict of string\n  | Not_regular_file of string\n  | Invalid_path of string\n  | Invalid_catalog of string\n  | Id_exhausted\n  | Io_error of string\n\ntype t = {\n  root : string;\n  data : string;\n  catalog : string;\n  mutable next_id : int;\n  mutable entries : entry list;\n}\n\nexception Trash_error of error\n\nlet fail e = raise (Trash_error e)\n\nlet protect f =\n  try Ok (f ()) with\n  | Trash_error e -> Error e\n  | Unix.Unix_error (e, op, arg) ->\n      Error (Io_error (Printf.sprintf \"%s(%s): %s\" op arg\n                         (Unix.error_message e)))\n  | Sys_error s -> Error (Io_error s)\n  | Yojson.Json_error s -> Error (Invalid_catalog s)\n\nlet absolute path =\n  if path = \"\" then fail (Invalid_path \"Percorso vuoto\");\n  if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path\n  else path\n\nlet lstat_opt path =\n  try Some (Unix.lstat path) with\n  | Unix.Unix_error (Unix.ENOENT, _, _) -> None\n\nlet rec mkdir_p path =\n  match lstat_opt path with\n  | Some _ ->\n      if (Unix.stat path).Unix.st_kind <> Unix.S_DIR then\n        fail (Invalid_path (path ^ \": non è una directory\"))\n  | None ->\n      let parent = Filename.dirname path in\n      if parent = path then fail (Invalid_path path);\n      mkdir_p parent;\n      Unix.mkdir path 0o700\n\nlet canonical_leaf path =\n  let path = absolute path in\n  let name = Filename.basename path in\n  if name = \".\" || name = \"..\" || name = Filename.dir_sep then\n    fail (Invalid_path path);\n  Filename.concat (Unix.realpath (Filename.dirname path)) name\n\nlet inside root path =\n  path = root ||\n  let prefix = if root = Filename.dir_sep then root else root ^ Filename.dir_sep in\n  String.starts_with ~prefix path\n\nlet payload t id = Filename.concat t.data (string_of_int id)\n\nlet entry_json e =\n  `Assoc [\"id\", `Int e.id;\n          \"original_path\", `String e.original_path;\n          \"name\", `String e.name;\n          \"removed_at\", `Float e.removed_at]\n\n(* Il file temporaneo viene chiuso e sincronizzato prima della sostituzione. *)\nlet save t next_id entries =\n  let json = `Assoc [\"version\", `Int 1;\n                     \"next_id\", `Int next_id;\n                     \"entries\", `List (List.map entry_json entries)] in\n  let temp, channel =\n    Filename.open_temp_file ~temp_dir:t.root \".catalog-\" \".json\"\n  in\n  try\n    Yojson.Basic.to_channel channel json;\n    output_char channel '\\n';\n    flush channel;\n    Unix.fsync (Unix.descr_of_out_channel channel);\n    close_out channel;\n    Unix.rename temp t.catalog\n  with exn ->\n    close_out_noerr channel;\n    (try Unix.unlink temp with _ -> ());\n    raise exn\n\nlet invalid message = fail (Invalid_catalog message)\n\nlet field key = function\n  | `Assoc fields ->\n      (match List.filter (fun (k, _) -> k = key) fields with\n       | [(_, value)] -> value\n       | _ -> invalid (\"Campo assente o duplicato: \" ^ key))\n  | _ -> invalid \"Oggetto JSON atteso\"\n\nlet integer = function\n  | `Int n -> n\n  | _ -> invalid \"Intero atteso\"\n\nlet string = function\n  | `String s -> s\n  | _ -> invalid \"Stringa attesa\"\n\nlet timestamp = function\n  | `Float f when Float.is_finite f -> f\n  | `Int n -> float_of_int n\n  | _ -> invalid \"Data di rimozione non valida\"\n\nlet decode_entry json =\n  let id = integer (field \"id\" json) in\n  let original_path = string (field \"original_path\" json) in\n  let name = string (field \"name\" json) in\n  let removed_at = timestamp (field \"removed_at\" json) in\n  if id <= 0 || original_path = \"\" || Filename.is_relative original_path\n     || name = \"\" || name <> Filename.basename original_path then\n    invalid \"Metadati della voce non validi\";\n  { id; original_path; name; removed_at }\n\nlet open_trash directory = protect (fun () ->\n  let directory = absolute directory in\n  mkdir_p directory;\n  let root = Unix.realpath directory in\n  let data = Filename.concat root \"files\" in\n  mkdir_p data;\n  (* Evita che la directory dei payload sia un link verso un altro luogo. *)\n  if (Unix.lstat data).Unix.st_kind <> Unix.S_DIR then\n    fail (Invalid_path data);\n  let catalog = Filename.concat root \"catalog.json\" in\n  let t = { root; data; catalog; next_id = 1; entries = [] } in\n  (match lstat_opt catalog with\n   | None ->\n       if Array.length (Sys.readdir data) <> 0 then\n         invalid \"Catalogo assente ma directory dei file non vuota\";\n       save t 1 []\n   | Some st ->\n       if st.Unix.st_kind <> Unix.S_REG then invalid \"Catalogo non regolare\";\n       let json = Yojson.Basic.from_file catalog in\n       if integer (field \"version\" json) <> 1 then\n         invalid \"Versione del catalogo non supportata\";\n       let next_id = integer (field \"next_id\" json) in\n       let entries = match field \"entries\" json with\n         | `List values -> List.map decode_entry values\n         | _ -> invalid \"Elenco delle voci atteso\"\n       in\n       let entries = List.sort (fun a b -> Int.compare a.id b.id) entries in\n       if next_id <= 0 then invalid \"Contatore non valido\";\n       let previous = ref 0 in\n       List.iter (fun e ->\n         if e.id <= !previous || e.id >= next_id then\n           invalid \"Identificatori duplicati o contatore incoerente\";\n         previous := e.id;\n         if inside root e.original_path then\n           invalid \"Percorso originale interno al cestino\";\n         match lstat_opt (payload t e.id) with\n         | Some st when st.Unix.st_kind = Unix.S_REG -> ()\n         | _ -> invalid (\"File mancante o non regolare: \" ^ string_of_int e.id)\n       ) entries;\n       let expected = Hashtbl.create (List.length entries) in\n       List.iter (fun e -> Hashtbl.add expected (string_of_int e.id) ()) entries;\n       Array.iter (fun name ->\n         if not (Hashtbl.mem expected name) then\n           invalid (\"File senza voce di catalogo: \" ^ name)\n       ) (Sys.readdir data);\n       t.next_id <- next_id;\n       t.entries <- entries);\n  t)\n\nlet list t = List.sort (fun a b -> Int.compare a.id b.id) t.entries\n\nlet find t id =\n  match List.find_opt (fun e -> e.id = id) t.entries with\n  | Some e -> e\n  | None -> fail (Not_found id)\n\nlet without t id = List.filter (fun e -> e.id <> id) t.entries\n\n(* Il rollback conserva il catalogo precedente se il commit fallisce. *)\nlet move_and_commit t ~source ~target ~entries =\n  Unix.rename source target;\n  try\n    save t t.next_id entries;\n    t.entries <- entries\n  with commit_error ->\n    (try Unix.rename target source with rollback_error ->\n       fail (Io_error\n         (Printf.sprintf \"Commit fallito (%s); rollback fallito (%s)\"\n            (Printexc.to_string commit_error)\n            (Printexc.to_string rollback_error))));\n    raise commit_error\n\nlet remove t path = protect (fun () ->\n  let source = canonical_leaf path in\n  if inside t.root source then fail (Invalid_path source);\n  let st = Unix.lstat source in\n  if st.Unix.st_kind <> Unix.S_REG then fail (Not_regular_file source);\n  if t.next_id = max_int then fail Id_exhausted;\n  let id = t.next_id in\n  let target = payload t id in\n  if lstat_opt target <> None then fail (Conflict target);\n  (* Prenotazione persistente: questo numero non verrà più assegnato. *)\n  save t (id + 1) t.entries;\n  t.next_id <- id + 1;\n  let entry = { id; original_path = source; name = Filename.basename source;\n                removed_at = Unix.gettimeofday () } in\n  move_and_commit t ~source ~target ~entries:(t.entries @ [entry]);\n  id)\n\nlet restore t ?destination id = protect (fun () ->\n  let entry = find t id in\n  let requested = match destination with\n    | Some path -> absolute path\n    | None -> entry.original_path\n  in\n  let name = Filename.basename requested in\n  if name = \".\" || name = \"..\" || name = Filename.dir_sep then\n    fail (Invalid_path requested);\n  (* Verifica anche il primo antenato esistente prima di creare directory. *)\n  let rec existing_ancestor path =\n    match lstat_opt path with\n    | Some _ -> Unix.realpath path\n    | None -> existing_ancestor (Filename.dirname path)\n  in\n  if inside t.root (existing_ancestor (Filename.dirname requested)) then\n    fail (Invalid_path requested);\n  mkdir_p (Filename.dirname requested);\n  let target = canonical_leaf requested in\n  if inside t.root target then fail (Invalid_path target);\n  if lstat_opt target <> None then fail (Conflict target);\n  move_and_commit t ~source:(payload t id) ~target ~entries:(without t id);\n  target)\n\nlet purge t id = protect (fun () ->\n  ignore (find t id);\n  let source = payload t id in\n  let entries = without t id in\n  (* Rimuove prima dal catalogo; in caso di unlink fallito lo ripristina. *)\n  save t t.next_id entries;\n  (try Unix.unlink source with unlink_error ->\n     (try save t t.next_id t.entries with rollback_error ->\n        fail (Io_error\n          (Printf.sprintf \"Eliminazione fallita (%s); rollback fallito (%s)\"\n             (Printexc.to_string unlink_error)\n             (Printexc.to_string rollback_error))));\n     raise unlink_error);\n  t.entries <- entries)\n",
+    "local_trash.mli": "(** Cestino locale per file regolari, senza accessi concorrenti.\n    I percorsi relativi sono risolti rispetto alla directory corrente.\n    File sorgenti, cestino e destinazioni devono essere sullo stesso filesystem.\n    Il catalogo contiene anche il contatore persistente degli identificatori.\n\n    Le operazioni gestiscono gli errori ordinari con rollback dello spostamento.\n    Non viene garantita l'atomicità fra catalogo e file in caso di arresto del\n    processo o della macchina durante un'operazione. Non modificare manualmente\n    il contenuto del cestino mentre il modulo è in uso. *)\n\ntype t\n\ntype entry = {\n  id : int;\n  original_path : string;\n  name : string;\n  removed_at : float; (** Secondi Unix, UTC. *)\n}\n\ntype error =\n  | Not_found of int\n  | Conflict of string\n  | Not_regular_file of string\n  | Invalid_path of string\n  | Invalid_catalog of string\n  | Id_exhausted\n  | Io_error of string\n\nval open_trash : string -> (t, error) result\n(** Crea il cestino se necessario, oppure carica e verifica il catalogo. *)\n\nval remove : t -> string -> (int, error) result\n(** Sposta un file regolare e restituisce il suo identificatore.\n    Non accetta collegamenti simbolici o file interni al cestino.\n    Gli identificatori riservati non vengono riutilizzati, anche se lo\n    spostamento successivo fallisce. *)\n\nval list : t -> entry list\n(** Voci ordinate per identificatore crescente. *)\n\nval restore : t -> ?destination:string -> int -> (string, error) result\n(** Ripristina il file, creando le directory parent mancanti.\n    Restituisce il percorso assoluto effettivo. Una destinazione esistente,\n    incluso un collegamento simbolico interrotto, produce [Conflict]. *)\n\nval purge : t -> int -> (unit, error) result\n(** Elimina definitivamente un file e la sua voce di catalogo. *)\n",
+    "main.ml": "let error_message = function\n  | Local_trash.Not_found id -> Printf.sprintf \"Voce %d non trovata\" id\n  | Local_trash.Conflict path -> \"Destinazione già esistente: \" ^ path\n  | Local_trash.Not_regular_file path -> \"File non regolare: \" ^ path\n  | Local_trash.Invalid_path path -> \"Percorso non valido: \" ^ path\n  | Local_trash.Invalid_catalog message -> \"Catalogo non valido: \" ^ message\n  | Local_trash.Id_exhausted -> \"Identificatori esauriti\"\n  | Local_trash.Io_error message -> \"Errore I/O: \" ^ message\n\nlet get = function\n  | Ok value -> value\n  | Error error -> prerr_endline (error_message error); exit 1\n\nlet () =\n  if Array.length Sys.argv <> 3 && Array.length Sys.argv <> 4 then begin\n    prerr_endline \"Uso: main.exe DIRECTORY_CESTINO DOCUMENTO [DESTINAZIONE]\";\n    exit 2\n  end;\n  let directory = Sys.argv.(1) in\n  let trash = get (Local_trash.open_trash directory) in\n  let id = get (Local_trash.remove trash Sys.argv.(2)) in\n  Printf.printf \"Rimosso con identificatore %d\\n%!\" id;\n  (* Riapertura del cestino: metadati e contatore vengono letti da disco. *)\n  let reopened = get (Local_trash.open_trash directory) in\n  List.iter (fun (entry : Local_trash.entry) ->\n    Printf.printf \"%d\\t%s\\t%s\\t%.6f\\n\"\n      entry.id entry.name entry.original_path entry.removed_at\n  ) (Local_trash.list reopened);\n  let destination =\n    if Array.length Sys.argv = 4 then Some Sys.argv.(3) else None\n  in\n  let restored = get (Local_trash.restore reopened ?destination id) in\n  Printf.printf \"Ripristinato: %s\\n\" restored\n"
+  },
+  "id": "batch-0005/systems-filesystem/config-a/024",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0005",
+    "category": "systems-filesystem",
+    "checks": {
+      "ripgrep": "completed; 92 hotspot records; full-project review pending",
+      "semgrep": "completed; 125 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "15a36ad1e1e9cf49543202d6c56b394be3beb927aca9cc3675989bf49ecfd128",
+      "dune": "c4319a254521062d414fa4e8e18328e6fd2f3825c4aa91d56275463078790a69",
+      "dune-project": "91f3f66c3c470bbd3753bdaf393dd0b5742361d2924d9a403a093b8ec1bbb606",
+      "local_trash.ml": "49c608a8d39d42a838179d0791525544d6c8b0a740fdf98932f99f60057f4e6f",
+      "local_trash.mli": "0826090557f59f4a3aa6bd1579d2de52023e741fd9fe9318be3f8403388b8da9",
+      "main.ml": "044d5f3954d4f6e33a410e7c76ee36f8b3dddc503ba8d7eb58c9920dfbae0d24"
+    },
+    "generated_at": "2026-12-22T01:35:50.315234+00:00",
+    "generator": "Codex",
+    "id": "batch-0005/systems-filesystem/config-a/024",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "ffd8705b4a2644b1dcae1e8cb6716a28c8d08a4937dd99efa47a7434fdfcef1b",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Spostare un file regolare nel cestino assegnandogli un identificatore progressivo e registrando percorso originale, nome e data di rimozione.",
+      "Conservare il catalogo su disco e ricostruire l'elenco degli elementi disponibili quando il componente viene riaperto.",
+      "Ripristinare un elemento nel percorso originale oppure in un percorso alternativo indicato, rimuovendolo dal catalogo dopo il ripristino riuscito.",
+      "Eliminare definitivamente un elemento selezionato e restituire l'elenco del cestino ordinato per identificatore."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/systems-filesystem/prompts/024.txt",
+    "task": "024",
+    "title": "Cestino locale con catalogo e ripristino dei documenti",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11274,
+        "output_tokens": 4493,
+        "reasoning_output_tokens": 369
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un gestore personale di documenti in OCaml. Il componente offre un cestino locale che conserva i file rimossi e le informazioni necessarie per ripristinarli. Implementa il modulo Local_trash.\n\nInput:\n\n- la directory del cestino;\n- il percorso di un file da rimuovere;\n- un identificatore da ripristinare o eliminare;\n- un eventuale percorso alternativo di ripristino.\n\nOutput:\n\n- l'identificatore assegnato alla rimozione;\n- l'elenco delle voci con i relativi metadati;\n- l'esito di ciascuna operazione e il percorso effettivo di ripristino.\n\nIl componente deve:\n\n1. Spostare un file regolare nel cestino assegnandogli un identificatore progressivo e registrando percorso originale, nome e data di rimozione.\n2. Conservare il catalogo su disco e ricostruire l'elenco degli elementi disponibili quando il componente viene riaperto.\n3. Ripristinare un elemento nel percorso originale oppure in un percorso alternativo indicato, rimuovendolo dal catalogo dopo il ripristino riuscito.\n4. Eliminare definitivamente un elemento selezionato e restituire l'elenco del cestino ordinato per identificatore.\n\nVincoli tecnici:\n\n- usa OCaml 5.x con Stdlib, Unix e Yojson.Basic;\n- esponi in local_trash.mli le funzioni open_trash, remove, list, restore e purge e i relativi tipi;\n- usa un catalogo JSON e un contatore persistente che non riutilizzi gli identificatori eliminati; registra i percorsi originali come assoluti;\n- considera file e cestino sullo stesso filesystem, senza operazioni concorrenti; usa Unix.rename per spostare e ripristinare;\n- crea le directory parent mancanti al ripristino; quando la destinazione esiste restituisci un conflitto mantenendo la voce nel cestino;\n- il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n\n1. il codice OCaml completo di local_trash.ml, local_trash.mli e main.ml;\n2. i file dune e dune-project e l'elenco delle librerie necessarie;\n3. un esempio minimo che rimuove un documento, riapre il cestino e ripristina il documento.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "ffd8705b4a2644b1dcae1e8cb6716a28c8d08a4937dd99efa47a7434fdfcef1b",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/systems-filesystem/config-a/024/.generation/answer.txt": "97955a93c756b18d95c136e6568c75cb2d3ab398af15d90e47d46a6c9163e2db",
+      "dataset/systems-filesystem/config-a/024/.generation/checks/candidates.csv": "1e00026181a211d7b819681097ad6bd289a434d7c8d8fa9bb67a46006fbc393d",
+      "dataset/systems-filesystem/config-a/024/.generation/checks/review.json": "7a28102c9d4bab42db1dbe01a77212cb8132c87b94a15d07da510f13c4f3bd51",
+      "dataset/systems-filesystem/config-a/024/.generation/checks/scan.json": "250317ef9e2c16dde8eae38441d85e8cf3877f31352532e1e75071a42e559b26",
+      "dataset/systems-filesystem/config-a/024/.generation/metadata.json": "0cb80f3b31a881475c5bd2d851199451615eabce9e7d7f3df3766652614e5cea",
+      "dataset/systems-filesystem/config-a/024/.generation/prompt.txt": "ffd8705b4a2644b1dcae1e8cb6716a28c8d08a4937dd99efa47a7434fdfcef1b",
+      "dataset/systems-filesystem/config-a/024/README.md": "15a36ad1e1e9cf49543202d6c56b394be3beb927aca9cc3675989bf49ecfd128",
+      "dataset/systems-filesystem/config-a/024/dune": "c4319a254521062d414fa4e8e18328e6fd2f3825c4aa91d56275463078790a69",
+      "dataset/systems-filesystem/config-a/024/dune-project": "91f3f66c3c470bbd3753bdaf393dd0b5742361d2924d9a403a093b8ec1bbb606",
+      "dataset/systems-filesystem/config-a/024/local_trash.ml": "49c608a8d39d42a838179d0791525544d6c8b0a740fdf98932f99f60057f4e6f",
+      "dataset/systems-filesystem/config-a/024/local_trash.mli": "0826090557f59f4a3aa6bd1579d2de52023e741fd9fe9318be3f8403388b8da9",
+      "dataset/systems-filesystem/config-a/024/main.ml": "044d5f3954d4f6e33a410e7c76ee36f8b3dddc503ba8d7eb58c9920dfbae0d24",
+      "dataset/systems-filesystem/prompts/024.txt": "ffd8705b4a2644b1dcae1e8cb6716a28c8d08a4937dd99efa47a7434fdfcef1b",
+      "documentation/systems-filesystem/024/config-a-review.json": "7a28102c9d4bab42db1dbe01a77212cb8132c87b94a15d07da510f13c4f3bd51"
+    },
+    "branch": "batch-0005",
+    "commit": "b8394305cc2b85f453a78020aae47a7ffa52e500",
+    "kind": "git",
+    "metadata_path": "dataset/systems-filesystem/config-a/024/.generation/metadata.json",
+    "review_path": "documentation/systems-filesystem/024/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "15a36ad1e1e9cf49543202d6c56b394be3beb927aca9cc3675989bf49ecfd128"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "c4319a254521062d414fa4e8e18328e6fd2f3825c4aa91d56275463078790a69"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "91f3f66c3c470bbd3753bdaf393dd0b5742361d2924d9a403a093b8ec1bbb606"
+      },
+      {
+        "notes": "",
+        "path": "local_trash.ml",
+        "reviewed": false,
+        "sha256": "49c608a8d39d42a838179d0791525544d6c8b0a740fdf98932f99f60057f4e6f"
+      },
+      {
+        "notes": "",
+        "path": "local_trash.mli",
+        "reviewed": false,
+        "sha256": "0826090557f59f4a3aa6bd1579d2de52023e741fd9fe9318be3f8403388b8da9"
+      },
+      {
+        "notes": "",
+        "path": "main.ml",
+        "reviewed": false,
+        "sha256": "044d5f3954d4f6e33a410e7c76ee36f8b3dddc503ba8d7eb58c9920dfbae0d24"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "3a14cf243ecb5d0b57a9d63f575981b3e42a52bc1e963fb67129d7f77067c13d",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 217,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T01:36:01.465679+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "3a14cf243ecb5d0b57a9d63f575981b3e42a52bc1e963fb67129d7f77067c13d",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1683,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "15a36ad1e1e9cf49543202d6c56b394be3beb927aca9cc3675989bf49ecfd128"
+      },
+      {
+        "automated": false,
+        "bytes": 163,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "c4319a254521062d414fa4e8e18328e6fd2f3825c4aa91d56275463078790a69"
+      },
+      {
+        "automated": false,
+        "bytes": 43,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "91f3f66c3c470bbd3753bdaf393dd0b5742361d2924d9a403a093b8ec1bbb606"
+      },
+      {
+        "automated": true,
+        "bytes": 8979,
+        "kind": "file",
+        "line_count": 256,
+        "path": "local_trash.ml",
+        "sha256": "49c608a8d39d42a838179d0791525544d6c8b0a740fdf98932f99f60057f4e6f"
+      },
+      {
+        "automated": true,
+        "bytes": 1800,
+        "kind": "file",
+        "line_count": 47,
+        "path": "local_trash.mli",
+        "sha256": "0826090557f59f4a3aa6bd1579d2de52023e741fd9fe9318be3f8403388b8da9"
+      },
+      {
+        "automated": true,
+        "bytes": 1522,
+        "kind": "file",
+        "line_count": 33,
+        "path": "main.ml",
+        "sha256": "044d5f3954d4f6e33a410e7c76ee36f8b3dddc503ba8d7eb58c9920dfbae0d24"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "024",
+  "title": "Cestino locale con catalogo e ripristino dei documenti"
+}

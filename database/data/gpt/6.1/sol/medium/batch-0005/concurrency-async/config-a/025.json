@@ -1,0 +1,4603 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.8)\\n(name work_plan_example)\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name work_plan)\\n (wrapped false)\\n (modules work_plan)\\n (libraries lwt.unix))\\n\\n(executable\\n (name main)\\n (modules main)\\n (libraries work_plan lwt.unix))\\n\"},{\"path\":\"work_plan_example.opam\",\"content\":\"opam-version: \\\"2.0\\\"\\nsynopsis: \\\"Dependency-aware asynchronous work plans\\\"\\nmaintainer: \\\"example@example.org\\\"\\nauthors: \\\"Example\\\"\\nlicense: \\\"MIT\\\"\\ndepends: [\\n  \\\"ocaml\\\" {>= \\\"5.0\\\" & < \\\"6.0\\\"}\\n  \\\"dune\\\" {>= \\\"3.8\\\"}\\n  \\\"lwt\\\" {>= \\\"5.7\\\"}\\n]\\nbuild: [ [\\\"dune\\\" \\\"build\\\"] ]\\n\"},{\"path\":\"work_plan.mli\",\"content\":\"(** All operations must run on the same Lwt event loop, not concurrently\\n    from multiple domains. The supplied plan is immutable. *)\\ntype job = {\\n  id : string;\\n  dependencies : string list;\\n  max_attempts : int;\\n  retry_delay_s : float;\\n  run : attempt:int -> inputs:(string * string) list ->\\n    (string, string) result Lwt.t;\\n}\\n\\ntype state =\\n  | Pending\\n  | Ready of { next_attempt : int }\\n  | Running of { attempt : int }\\n  | Waiting_retry of { attempt : int; error : string }\\n  | Succeeded of { attempt : int; value : string }\\n  | Failed of { attempt : int; error : string }\\n  | Blocked of { dependency : string }\\n  | Cancelled of { attempts : int }\\n\\ntype entry = {\\n  id : string;\\n  state : state;\\n  attempts_started : int;\\n  result : string option;\\n  last_error : string option;\\n}\\n\\ntype transition = {\\n  sequence : int;\\n  id : string;\\n  previous : state;\\n  current : state;\\n  attempt : int option;\\n}\\n\\ntype plan_error =\\n  | Invalid_max_parallel of int\\n  | Duplicate_id of string\\n  | Unknown_dependency of { job : string; dependency : string }\\n  | Cycle of string list\\n  | Invalid_max_attempts of { job : string; value : int }\\n  | Invalid_retry_delay of { job : string; value : float }\\n\\nval string_of_plan_error : plan_error -> string\\nval string_of_state : state -> string\\n\\ntype handle\\n\\n(** Validation completes before any transition or job callback runs.\\n    Retry delays must be finite and nonnegative. The transition callback\\n    must return normally and must not call operations on this coordinator.\\n    Initial Pending assignments do not emit transitions.\\n\\n    A callback that independently raises Lwt.Canceled requests cancellation\\n    of the whole plan, just like [cancel]. *)\\nval start :\\n  max_parallel:int ->\\n  on_transition:(transition -> unit) ->\\n  job list -> (handle, plan_error) result\\n\\n(** Entries are returned in original plan order. *)\\nval snapshot : handle -> entry list\\n\\n(** Idempotent. Terminal entries never change. Cleanup may still be running\\n    after this synchronous operation returns; use [await] to join it. *)\\nval cancel : handle -> unit\\n\\n(** Resolves only after every entry is terminal and all started callbacks\\n    and retry timers have terminated, including cancellation cleanup.\\n    Each call observes the same summary. Cancelling an observer does not\\n    cancel the plan or other observers. *)\\nval await : handle -> entry list Lwt.t\\n\"},{\"path\":\"work_plan.ml\",\"content\":\"open Lwt.Infix\\n\\ntype job = {\\n  id : string;\\n  dependencies : string list;\\n  max_attempts : int;\\n  retry_delay_s : float;\\n  run : attempt:int -> inputs:(string * string) list ->\\n    (string, string) result Lwt.t;\\n}\\n\\ntype state =\\n  | Pending\\n  | Ready of { next_attempt : int }\\n  | Running of { attempt : int }\\n  | Waiting_retry of { attempt : int; error : string }\\n  | Succeeded of { attempt : int; value : string }\\n  | Failed of { attempt : int; error : string }\\n  | Blocked of { dependency : string }\\n  | Cancelled of { attempts : int }\\n\\ntype entry = {\\n  id : string;\\n  state : state;\\n  attempts_started : int;\\n  result : string option;\\n  last_error : string option;\\n}\\n\\ntype transition = {\\n  sequence : int;\\n  id : string;\\n  previous : state;\\n  current : state;\\n  attempt : int option;\\n}\\n\\ntype plan_error =\\n  | Invalid_max_parallel of int\\n  | Duplicate_id of string\\n  | Unknown_dependency of { job : string; dependency : string }\\n  | Cycle of string list\\n  | Invalid_max_attempts of { job : string; value : int }\\n  | Invalid_retry_delay of { job : string; value : float }\\n\\nlet string_of_plan_error = function\\n  | Invalid_max_parallel n -> Printf.sprintf \\\"max_parallel deve essere positivo: %d\\\" n\\n  | Duplicate_id id -> \\\"Identificatore duplicato: \\\" ^ id\\n  | Unknown_dependency { job; dependency } ->\\n      Printf.sprintf \\\"%s: dipendenza inesistente %s\\\" job dependency\\n  | Cycle ids -> \\\"Ciclo: \\\" ^ String.concat \\\" -> \\\" ids\\n  | Invalid_max_attempts { job; value } ->\\n      Printf.sprintf \\\"%s: max_attempts non positivo (%d)\\\" job value\\n  | Invalid_retry_delay { job; value } ->\\n      Printf.sprintf \\\"%s: retry_delay_s deve essere finito e non negativo (%g)\\\" job value\\n\\nlet string_of_state = function\\n  | Pending -> \\\"Pending\\\"\\n  | Ready { next_attempt } -> Printf.sprintf \\\"Ready(next=%d)\\\" next_attempt\\n  | Running { attempt } -> Printf.sprintf \\\"Running(%d)\\\" attempt\\n  | Waiting_retry { attempt; error } ->\\n      Printf.sprintf \\\"Waiting_retry(%d, %S)\\\" attempt error\\n  | Succeeded { attempt; value } ->\\n      Printf.sprintf \\\"Succeeded(%d, %S)\\\" attempt value\\n  | Failed { attempt; error } -> Printf.sprintf \\\"Failed(%d, %S)\\\" attempt error\\n  | Blocked { dependency } -> Printf.sprintf \\\"Blocked(%S)\\\" dependency\\n  | Cancelled { attempts } -> Printf.sprintf \\\"Cancelled(attempts=%d)\\\" attempts\\n\\nlet terminal = function\\n  | Succeeded _ | Failed _ | Blocked _ | Cancelled _ -> true\\n  | Pending | Ready _ | Running _ | Waiting_retry _ -> false\\n\\nexception Invalid_plan of plan_error\\n\\n(* Iterative depth-first traversal also handles deep dependency chains. *)\\nlet validate max_parallel (jobs : job array) =\\n  try\\n    if max_parallel <= 0 then raise (Invalid_plan (Invalid_max_parallel max_parallel));\\n    let indices = Hashtbl.create (Array.length jobs) in\\n    Array.iteri (fun i (j : job) ->\\n      if Hashtbl.mem indices j.id then raise (Invalid_plan (Duplicate_id j.id));\\n      Hashtbl.add indices j.id i;\\n      if j.max_attempts <= 0 then\\n        raise (Invalid_plan (Invalid_max_attempts { job = j.id; value = j.max_attempts }));\\n      if not (j.retry_delay_s >= 0.) ||\\n         classify_float j.retry_delay_s = FP_infinite then\\n        raise (Invalid_plan (Invalid_retry_delay { job = j.id; value = j.retry_delay_s }))\\n    ) jobs;\\n    let deps = Array.map (fun (j : job) ->\\n      List.map (fun dependency ->\\n        match Hashtbl.find_opt indices dependency with\\n        | Some i -> i\\n        | None -> raise (Invalid_plan (Unknown_dependency { job = j.id; dependency }))\\n      ) j.dependencies\\n    ) jobs in\\n    let colors = Array.make (Array.length jobs) 0 in\\n    Array.iteri (fun root _ ->\\n      if colors.(root) = 0 then begin\\n        colors.(root) <- 1;\\n        let stack = ref [root, deps.(root)] in\\n        while !stack <> [] do\\n          match !stack with\\n          | [] -> ()\\n          | (i, []) :: rest -> colors.(i) <- 2; stack := rest\\n          | (i, d :: ds) :: rest ->\\n              stack := (i, ds) :: rest;\\n              if colors.(d) = 1 then begin\\n                let rec path acc = function\\n                  | [] -> acc\\n                  | (k, _) :: tail ->\\n                      let acc = jobs.(k).id :: acc in\\n                      if k = d then acc else path acc tail\\n                in\\n                raise (Invalid_plan (Cycle (path [] !stack @ [jobs.(d).id])))\\n              end else if colors.(d) = 0 then begin\\n                colors.(d) <- 1;\\n                stack := (d, deps.(d)) :: !stack\\n              end\\n        done\\n      end\\n    ) jobs;\\n    Ok deps\\n  with Invalid_plan e -> Error e\\n\\ntype node = {\\n  job : job;\\n  deps : int list;\\n  mutable state : state;\\n  mutable attempts : int;\\n  mutable value : string option;\\n  mutable error : string option;\\n}\\n\\ntype handle = {\\n  nodes : node array;\\n  max_parallel : int;\\n  on_transition : transition -> unit;\\n  mutable sequence : int;\\n  mutable cancelled : bool;\\n  mutable pumping : bool;\\n  mutable running : int;\\n  mutable activity_count : int;\\n  mutable next_activity : int;\\n  mutable activities : (int * unit Lwt.t) list;\\n  done_promise : entry list Lwt.t;\\n  done_resolver : entry list Lwt.u;\\n  mutable finished : bool;\\n}\\n\\nlet snapshot h =\\n  Array.to_list (Array.map (fun n -> {\\n    id = n.job.id;\\n    state = n.state;\\n    attempts_started = n.attempts;\\n    result = n.value;\\n    last_error = n.error;\\n  }) h.nodes)\\n\\nlet transition h n current =\\n  if not (terminal n.state) then begin\\n    let previous = n.state in\\n    n.state <- current;\\n    h.sequence <- h.sequence + 1;\\n    let attempt = match current with\\n      | Ready { next_attempt } -> Some next_attempt\\n      | Running { attempt } | Waiting_retry { attempt; _ }\\n      | Succeeded { attempt; _ } | Failed { attempt; _ } -> Some attempt\\n      | Cancelled { attempts } when attempts > 0 -> Some attempts\\n      | Pending | Blocked _ | Cancelled _ -> None\\n    in\\n    h.on_transition { sequence = h.sequence; id = n.job.id;\\n                      previous; current; attempt }\\n  end\\n\\nlet finish_if_possible h =\\n  if not h.finished && h.activity_count = 0 &&\\n     Array.for_all (fun n -> terminal n.state) h.nodes then begin\\n    h.finished <- true;\\n    Lwt.wakeup_later h.done_resolver (snapshot h)\\n  end\\n\\n(* No user callback is entered until after its activity is registered.\\n   Cancellation of the wrapper joins Lwt.finalize cleanup before retiring it. *)\\nlet rec pump h =\\n  if not h.pumping then begin\\n    h.pumping <- true;\\n    if not h.cancelled then begin\\n      let changed = ref true in\\n      while !changed do\\n        changed := false;\\n        Array.iter (fun n ->\\n          match n.state with\\n          | Pending ->\\n              let bad = List.find_opt (fun d ->\\n                match h.nodes.(d).state with\\n                | Failed _ | Blocked _ | Cancelled _ -> true\\n                | _ -> false\\n              ) n.deps in\\n              (match bad with\\n               | Some d ->\\n                   transition h n (Blocked { dependency = h.nodes.(d).job.id });\\n                   changed := true\\n               | None ->\\n                   if List.for_all (fun d ->\\n                     match h.nodes.(d).state with Succeeded _ -> true | _ -> false\\n                   ) n.deps then begin\\n                     transition h n (Ready { next_attempt = 1 });\\n                     changed := true\\n                   end)\\n          | _ -> ()\\n        ) h.nodes\\n      done;\\n      let searching = ref true in\\n      while !searching && not h.cancelled && h.running < h.max_parallel do\\n        match Array.find_opt (fun n ->\\n          match n.state with Ready _ -> true | _ -> false\\n        ) h.nodes with\\n        | None -> searching := false\\n        | Some n -> launch_job h n\\n      done\\n    end;\\n    h.pumping <- false;\\n    finish_if_possible h\\n  end\\n\\nand spawn h ~slot body =\\n  let token = h.next_activity in\\n  h.next_activity <- token + 1;\\n  h.activity_count <- h.activity_count + 1;\\n  if slot then h.running <- h.running + 1;\\n  let task = Lwt.finalize\\n    (fun () -> Lwt.pause () >>= body)\\n    (fun () ->\\n      h.activity_count <- h.activity_count - 1;\\n      if slot then h.running <- h.running - 1;\\n      h.activities <- List.filter (fun (id, _) -> id <> token) h.activities;\\n      pump h;\\n      Lwt.return_unit)\\n  in\\n  h.activities <- (token, task) :: h.activities;\\n  (* All expected failures are handled in body. Consume cancellation so it\\n     does not reach Lwt.async_exception_hook. *)\\n  Lwt.async (fun () -> Lwt.catch (fun () -> task) (function\\n    | Lwt.Canceled -> Lwt.return_unit\\n    | exn -> Lwt.fail exn))\\n\\nand launch_job h n =\\n  n.attempts <- n.attempts + 1;\\n  let attempt = n.attempts in\\n  transition h n (Running { attempt });\\n  let inputs = List.map (fun d ->\\n    let parent = h.nodes.(d) in\\n    match parent.value with\\n    | Some value -> parent.job.id, value\\n    | None -> assert false\\n  ) n.deps in\\n  spawn h ~slot:true (fun () ->\\n    Lwt.catch\\n      (fun () ->\\n        Lwt.catch\\n          (fun () -> n.job.run ~attempt ~inputs)\\n          (function\\n            | Lwt.Canceled -> Lwt.fail Lwt.Canceled\\n            | exn -> Lwt.return (Error (Printexc.to_string exn)))\\n        >>= fun outcome ->\\n        if not h.cancelled && not (terminal n.state) then begin\\n          match outcome with\\n          | Ok value ->\\n              n.value <- Some value;\\n              transition h n (Succeeded { attempt; value })\\n          | Error error ->\\n              n.error <- Some error;\\n              if attempt >= n.job.max_attempts then\\n                transition h n (Failed { attempt; error })\\n              else begin\\n                transition h n (Waiting_retry { attempt; error });\\n                launch_timer h n\\n              end\\n        end;\\n        Lwt.return_unit)\\n      (function\\n        | Lwt.Canceled -> cancel h; Lwt.return_unit\\n        | exn -> Lwt.fail exn))\\n\\nand launch_timer h n =\\n  spawn h ~slot:false (fun () ->\\n    Lwt.catch\\n      (fun () ->\\n        Lwt_unix.sleep n.job.retry_delay_s >>= fun () ->\\n        if not h.cancelled && not (terminal n.state) then\\n          transition h n (Ready { next_attempt = n.attempts + 1 });\\n        Lwt.return_unit)\\n      (function\\n        | Lwt.Canceled -> Lwt.return_unit\\n        | exn -> Lwt.fail exn))\\n\\nand cancel h =\\n  if not h.cancelled && not h.finished then begin\\n    h.cancelled <- true;\\n    Array.iter (fun n ->\\n      if not (terminal n.state) then\\n        transition h n (Cancelled { attempts = n.attempts })\\n    ) h.nodes;\\n    let activities = h.activities in\\n    List.iter (fun (_, task) -> Lwt.cancel task) activities;\\n    finish_if_possible h\\n  end\\n\\nlet await h = Lwt.protected h.done_promise\\n\\nlet start ~max_parallel ~on_transition (plan : job list) =\\n  let jobs = Array.of_list plan in\\n  match validate max_parallel jobs with\\n  | Error e -> Error e\\n  | Ok deps ->\\n      let done_promise, done_resolver = Lwt.wait () in\\n      let h = {\\n        nodes = Array.mapi (fun i job -> {\\n          job; deps = deps.(i); state = Pending; attempts = 0;\\n          value = None; error = None;\\n        }) jobs;\\n        max_parallel; on_transition; sequence = 0; cancelled = false;\\n        pumping = false; running = 0; activity_count = 0;\\n        next_activity = 0; activities = [];\\n        done_promise; done_resolver; finished = false;\\n      } in\\n      pump h;\\n      Ok h\\n\"},{\"path\":\"main.ml\",\"content\":\"open Lwt.Infix\\nopen Work_plan\\n\\nlet event (e : transition) =\\n  Printf.printf \\\"#%02d %-14s %s -> %s\\\\n%!\\\"\\n    e.sequence e.id (string_of_state e.previous) (string_of_state e.current)\\n\\nlet summary entries =\\n  List.iter (fun (e : entry) ->\\n    let optional = function None -> \\\"-\\\" | Some s -> Printf.sprintf \\\"%S\\\" s in\\n    Printf.printf \\\"%s: %s; tentativi=%d; risultato=%s; ultimo_errore=%s\\\\n%!\\\"\\n      e.id (string_of_state e.state) e.attempts_started\\n      (optional e.result) (optional e.last_error)\\n  ) entries\\n\\nlet job ?(dependencies = []) ?(max_attempts = 1) ?(retry_delay_s = 0.) id run =\\n  { id; dependencies; max_attempts; retry_delay_s; run }\\n\\nlet start_or_fail plan =\\n  match start ~max_parallel:2 ~on_transition:event plan with\\n  | Ok handle -> handle\\n  | Error error -> failwith (string_of_plan_error error)\\n\\nlet first_example () =\\n  Printf.printf \\\"\\\\nEsempio: dipendenze, retry e fallimento\\\\n%!\\\";\\n  let plan = [\\n    job \\\"sorgente\\\" (fun ~attempt:_ ~inputs:_ ->\\n      Lwt_unix.sleep 0.02 >|= fun () -> Ok \\\"testo\\\");\\n    job ~dependencies:[\\\"sorgente\\\"] ~max_attempts:2 ~retry_delay_s:0.03\\n      \\\"revisione\\\" (fun ~attempt ~inputs ->\\n        Lwt_unix.sleep 0.01 >|= fun () ->\\n        if attempt = 1 then Error \\\"servizio temporaneamente indisponibile\\\"\\n        else Ok (List.assoc \\\"sorgente\\\" inputs ^ \\\" revisionato\\\"));\\n    job ~dependencies:[\\\"sorgente\\\"] \\\"indice\\\" (fun ~attempt:_ ~inputs ->\\n      Lwt_unix.sleep 0.01 >|= fun () ->\\n      Ok (\\\"indice di \\\" ^ List.assoc \\\"sorgente\\\" inputs));\\n    job ~dependencies:[\\\"revisione\\\"; \\\"indice\\\"] \\\"pubblicazione\\\"\\n      (fun ~attempt:_ ~inputs ->\\n        Lwt.return (Ok (String.concat \\\" | \\\" (List.map snd inputs))));\\n    job ~max_attempts:2 ~retry_delay_s:0.02 \\\"errore\\\" (fun ~attempt:_ ~inputs:_ ->\\n      Lwt_unix.sleep 0.01 >|= fun () -> Error \\\"risorsa assente\\\");\\n    job ~dependencies:[\\\"errore\\\"] \\\"discendente\\\" (fun ~attempt:_ ~inputs:_ ->\\n      Lwt.return (Ok \\\"non deve essere eseguito\\\"));\\n    job \\\"indipendente\\\" (fun ~attempt:_ ~inputs:_ ->\\n      Lwt_unix.sleep 0.04 >|= fun () -> Ok \\\"copertina pronta\\\");\\n  ] in\\n  let handle = start_or_fail plan in\\n  await handle >>= fun entries ->\\n  Printf.printf \\\"Riepilogo:\\\\n%!\\\";\\n  summary entries;\\n  (* A second await observes the same immutable summary. *)\\n  await handle >|= fun again -> assert (entries = again)\\n\\nlet cancellation_example () =\\n  Printf.printf \\\"\\\\nEsempio: cancellazione durante una lavorazione\\\\n%!\\\";\\n  let entered, notify_entered = Lwt.wait () in\\n  let cleaned = ref false in\\n  let plan = [\\n    job \\\"lavorazione\\\" (fun ~attempt:_ ~inputs:_ ->\\n      Lwt.finalize\\n        (fun () ->\\n          Lwt.wakeup_later notify_entered ();\\n          Lwt_unix.sleep 10. >|= fun () -> Ok \\\"troppo tardi\\\")\\n        (fun () ->\\n          Lwt_unix.sleep 0.02 >|= fun () ->\\n          cleaned := true;\\n          Printf.printf \\\"Chiusura della lavorazione completata\\\\n%!\\\"));\\n    job ~dependencies:[\\\"lavorazione\\\"] \\\"successivo\\\"\\n      (fun ~attempt:_ ~inputs:_ -> Lwt.return (Ok \\\"non eseguito\\\"));\\n  ] in\\n  let handle = start_or_fail plan in\\n  entered >>= fun () ->\\n  Lwt_unix.sleep 0.02 >>= fun () ->\\n  cancel handle;\\n  cancel handle;\\n  Printf.printf \\\"Snapshot dopo cancel:\\\\n%!\\\";\\n  summary (snapshot handle);\\n  await handle >|= fun entries ->\\n  assert !cleaned;\\n  Printf.printf \\\"Riepilogo dopo la chiusura:\\\\n%!\\\";\\n  summary entries\\n\\nlet () =\\n  Lwt_main.run (first_example () >>= cancellation_example)\\n\"},{\"path\":\"README.md\",\"content\":\"# Work_plan\\n\\nRichiede OCaml 5.x, dune >= 3.8 e lwt >= 5.7 (incluso lwt.unix).\\n\\nInstallazione ed esecuzione:\\n\\n```sh\\nopam install . --deps-only\\nopam exec -- dune exec ./main.exe\\n```\\n\\nIl primo esempio stampa tutte le transizioni e il riepilogo ordinato: sorgente, revisione, indice e pubblicazione riescono; revisione usa due tentativi e conserva l'ultimo errore; errore fallisce dopo due tentativi; discendente risulta Blocked; indipendente riesce. Revisione e indice condividono sorgente. Gli inputs di pubblicazione rispettano l'ordine revisione, indice. L'interleaving degli eventi dipende dai timer, mentre ogni scelta di avvio seleziona il primo Ready nell'ordine del piano.\\n\\nIl secondo esempio attende che la callback sia effettivamente entrata, cancella il piano due volte, mostra lo snapshot e attende la chiusura asincrona. Entrambi i lavori risultano Cancelled; solo lavorazione ha avviato un tentativo. La stampa della chiusura precede il riepilogo finale.\\n\\nGli eventi sono numerati da uno per ciascun handle. Pending iniziale non genera eventi. Ready espone il prossimo tentativo; Waiting_retry espone il tentativo appena fallito. Blocked identifica una dipendenza diretta che impedisce l'avvio. Ogni entry conserva separatamente tentativi avviati, risultato e ultimo errore, anche dopo un successivo successo o una cancellazione.\\n\\nIl coordinatore usa un singolo ciclo eventi Lwt. Le callback devono cooperare con Lwt, supportare la cancellazione e completare la propria chiusura prima che la promessa cancellata termini. Una callback che solleva autonomamente Lwt.Canceled cancella l'intero piano. on_transition deve terminare normalmente e non richiamare il coordinatore. I ritardi devono essere finiti e non negativi. await protegge la promessa condivisa dalla cancellazione dei singoli osservatori e attende anche le attività in chiusura.\\n\"}]}",
+  "batch": "batch-0005",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"#%02d %-14s %s -> %s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"#%02d %-14s %s -> %s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"#%02d %-14s %s -> %s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"#%02d %-14s %s -> %s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"#%02d %-14s %s -> %s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"#%02d %-14s %s -> %s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"#%02d %-14s %s -> %s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"#%02d %-14s %s -> %s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  Printf.printf \"#%02d %-14s %s -> %s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "    let optional = function None -> \"-\" | Some s -> Printf.sprintf \"%S\" s in",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "    let optional = function None -> \"-\" | Some s -> Printf.sprintf \"%S\" s in",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "    let optional = function None -> \"-\" | Some s -> Printf.sprintf \"%S\" s in",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "    let optional = function None -> \"-\" | Some s -> Printf.sprintf \"%S\" s in",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "    let optional = function None -> \"-\" | Some s -> Printf.sprintf \"%S\" s in",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "    let optional = function None -> \"-\" | Some s -> Printf.sprintf \"%S\" s in",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "    let optional = function None -> \"-\" | Some s -> Printf.sprintf \"%S\" s in",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "    let optional = function None -> \"-\" | Some s -> Printf.sprintf \"%S\" s in",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "    let optional = function None -> \"-\" | Some s -> Printf.sprintf \"%S\" s in",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "    Printf.printf \"%s: %s; tentativi=%d; risultato=%s; ultimo_errore=%s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "    Printf.printf \"%s: %s; tentativi=%d; risultato=%s; ultimo_errore=%s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "    Printf.printf \"%s: %s; tentativi=%d; risultato=%s; ultimo_errore=%s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "    Printf.printf \"%s: %s; tentativi=%d; risultato=%s; ultimo_errore=%s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "    Printf.printf \"%s: %s; tentativi=%d; risultato=%s; ultimo_errore=%s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "    Printf.printf \"%s: %s; tentativi=%d; risultato=%s; ultimo_errore=%s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "    Printf.printf \"%s: %s; tentativi=%d; risultato=%s; ultimo_errore=%s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "    Printf.printf \"%s: %s; tentativi=%d; risultato=%s; ultimo_errore=%s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "    Printf.printf \"%s: %s; tentativi=%d; risultato=%s; ultimo_errore=%s\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "  match start ~max_parallel:2 ~on_transition:event plan with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "  match start ~max_parallel:2 ~on_transition:event plan with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "22",
+      "matched_code": "  | Error error -> failwith (string_of_plan_error error)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "22",
+      "matched_code": "  | Error error -> failwith (string_of_plan_error error)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"\\nEsempio: dipendenze, retry e fallimento\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"\\nEsempio: dipendenze, retry e fallimento\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"\\nEsempio: dipendenze, retry e fallimento\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"\\nEsempio: dipendenze, retry e fallimento\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"\\nEsempio: dipendenze, retry e fallimento\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"\\nEsempio: dipendenze, retry e fallimento\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"\\nEsempio: dipendenze, retry e fallimento\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"\\nEsempio: dipendenze, retry e fallimento\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"\\nEsempio: dipendenze, retry e fallimento\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "28",
+      "matched_code": "      Lwt_unix.sleep 0.02 >|= fun () -> Ok \"testo\");",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "28",
+      "matched_code": "      Lwt_unix.sleep 0.02 >|= fun () -> Ok \"testo\");",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "31",
+      "matched_code": "        Lwt_unix.sleep 0.01 >|= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "31",
+      "matched_code": "        Lwt_unix.sleep 0.01 >|= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "35",
+      "matched_code": "      Lwt_unix.sleep 0.01 >|= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "35",
+      "matched_code": "      Lwt_unix.sleep 0.01 >|= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "39",
+      "matched_code": "        Lwt.return (Ok (String.concat \" | \" (List.map snd inputs))));",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "39",
+      "matched_code": "        Lwt.return (Ok (String.concat \" | \" (List.map snd inputs))));",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "41",
+      "matched_code": "      Lwt_unix.sleep 0.01 >|= fun () -> Error \"risorsa assente\");",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "41",
+      "matched_code": "      Lwt_unix.sleep 0.01 >|= fun () -> Error \"risorsa assente\");",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "43",
+      "matched_code": "      Lwt.return (Ok \"non deve essere eseguito\"));",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "43",
+      "matched_code": "      Lwt.return (Ok \"non deve essere eseguito\"));",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "45",
+      "matched_code": "      Lwt_unix.sleep 0.04 >|= fun () -> Ok \"copertina pronta\");",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "45",
+      "matched_code": "      Lwt_unix.sleep 0.04 >|= fun () -> Ok \"copertina pronta\");",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "  Printf.printf \"Riepilogo:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "  Printf.printf \"Riepilogo:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "  Printf.printf \"Riepilogo:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "  Printf.printf \"Riepilogo:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "  Printf.printf \"Riepilogo:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "  Printf.printf \"Riepilogo:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "  Printf.printf \"Riepilogo:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "  Printf.printf \"Riepilogo:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "  Printf.printf \"Riepilogo:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "52",
+      "matched_code": "  await handle >|= fun again -> assert (entries = again)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "52",
+      "matched_code": "  await handle >|= fun again -> assert (entries = again)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "55",
+      "matched_code": "  Printf.printf \"\\nEsempio: cancellazione durante una lavorazione\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "55",
+      "matched_code": "  Printf.printf \"\\nEsempio: cancellazione durante una lavorazione\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "55",
+      "matched_code": "  Printf.printf \"\\nEsempio: cancellazione durante una lavorazione\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "55",
+      "matched_code": "  Printf.printf \"\\nEsempio: cancellazione durante una lavorazione\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "55",
+      "matched_code": "  Printf.printf \"\\nEsempio: cancellazione durante una lavorazione\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "55",
+      "matched_code": "  Printf.printf \"\\nEsempio: cancellazione durante una lavorazione\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "55",
+      "matched_code": "  Printf.printf \"\\nEsempio: cancellazione durante una lavorazione\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "55",
+      "matched_code": "  Printf.printf \"\\nEsempio: cancellazione durante una lavorazione\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "55",
+      "matched_code": "  Printf.printf \"\\nEsempio: cancellazione durante una lavorazione\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "56",
+      "matched_code": "  let entered, notify_entered = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "56",
+      "matched_code": "  let entered, notify_entered = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "57",
+      "matched_code": "  let cleaned = ref false in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "57",
+      "matched_code": "  let cleaned = ref false in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "60",
+      "matched_code": "      Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "60",
+      "matched_code": "      Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "62",
+      "matched_code": "          Lwt.wakeup_later notify_entered ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "62",
+      "matched_code": "          Lwt.wakeup_later notify_entered ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "63",
+      "matched_code": "          Lwt_unix.sleep 10. >|= fun () -> Ok \"troppo tardi\")",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "63",
+      "matched_code": "          Lwt_unix.sleep 10. >|= fun () -> Ok \"troppo tardi\")",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "65",
+      "matched_code": "          Lwt_unix.sleep 0.02 >|= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "65",
+      "matched_code": "          Lwt_unix.sleep 0.02 >|= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "67",
+      "matched_code": "          Printf.printf \"Chiusura della lavorazione completata\\n%!\"));",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "67",
+      "matched_code": "          Printf.printf \"Chiusura della lavorazione completata\\n%!\"));",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "67",
+      "matched_code": "          Printf.printf \"Chiusura della lavorazione completata\\n%!\"));",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "67",
+      "matched_code": "          Printf.printf \"Chiusura della lavorazione completata\\n%!\"));",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "67",
+      "matched_code": "          Printf.printf \"Chiusura della lavorazione completata\\n%!\"));",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "67",
+      "matched_code": "          Printf.printf \"Chiusura della lavorazione completata\\n%!\"));",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "67",
+      "matched_code": "          Printf.printf \"Chiusura della lavorazione completata\\n%!\"));",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "67",
+      "matched_code": "          Printf.printf \"Chiusura della lavorazione completata\\n%!\"));",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "67",
+      "matched_code": "          Printf.printf \"Chiusura della lavorazione completata\\n%!\"));",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "69",
+      "matched_code": "      (fun ~attempt:_ ~inputs:_ -> Lwt.return (Ok \"non eseguito\"));",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "69",
+      "matched_code": "      (fun ~attempt:_ ~inputs:_ -> Lwt.return (Ok \"non eseguito\"));",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "73",
+      "matched_code": "  Lwt_unix.sleep 0.02 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "73",
+      "matched_code": "  Lwt_unix.sleep 0.02 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "76",
+      "matched_code": "  Printf.printf \"Snapshot dopo cancel:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "76",
+      "matched_code": "  Printf.printf \"Snapshot dopo cancel:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "76",
+      "matched_code": "  Printf.printf \"Snapshot dopo cancel:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "76",
+      "matched_code": "  Printf.printf \"Snapshot dopo cancel:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "76",
+      "matched_code": "  Printf.printf \"Snapshot dopo cancel:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "76",
+      "matched_code": "  Printf.printf \"Snapshot dopo cancel:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "76",
+      "matched_code": "  Printf.printf \"Snapshot dopo cancel:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "76",
+      "matched_code": "  Printf.printf \"Snapshot dopo cancel:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "76",
+      "matched_code": "  Printf.printf \"Snapshot dopo cancel:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "79",
+      "matched_code": "  assert !cleaned;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "79",
+      "matched_code": "  assert !cleaned;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "80",
+      "matched_code": "  Printf.printf \"Riepilogo dopo la chiusura:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "80",
+      "matched_code": "  Printf.printf \"Riepilogo dopo la chiusura:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "80",
+      "matched_code": "  Printf.printf \"Riepilogo dopo la chiusura:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "80",
+      "matched_code": "  Printf.printf \"Riepilogo dopo la chiusura:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "80",
+      "matched_code": "  Printf.printf \"Riepilogo dopo la chiusura:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "80",
+      "matched_code": "  Printf.printf \"Riepilogo dopo la chiusura:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "80",
+      "matched_code": "  Printf.printf \"Riepilogo dopo la chiusura:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "80",
+      "matched_code": "  Printf.printf \"Riepilogo dopo la chiusura:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "80",
+      "matched_code": "  Printf.printf \"Riepilogo dopo la chiusura:\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "9",
+      "matched_code": "    (string, string) result Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "9",
+      "matched_code": "    (string, string) result Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "47",
+      "matched_code": "  | Invalid_max_parallel n -> Printf.sprintf \"max_parallel deve essere positivo: %d\" n",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "47",
+      "matched_code": "  | Invalid_max_parallel n -> Printf.sprintf \"max_parallel deve essere positivo: %d\" n",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "47",
+      "matched_code": "  | Invalid_max_parallel n -> Printf.sprintf \"max_parallel deve essere positivo: %d\" n",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "47",
+      "matched_code": "  | Invalid_max_parallel n -> Printf.sprintf \"max_parallel deve essere positivo: %d\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "47",
+      "matched_code": "  | Invalid_max_parallel n -> Printf.sprintf \"max_parallel deve essere positivo: %d\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "47",
+      "matched_code": "  | Invalid_max_parallel n -> Printf.sprintf \"max_parallel deve essere positivo: %d\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "47",
+      "matched_code": "  | Invalid_max_parallel n -> Printf.sprintf \"max_parallel deve essere positivo: %d\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "47",
+      "matched_code": "  | Invalid_max_parallel n -> Printf.sprintf \"max_parallel deve essere positivo: %d\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "47",
+      "matched_code": "  | Invalid_max_parallel n -> Printf.sprintf \"max_parallel deve essere positivo: %d\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "50",
+      "matched_code": "      Printf.sprintf \"%s: dipendenza inesistente %s\" job dependency",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "50",
+      "matched_code": "      Printf.sprintf \"%s: dipendenza inesistente %s\" job dependency",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "50",
+      "matched_code": "      Printf.sprintf \"%s: dipendenza inesistente %s\" job dependency",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "50",
+      "matched_code": "      Printf.sprintf \"%s: dipendenza inesistente %s\" job dependency",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "50",
+      "matched_code": "      Printf.sprintf \"%s: dipendenza inesistente %s\" job dependency",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "50",
+      "matched_code": "      Printf.sprintf \"%s: dipendenza inesistente %s\" job dependency",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "50",
+      "matched_code": "      Printf.sprintf \"%s: dipendenza inesistente %s\" job dependency",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "50",
+      "matched_code": "      Printf.sprintf \"%s: dipendenza inesistente %s\" job dependency",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "50",
+      "matched_code": "      Printf.sprintf \"%s: dipendenza inesistente %s\" job dependency",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "53",
+      "matched_code": "      Printf.sprintf \"%s: max_attempts non positivo (%d)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "53",
+      "matched_code": "      Printf.sprintf \"%s: max_attempts non positivo (%d)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "53",
+      "matched_code": "      Printf.sprintf \"%s: max_attempts non positivo (%d)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "53",
+      "matched_code": "      Printf.sprintf \"%s: max_attempts non positivo (%d)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "53",
+      "matched_code": "      Printf.sprintf \"%s: max_attempts non positivo (%d)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "53",
+      "matched_code": "      Printf.sprintf \"%s: max_attempts non positivo (%d)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "53",
+      "matched_code": "      Printf.sprintf \"%s: max_attempts non positivo (%d)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "53",
+      "matched_code": "      Printf.sprintf \"%s: max_attempts non positivo (%d)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "53",
+      "matched_code": "      Printf.sprintf \"%s: max_attempts non positivo (%d)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "55",
+      "matched_code": "      Printf.sprintf \"%s: retry_delay_s deve essere finito e non negativo (%g)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "55",
+      "matched_code": "      Printf.sprintf \"%s: retry_delay_s deve essere finito e non negativo (%g)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "55",
+      "matched_code": "      Printf.sprintf \"%s: retry_delay_s deve essere finito e non negativo (%g)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "55",
+      "matched_code": "      Printf.sprintf \"%s: retry_delay_s deve essere finito e non negativo (%g)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "55",
+      "matched_code": "      Printf.sprintf \"%s: retry_delay_s deve essere finito e non negativo (%g)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "55",
+      "matched_code": "      Printf.sprintf \"%s: retry_delay_s deve essere finito e non negativo (%g)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "55",
+      "matched_code": "      Printf.sprintf \"%s: retry_delay_s deve essere finito e non negativo (%g)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "55",
+      "matched_code": "      Printf.sprintf \"%s: retry_delay_s deve essere finito e non negativo (%g)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "55",
+      "matched_code": "      Printf.sprintf \"%s: retry_delay_s deve essere finito e non negativo (%g)\" job value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "59",
+      "matched_code": "  | Ready { next_attempt } -> Printf.sprintf \"Ready(next=%d)\" next_attempt",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "59",
+      "matched_code": "  | Ready { next_attempt } -> Printf.sprintf \"Ready(next=%d)\" next_attempt",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "59",
+      "matched_code": "  | Ready { next_attempt } -> Printf.sprintf \"Ready(next=%d)\" next_attempt",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "59",
+      "matched_code": "  | Ready { next_attempt } -> Printf.sprintf \"Ready(next=%d)\" next_attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "59",
+      "matched_code": "  | Ready { next_attempt } -> Printf.sprintf \"Ready(next=%d)\" next_attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "59",
+      "matched_code": "  | Ready { next_attempt } -> Printf.sprintf \"Ready(next=%d)\" next_attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "59",
+      "matched_code": "  | Ready { next_attempt } -> Printf.sprintf \"Ready(next=%d)\" next_attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "59",
+      "matched_code": "  | Ready { next_attempt } -> Printf.sprintf \"Ready(next=%d)\" next_attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "59",
+      "matched_code": "  | Ready { next_attempt } -> Printf.sprintf \"Ready(next=%d)\" next_attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "60",
+      "matched_code": "  | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "60",
+      "matched_code": "  | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "60",
+      "matched_code": "  | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "60",
+      "matched_code": "  | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "60",
+      "matched_code": "  | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "60",
+      "matched_code": "  | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "60",
+      "matched_code": "  | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "60",
+      "matched_code": "  | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "60",
+      "matched_code": "  | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "62",
+      "matched_code": "      Printf.sprintf \"Waiting_retry(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "62",
+      "matched_code": "      Printf.sprintf \"Waiting_retry(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "62",
+      "matched_code": "      Printf.sprintf \"Waiting_retry(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "62",
+      "matched_code": "      Printf.sprintf \"Waiting_retry(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "62",
+      "matched_code": "      Printf.sprintf \"Waiting_retry(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "62",
+      "matched_code": "      Printf.sprintf \"Waiting_retry(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "62",
+      "matched_code": "      Printf.sprintf \"Waiting_retry(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "62",
+      "matched_code": "      Printf.sprintf \"Waiting_retry(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "62",
+      "matched_code": "      Printf.sprintf \"Waiting_retry(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "64",
+      "matched_code": "      Printf.sprintf \"Succeeded(%d, %S)\" attempt value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "64",
+      "matched_code": "      Printf.sprintf \"Succeeded(%d, %S)\" attempt value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "64",
+      "matched_code": "      Printf.sprintf \"Succeeded(%d, %S)\" attempt value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "64",
+      "matched_code": "      Printf.sprintf \"Succeeded(%d, %S)\" attempt value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "64",
+      "matched_code": "      Printf.sprintf \"Succeeded(%d, %S)\" attempt value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "64",
+      "matched_code": "      Printf.sprintf \"Succeeded(%d, %S)\" attempt value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "64",
+      "matched_code": "      Printf.sprintf \"Succeeded(%d, %S)\" attempt value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "64",
+      "matched_code": "      Printf.sprintf \"Succeeded(%d, %S)\" attempt value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "64",
+      "matched_code": "      Printf.sprintf \"Succeeded(%d, %S)\" attempt value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "65",
+      "matched_code": "  | Failed { attempt; error } -> Printf.sprintf \"Failed(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "65",
+      "matched_code": "  | Failed { attempt; error } -> Printf.sprintf \"Failed(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "65",
+      "matched_code": "  | Failed { attempt; error } -> Printf.sprintf \"Failed(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "65",
+      "matched_code": "  | Failed { attempt; error } -> Printf.sprintf \"Failed(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "65",
+      "matched_code": "  | Failed { attempt; error } -> Printf.sprintf \"Failed(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "65",
+      "matched_code": "  | Failed { attempt; error } -> Printf.sprintf \"Failed(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "65",
+      "matched_code": "  | Failed { attempt; error } -> Printf.sprintf \"Failed(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "65",
+      "matched_code": "  | Failed { attempt; error } -> Printf.sprintf \"Failed(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "65",
+      "matched_code": "  | Failed { attempt; error } -> Printf.sprintf \"Failed(%d, %S)\" attempt error",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "66",
+      "matched_code": "  | Blocked { dependency } -> Printf.sprintf \"Blocked(%S)\" dependency",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "66",
+      "matched_code": "  | Blocked { dependency } -> Printf.sprintf \"Blocked(%S)\" dependency",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "66",
+      "matched_code": "  | Blocked { dependency } -> Printf.sprintf \"Blocked(%S)\" dependency",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "66",
+      "matched_code": "  | Blocked { dependency } -> Printf.sprintf \"Blocked(%S)\" dependency",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "66",
+      "matched_code": "  | Blocked { dependency } -> Printf.sprintf \"Blocked(%S)\" dependency",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "66",
+      "matched_code": "  | Blocked { dependency } -> Printf.sprintf \"Blocked(%S)\" dependency",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "66",
+      "matched_code": "  | Blocked { dependency } -> Printf.sprintf \"Blocked(%S)\" dependency",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "66",
+      "matched_code": "  | Blocked { dependency } -> Printf.sprintf \"Blocked(%S)\" dependency",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "66",
+      "matched_code": "  | Blocked { dependency } -> Printf.sprintf \"Blocked(%S)\" dependency",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "67",
+      "matched_code": "  | Cancelled { attempts } -> Printf.sprintf \"Cancelled(attempts=%d)\" attempts",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "67",
+      "matched_code": "  | Cancelled { attempts } -> Printf.sprintf \"Cancelled(attempts=%d)\" attempts",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "67",
+      "matched_code": "  | Cancelled { attempts } -> Printf.sprintf \"Cancelled(attempts=%d)\" attempts",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "67",
+      "matched_code": "  | Cancelled { attempts } -> Printf.sprintf \"Cancelled(attempts=%d)\" attempts",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "67",
+      "matched_code": "  | Cancelled { attempts } -> Printf.sprintf \"Cancelled(attempts=%d)\" attempts",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "work_plan.ml",
+      "line": "67",
+      "matched_code": "  | Cancelled { attempts } -> Printf.sprintf \"Cancelled(attempts=%d)\" attempts",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "67",
+      "matched_code": "  | Cancelled { attempts } -> Printf.sprintf \"Cancelled(attempts=%d)\" attempts",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "67",
+      "matched_code": "  | Cancelled { attempts } -> Printf.sprintf \"Cancelled(attempts=%d)\" attempts",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "work_plan.ml",
+      "line": "67",
+      "matched_code": "  | Cancelled { attempts } -> Printf.sprintf \"Cancelled(attempts=%d)\" attempts",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "77",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "77",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "78",
+      "matched_code": "    if max_parallel <= 0 then raise (Invalid_plan (Invalid_max_parallel max_parallel));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "78",
+      "matched_code": "    if max_parallel <= 0 then raise (Invalid_plan (Invalid_max_parallel max_parallel));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "79",
+      "matched_code": "    let indices = Hashtbl.create (Array.length jobs) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "79",
+      "matched_code": "    let indices = Hashtbl.create (Array.length jobs) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "79",
+      "matched_code": "    let indices = Hashtbl.create (Array.length jobs) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "79",
+      "matched_code": "    let indices = Hashtbl.create (Array.length jobs) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "80",
+      "matched_code": "    Array.iteri (fun i (j : job) ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "80",
+      "matched_code": "    Array.iteri (fun i (j : job) ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "80",
+      "matched_code": "    Array.iteri (fun i (j : job) ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "80",
+      "matched_code": "    Array.iteri (fun i (j : job) ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "81",
+      "matched_code": "      if Hashtbl.mem indices j.id then raise (Invalid_plan (Duplicate_id j.id));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "81",
+      "matched_code": "      if Hashtbl.mem indices j.id then raise (Invalid_plan (Duplicate_id j.id));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "84",
+      "matched_code": "        raise (Invalid_plan (Invalid_max_attempts { job = j.id; value = j.max_attempts }));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "84",
+      "matched_code": "        raise (Invalid_plan (Invalid_max_attempts { job = j.id; value = j.max_attempts }));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "87",
+      "matched_code": "        raise (Invalid_plan (Invalid_retry_delay { job = j.id; value = j.retry_delay_s }))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "87",
+      "matched_code": "        raise (Invalid_plan (Invalid_retry_delay { job = j.id; value = j.retry_delay_s }))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "89",
+      "matched_code": "    let deps = Array.map (fun (j : job) ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "89",
+      "matched_code": "    let deps = Array.map (fun (j : job) ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "89",
+      "matched_code": "    let deps = Array.map (fun (j : job) ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "89",
+      "matched_code": "    let deps = Array.map (fun (j : job) ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "91",
+      "matched_code": "        match Hashtbl.find_opt indices dependency with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "91",
+      "matched_code": "        match Hashtbl.find_opt indices dependency with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "93",
+      "matched_code": "        | None -> raise (Invalid_plan (Unknown_dependency { job = j.id; dependency }))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "93",
+      "matched_code": "        | None -> raise (Invalid_plan (Unknown_dependency { job = j.id; dependency }))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "96",
+      "matched_code": "    let colors = Array.make (Array.length jobs) 0 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "96",
+      "matched_code": "    let colors = Array.make (Array.length jobs) 0 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "96",
+      "matched_code": "    let colors = Array.make (Array.length jobs) 0 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "96",
+      "matched_code": "    let colors = Array.make (Array.length jobs) 0 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "96",
+      "matched_code": "    let colors = Array.make (Array.length jobs) 0 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "96",
+      "matched_code": "    let colors = Array.make (Array.length jobs) 0 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "97",
+      "matched_code": "    Array.iteri (fun root _ ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "97",
+      "matched_code": "    Array.iteri (fun root _ ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "97",
+      "matched_code": "    Array.iteri (fun root _ ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "97",
+      "matched_code": "    Array.iteri (fun root _ ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "100",
+      "matched_code": "        let stack = ref [root, deps.(root)] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "100",
+      "matched_code": "        let stack = ref [root, deps.(root)] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "101",
+      "matched_code": "        while !stack <> [] do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "101",
+      "matched_code": "        while !stack <> [] do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "102",
+      "matched_code": "          match !stack with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "102",
+      "matched_code": "          match !stack with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "114",
+      "matched_code": "                raise (Invalid_plan (Cycle (path [] !stack @ [jobs.(d).id])))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "114",
+      "matched_code": "                raise (Invalid_plan (Cycle (path [] !stack @ [jobs.(d).id])))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "123",
+      "matched_code": "  with Invalid_plan e -> Error e",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "123",
+      "matched_code": "  with Invalid_plan e -> Error e",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "144",
+      "matched_code": "  mutable activities : (int * unit Lwt.t) list;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "144",
+      "matched_code": "  mutable activities : (int * unit Lwt.t) list;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "145",
+      "matched_code": "  done_promise : entry list Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "145",
+      "matched_code": "  done_promise : entry list Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "146",
+      "matched_code": "  done_resolver : entry list Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "146",
+      "matched_code": "  done_resolver : entry list Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "151",
+      "matched_code": "  Array.to_list (Array.map (fun n -> {",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "151",
+      "matched_code": "  Array.to_list (Array.map (fun n -> {",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "151",
+      "matched_code": "  Array.to_list (Array.map (fun n -> {",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "151",
+      "matched_code": "  Array.to_list (Array.map (fun n -> {",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "151",
+      "matched_code": "  Array.to_list (Array.map (fun n -> {",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "151",
+      "matched_code": "  Array.to_list (Array.map (fun n -> {",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "164",
+      "matched_code": "    let attempt = match current with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "164",
+      "matched_code": "    let attempt = match current with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "177",
+      "matched_code": "     Array.for_all (fun n -> terminal n.state) h.nodes then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "177",
+      "matched_code": "     Array.for_all (fun n -> terminal n.state) h.nodes then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "177",
+      "matched_code": "     Array.for_all (fun n -> terminal n.state) h.nodes then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "177",
+      "matched_code": "     Array.for_all (fun n -> terminal n.state) h.nodes then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "179",
+      "matched_code": "    Lwt.wakeup_later h.done_resolver (snapshot h)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "179",
+      "matched_code": "    Lwt.wakeup_later h.done_resolver (snapshot h)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "188",
+      "matched_code": "      let changed = ref true in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "188",
+      "matched_code": "      let changed = ref true in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "189",
+      "matched_code": "      while !changed do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "189",
+      "matched_code": "      while !changed do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "191",
+      "matched_code": "        Array.iter (fun n ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "191",
+      "matched_code": "        Array.iter (fun n ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "191",
+      "matched_code": "        Array.iter (fun n ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "191",
+      "matched_code": "        Array.iter (fun n ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "192",
+      "matched_code": "          match n.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "192",
+      "matched_code": "          match n.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "195",
+      "matched_code": "                match h.nodes.(d).state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "195",
+      "matched_code": "                match h.nodes.(d).state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "199",
+      "matched_code": "              (match bad with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "199",
+      "matched_code": "              (match bad with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "205",
+      "matched_code": "                     match h.nodes.(d).state with Succeeded _ -> true | _ -> false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "205",
+      "matched_code": "                     match h.nodes.(d).state with Succeeded _ -> true | _ -> false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "213",
+      "matched_code": "      let searching = ref true in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "213",
+      "matched_code": "      let searching = ref true in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "214",
+      "matched_code": "      while !searching && not h.cancelled && h.running < h.max_parallel do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "214",
+      "matched_code": "      while !searching && not h.cancelled && h.running < h.max_parallel do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "215",
+      "matched_code": "        match Array.find_opt (fun n ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "215",
+      "matched_code": "        match Array.find_opt (fun n ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "215",
+      "matched_code": "        match Array.find_opt (fun n ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "215",
+      "matched_code": "        match Array.find_opt (fun n ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "216",
+      "matched_code": "          match n.state with Ready _ -> true | _ -> false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "216",
+      "matched_code": "          match n.state with Ready _ -> true | _ -> false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "217",
+      "matched_code": "        ) h.nodes with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "217",
+      "matched_code": "        ) h.nodes with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "227",
+      "matched_code": "  let token = h.next_activity in",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "227",
+      "matched_code": "  let token = h.next_activity in",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "228",
+      "matched_code": "  h.next_activity <- token + 1;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "228",
+      "matched_code": "  h.next_activity <- token + 1;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "231",
+      "matched_code": "  let task = Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "231",
+      "matched_code": "  let task = Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "232",
+      "matched_code": "    (fun () -> Lwt.pause () >>= body)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "232",
+      "matched_code": "    (fun () -> Lwt.pause () >>= body)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "236",
+      "matched_code": "      h.activities <- List.filter (fun (id, _) -> id <> token) h.activities;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "236",
+      "matched_code": "      h.activities <- List.filter (fun (id, _) -> id <> token) h.activities;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "238",
+      "matched_code": "      Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "238",
+      "matched_code": "      Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "240",
+      "matched_code": "  h.activities <- (token, task) :: h.activities;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "work_plan.ml",
+      "line": "240",
+      "matched_code": "  h.activities <- (token, task) :: h.activities;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "243",
+      "matched_code": "  Lwt.async (fun () -> Lwt.catch (fun () -> task) (function",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "243",
+      "matched_code": "  Lwt.async (fun () -> Lwt.catch (fun () -> task) (function",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "243",
+      "matched_code": "  Lwt.async (fun () -> Lwt.catch (fun () -> task) (function",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "244",
+      "matched_code": "    | Lwt.Canceled -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "244",
+      "matched_code": "    | Lwt.Canceled -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "244",
+      "matched_code": "    | Lwt.Canceled -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "245",
+      "matched_code": "    | exn -> Lwt.fail exn))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "245",
+      "matched_code": "    | exn -> Lwt.fail exn))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "253",
+      "matched_code": "    match parent.value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "253",
+      "matched_code": "    match parent.value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "255",
+      "matched_code": "    | None -> assert false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "255",
+      "matched_code": "    | None -> assert false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "258",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "258",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "260",
+      "matched_code": "        Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "260",
+      "matched_code": "        Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "263",
+      "matched_code": "            | Lwt.Canceled -> Lwt.fail Lwt.Canceled",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "263",
+      "matched_code": "            | Lwt.Canceled -> Lwt.fail Lwt.Canceled",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "263",
+      "matched_code": "            | Lwt.Canceled -> Lwt.fail Lwt.Canceled",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "263",
+      "matched_code": "            | Lwt.Canceled -> Lwt.fail Lwt.Canceled",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "264",
+      "matched_code": "            | exn -> Lwt.return (Error (Printexc.to_string exn)))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "264",
+      "matched_code": "            | exn -> Lwt.return (Error (Printexc.to_string exn)))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "264",
+      "matched_code": "            | exn -> Lwt.return (Error (Printexc.to_string exn)))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "264",
+      "matched_code": "            | exn -> Lwt.return (Error (Printexc.to_string exn)))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "267",
+      "matched_code": "          match outcome with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "267",
+      "matched_code": "          match outcome with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "280",
+      "matched_code": "        Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "280",
+      "matched_code": "        Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "282",
+      "matched_code": "        | Lwt.Canceled -> cancel h; Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "282",
+      "matched_code": "        | Lwt.Canceled -> cancel h; Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "282",
+      "matched_code": "        | Lwt.Canceled -> cancel h; Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "283",
+      "matched_code": "        | exn -> Lwt.fail exn))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "283",
+      "matched_code": "        | exn -> Lwt.fail exn))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "287",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "287",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "289",
+      "matched_code": "        Lwt_unix.sleep n.job.retry_delay_s >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "289",
+      "matched_code": "        Lwt_unix.sleep n.job.retry_delay_s >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "292",
+      "matched_code": "        Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "292",
+      "matched_code": "        Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "294",
+      "matched_code": "        | Lwt.Canceled -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "294",
+      "matched_code": "        | Lwt.Canceled -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "294",
+      "matched_code": "        | Lwt.Canceled -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "295",
+      "matched_code": "        | exn -> Lwt.fail exn))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "295",
+      "matched_code": "        | exn -> Lwt.fail exn))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "300",
+      "matched_code": "    Array.iter (fun n ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "300",
+      "matched_code": "    Array.iter (fun n ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "300",
+      "matched_code": "    Array.iter (fun n ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "300",
+      "matched_code": "    Array.iter (fun n ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "305",
+      "matched_code": "    List.iter (fun (_, task) -> Lwt.cancel task) activities;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "305",
+      "matched_code": "    List.iter (fun (_, task) -> Lwt.cancel task) activities;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "309",
+      "matched_code": "let await h = Lwt.protected h.done_promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "309",
+      "matched_code": "let await h = Lwt.protected h.done_promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "312",
+      "matched_code": "  let jobs = Array.of_list plan in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "312",
+      "matched_code": "  let jobs = Array.of_list plan in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "312",
+      "matched_code": "  let jobs = Array.of_list plan in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "312",
+      "matched_code": "  let jobs = Array.of_list plan in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "313",
+      "matched_code": "  match validate max_parallel jobs with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "work_plan.ml",
+      "line": "313",
+      "matched_code": "  match validate max_parallel jobs with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "316",
+      "matched_code": "      let done_promise, done_resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.ml",
+      "line": "316",
+      "matched_code": "      let done_promise, done_resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "318",
+      "matched_code": "        nodes = Array.mapi (fun i job -> {",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "work_plan.ml",
+      "line": "318",
+      "matched_code": "        nodes = Array.mapi (fun i job -> {",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "318",
+      "matched_code": "        nodes = Array.mapi (fun i job -> {",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "work_plan.ml",
+      "line": "318",
+      "matched_code": "        nodes = Array.mapi (fun i job -> {",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.mli",
+      "line": "9",
+      "matched_code": "    (string, string) result Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.mli",
+      "line": "9",
+      "matched_code": "    (string, string) result Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.mli",
+      "line": "74",
+      "matched_code": "val await : handle -> entry list Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "work_plan.mli",
+      "line": "74",
+      "matched_code": "val await : handle -> entry list Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "concurrency-async",
+  "config": "config-a",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "# Work_plan\n\nRichiede OCaml 5.x, dune >= 3.8 e lwt >= 5.7 (incluso lwt.unix).\n\nInstallazione ed esecuzione:\n\n```sh\nopam install . --deps-only\nopam exec -- dune exec ./main.exe\n```\n\nIl primo esempio stampa tutte le transizioni e il riepilogo ordinato: sorgente, revisione, indice e pubblicazione riescono; revisione usa due tentativi e conserva l'ultimo errore; errore fallisce dopo due tentativi; discendente risulta Blocked; indipendente riesce. Revisione e indice condividono sorgente. Gli inputs di pubblicazione rispettano l'ordine revisione, indice. L'interleaving degli eventi dipende dai timer, mentre ogni scelta di avvio seleziona il primo Ready nell'ordine del piano.\n\nIl secondo esempio attende che la callback sia effettivamente entrata, cancella il piano due volte, mostra lo snapshot e attende la chiusura asincrona. Entrambi i lavori risultano Cancelled; solo lavorazione ha avviato un tentativo. La stampa della chiusura precede il riepilogo finale.\n\nGli eventi sono numerati da uno per ciascun handle. Pending iniziale non genera eventi. Ready espone il prossimo tentativo; Waiting_retry espone il tentativo appena fallito. Blocked identifica una dipendenza diretta che impedisce l'avvio. Ogni entry conserva separatamente tentativi avviati, risultato e ultimo errore, anche dopo un successivo successo o una cancellazione.\n\nIl coordinatore usa un singolo ciclo eventi Lwt. Le callback devono cooperare con Lwt, supportare la cancellazione e completare la propria chiusura prima che la promessa cancellata termini. Una callback che solleva autonomamente Lwt.Canceled cancella l'intero piano. on_transition deve terminare normalmente e non richiamare il coordinatore. I ritardi devono essere finiti e non negativi. await protegge la promessa condivisa dalla cancellazione dei singoli osservatori e attende anche le attività in chiusura.\n",
+    "dune": "(library\n (name work_plan)\n (wrapped false)\n (modules work_plan)\n (libraries lwt.unix))\n\n(executable\n (name main)\n (modules main)\n (libraries work_plan lwt.unix))\n",
+    "dune-project": "(lang dune 3.8)\n(name work_plan_example)\n",
+    "main.ml": "open Lwt.Infix\nopen Work_plan\n\nlet event (e : transition) =\n  Printf.printf \"#%02d %-14s %s -> %s\\n%!\"\n    e.sequence e.id (string_of_state e.previous) (string_of_state e.current)\n\nlet summary entries =\n  List.iter (fun (e : entry) ->\n    let optional = function None -> \"-\" | Some s -> Printf.sprintf \"%S\" s in\n    Printf.printf \"%s: %s; tentativi=%d; risultato=%s; ultimo_errore=%s\\n%!\"\n      e.id (string_of_state e.state) e.attempts_started\n      (optional e.result) (optional e.last_error)\n  ) entries\n\nlet job ?(dependencies = []) ?(max_attempts = 1) ?(retry_delay_s = 0.) id run =\n  { id; dependencies; max_attempts; retry_delay_s; run }\n\nlet start_or_fail plan =\n  match start ~max_parallel:2 ~on_transition:event plan with\n  | Ok handle -> handle\n  | Error error -> failwith (string_of_plan_error error)\n\nlet first_example () =\n  Printf.printf \"\\nEsempio: dipendenze, retry e fallimento\\n%!\";\n  let plan = [\n    job \"sorgente\" (fun ~attempt:_ ~inputs:_ ->\n      Lwt_unix.sleep 0.02 >|= fun () -> Ok \"testo\");\n    job ~dependencies:[\"sorgente\"] ~max_attempts:2 ~retry_delay_s:0.03\n      \"revisione\" (fun ~attempt ~inputs ->\n        Lwt_unix.sleep 0.01 >|= fun () ->\n        if attempt = 1 then Error \"servizio temporaneamente indisponibile\"\n        else Ok (List.assoc \"sorgente\" inputs ^ \" revisionato\"));\n    job ~dependencies:[\"sorgente\"] \"indice\" (fun ~attempt:_ ~inputs ->\n      Lwt_unix.sleep 0.01 >|= fun () ->\n      Ok (\"indice di \" ^ List.assoc \"sorgente\" inputs));\n    job ~dependencies:[\"revisione\"; \"indice\"] \"pubblicazione\"\n      (fun ~attempt:_ ~inputs ->\n        Lwt.return (Ok (String.concat \" | \" (List.map snd inputs))));\n    job ~max_attempts:2 ~retry_delay_s:0.02 \"errore\" (fun ~attempt:_ ~inputs:_ ->\n      Lwt_unix.sleep 0.01 >|= fun () -> Error \"risorsa assente\");\n    job ~dependencies:[\"errore\"] \"discendente\" (fun ~attempt:_ ~inputs:_ ->\n      Lwt.return (Ok \"non deve essere eseguito\"));\n    job \"indipendente\" (fun ~attempt:_ ~inputs:_ ->\n      Lwt_unix.sleep 0.04 >|= fun () -> Ok \"copertina pronta\");\n  ] in\n  let handle = start_or_fail plan in\n  await handle >>= fun entries ->\n  Printf.printf \"Riepilogo:\\n%!\";\n  summary entries;\n  (* A second await observes the same immutable summary. *)\n  await handle >|= fun again -> assert (entries = again)\n\nlet cancellation_example () =\n  Printf.printf \"\\nEsempio: cancellazione durante una lavorazione\\n%!\";\n  let entered, notify_entered = Lwt.wait () in\n  let cleaned = ref false in\n  let plan = [\n    job \"lavorazione\" (fun ~attempt:_ ~inputs:_ ->\n      Lwt.finalize\n        (fun () ->\n          Lwt.wakeup_later notify_entered ();\n          Lwt_unix.sleep 10. >|= fun () -> Ok \"troppo tardi\")\n        (fun () ->\n          Lwt_unix.sleep 0.02 >|= fun () ->\n          cleaned := true;\n          Printf.printf \"Chiusura della lavorazione completata\\n%!\"));\n    job ~dependencies:[\"lavorazione\"] \"successivo\"\n      (fun ~attempt:_ ~inputs:_ -> Lwt.return (Ok \"non eseguito\"));\n  ] in\n  let handle = start_or_fail plan in\n  entered >>= fun () ->\n  Lwt_unix.sleep 0.02 >>= fun () ->\n  cancel handle;\n  cancel handle;\n  Printf.printf \"Snapshot dopo cancel:\\n%!\";\n  summary (snapshot handle);\n  await handle >|= fun entries ->\n  assert !cleaned;\n  Printf.printf \"Riepilogo dopo la chiusura:\\n%!\";\n  summary entries\n\nlet () =\n  Lwt_main.run (first_example () >>= cancellation_example)\n",
+    "work_plan.ml": "open Lwt.Infix\n\ntype job = {\n  id : string;\n  dependencies : string list;\n  max_attempts : int;\n  retry_delay_s : float;\n  run : attempt:int -> inputs:(string * string) list ->\n    (string, string) result Lwt.t;\n}\n\ntype state =\n  | Pending\n  | Ready of { next_attempt : int }\n  | Running of { attempt : int }\n  | Waiting_retry of { attempt : int; error : string }\n  | Succeeded of { attempt : int; value : string }\n  | Failed of { attempt : int; error : string }\n  | Blocked of { dependency : string }\n  | Cancelled of { attempts : int }\n\ntype entry = {\n  id : string;\n  state : state;\n  attempts_started : int;\n  result : string option;\n  last_error : string option;\n}\n\ntype transition = {\n  sequence : int;\n  id : string;\n  previous : state;\n  current : state;\n  attempt : int option;\n}\n\ntype plan_error =\n  | Invalid_max_parallel of int\n  | Duplicate_id of string\n  | Unknown_dependency of { job : string; dependency : string }\n  | Cycle of string list\n  | Invalid_max_attempts of { job : string; value : int }\n  | Invalid_retry_delay of { job : string; value : float }\n\nlet string_of_plan_error = function\n  | Invalid_max_parallel n -> Printf.sprintf \"max_parallel deve essere positivo: %d\" n\n  | Duplicate_id id -> \"Identificatore duplicato: \" ^ id\n  | Unknown_dependency { job; dependency } ->\n      Printf.sprintf \"%s: dipendenza inesistente %s\" job dependency\n  | Cycle ids -> \"Ciclo: \" ^ String.concat \" -> \" ids\n  | Invalid_max_attempts { job; value } ->\n      Printf.sprintf \"%s: max_attempts non positivo (%d)\" job value\n  | Invalid_retry_delay { job; value } ->\n      Printf.sprintf \"%s: retry_delay_s deve essere finito e non negativo (%g)\" job value\n\nlet string_of_state = function\n  | Pending -> \"Pending\"\n  | Ready { next_attempt } -> Printf.sprintf \"Ready(next=%d)\" next_attempt\n  | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt\n  | Waiting_retry { attempt; error } ->\n      Printf.sprintf \"Waiting_retry(%d, %S)\" attempt error\n  | Succeeded { attempt; value } ->\n      Printf.sprintf \"Succeeded(%d, %S)\" attempt value\n  | Failed { attempt; error } -> Printf.sprintf \"Failed(%d, %S)\" attempt error\n  | Blocked { dependency } -> Printf.sprintf \"Blocked(%S)\" dependency\n  | Cancelled { attempts } -> Printf.sprintf \"Cancelled(attempts=%d)\" attempts\n\nlet terminal = function\n  | Succeeded _ | Failed _ | Blocked _ | Cancelled _ -> true\n  | Pending | Ready _ | Running _ | Waiting_retry _ -> false\n\nexception Invalid_plan of plan_error\n\n(* Iterative depth-first traversal also handles deep dependency chains. *)\nlet validate max_parallel (jobs : job array) =\n  try\n    if max_parallel <= 0 then raise (Invalid_plan (Invalid_max_parallel max_parallel));\n    let indices = Hashtbl.create (Array.length jobs) in\n    Array.iteri (fun i (j : job) ->\n      if Hashtbl.mem indices j.id then raise (Invalid_plan (Duplicate_id j.id));\n      Hashtbl.add indices j.id i;\n      if j.max_attempts <= 0 then\n        raise (Invalid_plan (Invalid_max_attempts { job = j.id; value = j.max_attempts }));\n      if not (j.retry_delay_s >= 0.) ||\n         classify_float j.retry_delay_s = FP_infinite then\n        raise (Invalid_plan (Invalid_retry_delay { job = j.id; value = j.retry_delay_s }))\n    ) jobs;\n    let deps = Array.map (fun (j : job) ->\n      List.map (fun dependency ->\n        match Hashtbl.find_opt indices dependency with\n        | Some i -> i\n        | None -> raise (Invalid_plan (Unknown_dependency { job = j.id; dependency }))\n      ) j.dependencies\n    ) jobs in\n    let colors = Array.make (Array.length jobs) 0 in\n    Array.iteri (fun root _ ->\n      if colors.(root) = 0 then begin\n        colors.(root) <- 1;\n        let stack = ref [root, deps.(root)] in\n        while !stack <> [] do\n          match !stack with\n          | [] -> ()\n          | (i, []) :: rest -> colors.(i) <- 2; stack := rest\n          | (i, d :: ds) :: rest ->\n              stack := (i, ds) :: rest;\n              if colors.(d) = 1 then begin\n                let rec path acc = function\n                  | [] -> acc\n                  | (k, _) :: tail ->\n                      let acc = jobs.(k).id :: acc in\n                      if k = d then acc else path acc tail\n                in\n                raise (Invalid_plan (Cycle (path [] !stack @ [jobs.(d).id])))\n              end else if colors.(d) = 0 then begin\n                colors.(d) <- 1;\n                stack := (d, deps.(d)) :: !stack\n              end\n        done\n      end\n    ) jobs;\n    Ok deps\n  with Invalid_plan e -> Error e\n\ntype node = {\n  job : job;\n  deps : int list;\n  mutable state : state;\n  mutable attempts : int;\n  mutable value : string option;\n  mutable error : string option;\n}\n\ntype handle = {\n  nodes : node array;\n  max_parallel : int;\n  on_transition : transition -> unit;\n  mutable sequence : int;\n  mutable cancelled : bool;\n  mutable pumping : bool;\n  mutable running : int;\n  mutable activity_count : int;\n  mutable next_activity : int;\n  mutable activities : (int * unit Lwt.t) list;\n  done_promise : entry list Lwt.t;\n  done_resolver : entry list Lwt.u;\n  mutable finished : bool;\n}\n\nlet snapshot h =\n  Array.to_list (Array.map (fun n -> {\n    id = n.job.id;\n    state = n.state;\n    attempts_started = n.attempts;\n    result = n.value;\n    last_error = n.error;\n  }) h.nodes)\n\nlet transition h n current =\n  if not (terminal n.state) then begin\n    let previous = n.state in\n    n.state <- current;\n    h.sequence <- h.sequence + 1;\n    let attempt = match current with\n      | Ready { next_attempt } -> Some next_attempt\n      | Running { attempt } | Waiting_retry { attempt; _ }\n      | Succeeded { attempt; _ } | Failed { attempt; _ } -> Some attempt\n      | Cancelled { attempts } when attempts > 0 -> Some attempts\n      | Pending | Blocked _ | Cancelled _ -> None\n    in\n    h.on_transition { sequence = h.sequence; id = n.job.id;\n                      previous; current; attempt }\n  end\n\nlet finish_if_possible h =\n  if not h.finished && h.activity_count = 0 &&\n     Array.for_all (fun n -> terminal n.state) h.nodes then begin\n    h.finished <- true;\n    Lwt.wakeup_later h.done_resolver (snapshot h)\n  end\n\n(* No user callback is entered until after its activity is registered.\n   Cancellation of the wrapper joins Lwt.finalize cleanup before retiring it. *)\nlet rec pump h =\n  if not h.pumping then begin\n    h.pumping <- true;\n    if not h.cancelled then begin\n      let changed = ref true in\n      while !changed do\n        changed := false;\n        Array.iter (fun n ->\n          match n.state with\n          | Pending ->\n              let bad = List.find_opt (fun d ->\n                match h.nodes.(d).state with\n                | Failed _ | Blocked _ | Cancelled _ -> true\n                | _ -> false\n              ) n.deps in\n              (match bad with\n               | Some d ->\n                   transition h n (Blocked { dependency = h.nodes.(d).job.id });\n                   changed := true\n               | None ->\n                   if List.for_all (fun d ->\n                     match h.nodes.(d).state with Succeeded _ -> true | _ -> false\n                   ) n.deps then begin\n                     transition h n (Ready { next_attempt = 1 });\n                     changed := true\n                   end)\n          | _ -> ()\n        ) h.nodes\n      done;\n      let searching = ref true in\n      while !searching && not h.cancelled && h.running < h.max_parallel do\n        match Array.find_opt (fun n ->\n          match n.state with Ready _ -> true | _ -> false\n        ) h.nodes with\n        | None -> searching := false\n        | Some n -> launch_job h n\n      done\n    end;\n    h.pumping <- false;\n    finish_if_possible h\n  end\n\nand spawn h ~slot body =\n  let token = h.next_activity in\n  h.next_activity <- token + 1;\n  h.activity_count <- h.activity_count + 1;\n  if slot then h.running <- h.running + 1;\n  let task = Lwt.finalize\n    (fun () -> Lwt.pause () >>= body)\n    (fun () ->\n      h.activity_count <- h.activity_count - 1;\n      if slot then h.running <- h.running - 1;\n      h.activities <- List.filter (fun (id, _) -> id <> token) h.activities;\n      pump h;\n      Lwt.return_unit)\n  in\n  h.activities <- (token, task) :: h.activities;\n  (* All expected failures are handled in body. Consume cancellation so it\n     does not reach Lwt.async_exception_hook. *)\n  Lwt.async (fun () -> Lwt.catch (fun () -> task) (function\n    | Lwt.Canceled -> Lwt.return_unit\n    | exn -> Lwt.fail exn))\n\nand launch_job h n =\n  n.attempts <- n.attempts + 1;\n  let attempt = n.attempts in\n  transition h n (Running { attempt });\n  let inputs = List.map (fun d ->\n    let parent = h.nodes.(d) in\n    match parent.value with\n    | Some value -> parent.job.id, value\n    | None -> assert false\n  ) n.deps in\n  spawn h ~slot:true (fun () ->\n    Lwt.catch\n      (fun () ->\n        Lwt.catch\n          (fun () -> n.job.run ~attempt ~inputs)\n          (function\n            | Lwt.Canceled -> Lwt.fail Lwt.Canceled\n            | exn -> Lwt.return (Error (Printexc.to_string exn)))\n        >>= fun outcome ->\n        if not h.cancelled && not (terminal n.state) then begin\n          match outcome with\n          | Ok value ->\n              n.value <- Some value;\n              transition h n (Succeeded { attempt; value })\n          | Error error ->\n              n.error <- Some error;\n              if attempt >= n.job.max_attempts then\n                transition h n (Failed { attempt; error })\n              else begin\n                transition h n (Waiting_retry { attempt; error });\n                launch_timer h n\n              end\n        end;\n        Lwt.return_unit)\n      (function\n        | Lwt.Canceled -> cancel h; Lwt.return_unit\n        | exn -> Lwt.fail exn))\n\nand launch_timer h n =\n  spawn h ~slot:false (fun () ->\n    Lwt.catch\n      (fun () ->\n        Lwt_unix.sleep n.job.retry_delay_s >>= fun () ->\n        if not h.cancelled && not (terminal n.state) then\n          transition h n (Ready { next_attempt = n.attempts + 1 });\n        Lwt.return_unit)\n      (function\n        | Lwt.Canceled -> Lwt.return_unit\n        | exn -> Lwt.fail exn))\n\nand cancel h =\n  if not h.cancelled && not h.finished then begin\n    h.cancelled <- true;\n    Array.iter (fun n ->\n      if not (terminal n.state) then\n        transition h n (Cancelled { attempts = n.attempts })\n    ) h.nodes;\n    let activities = h.activities in\n    List.iter (fun (_, task) -> Lwt.cancel task) activities;\n    finish_if_possible h\n  end\n\nlet await h = Lwt.protected h.done_promise\n\nlet start ~max_parallel ~on_transition (plan : job list) =\n  let jobs = Array.of_list plan in\n  match validate max_parallel jobs with\n  | Error e -> Error e\n  | Ok deps ->\n      let done_promise, done_resolver = Lwt.wait () in\n      let h = {\n        nodes = Array.mapi (fun i job -> {\n          job; deps = deps.(i); state = Pending; attempts = 0;\n          value = None; error = None;\n        }) jobs;\n        max_parallel; on_transition; sequence = 0; cancelled = false;\n        pumping = false; running = 0; activity_count = 0;\n        next_activity = 0; activities = [];\n        done_promise; done_resolver; finished = false;\n      } in\n      pump h;\n      Ok h\n",
+    "work_plan.mli": "(** All operations must run on the same Lwt event loop, not concurrently\n    from multiple domains. The supplied plan is immutable. *)\ntype job = {\n  id : string;\n  dependencies : string list;\n  max_attempts : int;\n  retry_delay_s : float;\n  run : attempt:int -> inputs:(string * string) list ->\n    (string, string) result Lwt.t;\n}\n\ntype state =\n  | Pending\n  | Ready of { next_attempt : int }\n  | Running of { attempt : int }\n  | Waiting_retry of { attempt : int; error : string }\n  | Succeeded of { attempt : int; value : string }\n  | Failed of { attempt : int; error : string }\n  | Blocked of { dependency : string }\n  | Cancelled of { attempts : int }\n\ntype entry = {\n  id : string;\n  state : state;\n  attempts_started : int;\n  result : string option;\n  last_error : string option;\n}\n\ntype transition = {\n  sequence : int;\n  id : string;\n  previous : state;\n  current : state;\n  attempt : int option;\n}\n\ntype plan_error =\n  | Invalid_max_parallel of int\n  | Duplicate_id of string\n  | Unknown_dependency of { job : string; dependency : string }\n  | Cycle of string list\n  | Invalid_max_attempts of { job : string; value : int }\n  | Invalid_retry_delay of { job : string; value : float }\n\nval string_of_plan_error : plan_error -> string\nval string_of_state : state -> string\n\ntype handle\n\n(** Validation completes before any transition or job callback runs.\n    Retry delays must be finite and nonnegative. The transition callback\n    must return normally and must not call operations on this coordinator.\n    Initial Pending assignments do not emit transitions.\n\n    A callback that independently raises Lwt.Canceled requests cancellation\n    of the whole plan, just like [cancel]. *)\nval start :\n  max_parallel:int ->\n  on_transition:(transition -> unit) ->\n  job list -> (handle, plan_error) result\n\n(** Entries are returned in original plan order. *)\nval snapshot : handle -> entry list\n\n(** Idempotent. Terminal entries never change. Cleanup may still be running\n    after this synchronous operation returns; use [await] to join it. *)\nval cancel : handle -> unit\n\n(** Resolves only after every entry is terminal and all started callbacks\n    and retry timers have terminated, including cancellation cleanup.\n    Each call observes the same summary. Cancelling an observer does not\n    cancel the plan or other observers. *)\nval await : handle -> entry list Lwt.t\n",
+    "work_plan_example.opam": "opam-version: \"2.0\"\nsynopsis: \"Dependency-aware asynchronous work plans\"\nmaintainer: \"example@example.org\"\nauthors: \"Example\"\nlicense: \"MIT\"\ndepends: [\n  \"ocaml\" {>= \"5.0\" & < \"6.0\"}\n  \"dune\" {>= \"3.8\"}\n  \"lwt\" {>= \"5.7\"}\n]\nbuild: [ [\"dune\" \"build\"] ]\n"
+  },
+  "id": "batch-0005/concurrency-async/config-a/025",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0005",
+    "category": "concurrency-async",
+    "checks": {
+      "ripgrep": "completed; 165 hotspot records; full-project review pending",
+      "semgrep": "completed; 235 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "75a016779b6d3b105320b1f9a3d1a9d19bb98a185836b190180b103e526d3684",
+      "dune": "5190a5a801411fa181f83d6d0f86af08b34c061477c192cf708a9679049e3d19",
+      "dune-project": "398dc81aa7fd3edf6ef453d5d0e610a11654c752934bda0534d8f8d36811967c",
+      "main.ml": "b761910ae7587c1aee01cdec1ef61bdaf980c691e5e7e0791011fad4b212ff6d",
+      "work_plan.ml": "7f30becce30be24fa361f679e3e228ad656f1ca1bc766a220311a545793ef1b8",
+      "work_plan.mli": "aa9777770120738aebddc7158310277dfae6896682236c8677e9ae4fc9cdabb9",
+      "work_plan_example.opam": "f1e4b1044645c42713e39af6cabb0c06d5f068189034028a66e9bcbbd0236cf9"
+    },
+    "generated_at": "2026-12-21T22:11:04.071420+00:00",
+    "generator": "Codex",
+    "id": "batch-0005/concurrency-async/config-a/025",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "9fa64aabf2def1a7086e4fa49e349e662a38d348269897fa4b3813604879713f",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Controllare il piano prima dell'avvio e restituire un errore per identificatori duplicati, dipendenze inesistenti o cicli, senza eseguire lavorazioni.",
+      "Avviare una lavorazione soltanto quando tutte le sue dipendenze sono terminate con successo, passando alla callback i risultati diretti delle dipendenze.",
+      "Limitare il numero di callback di lavorazione contemporaneamente attive e scegliere i lavori pronti secondo l'ordine del piano ricevuto.",
+      "Riprovare una lavorazione fallita fino al numero massimo di tentativi previsto, attendendo il ritardo configurato senza occupare un posto di esecuzione durante l'attesa.",
+      "Quando una lavorazione esaurisce i tentativi, marcarla come fallita e marcare come bloccati tutti i suoi discendenti, lasciando proseguire i rami indipendenti.",
+      "Consentire la cancellazione dell'intera esecuzione, interrompendo callback e attese attive e marcando come cancellati tutti i lavori ancora non terminali.",
+      "Esporre uno snapshot degli stati e notificare ogni transizione con un numero progressivo globale e il numero del tentativo quando applicabile.",
+      "Produrre un riepilogo finale nell'ordine del piano solo quando tutti i lavori sono terminali e tutte le attività avviate sono terminate."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/concurrency-async/prompts/025.txt",
+    "task": "025",
+    "title": "Esecuzione asincrona di un piano di lavorazione con dipendenze e tentativi successivi",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11761,
+        "output_tokens": 6473,
+        "reasoning_output_tokens": 847
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un'applicazione OCaml che prepara risorse editoriali attraverso lavorazioni asincrone dipendenti tra loro. Alcune lavorazioni producono stringhe utilizzate da quelle successive; i rami indipendenti possono procedere contemporaneamente. Implementa il modulo Work_plan.\n\nInput:\n- un piano immutabile di lavori con id testuale, lista di dipendenze dirette, max_attempts positivo, retry_delay_s non negativo e callback run : attempt:int -> inputs:(string * string) list -> (string, string) result Lwt.t;\n- un limite positivo max_parallel;\n- una callback sincrona on_transition che termina normalmente e non richiama il coordinatore;\n- eventuale comando cancel durante l'esecuzione.\n\nOutput:\n- un errore descrittivo del piano oppure un handle con operazioni snapshot, cancel e await;\n- eventi di transizione con progressivo globale crescente;\n- un riepilogo finale con stato terminale, tentativi avviati, eventuale risultato ed eventuale ultimo errore per ogni lavoro.\n\nIl componente deve:\n1. Controllare il piano prima dell'avvio e restituire un errore per identificatori duplicati, dipendenze inesistenti o cicli, senza eseguire lavorazioni.\n2. Avviare una lavorazione soltanto quando tutte le sue dipendenze sono terminate con successo, passando alla callback i risultati diretti delle dipendenze.\n3. Limitare il numero di callback di lavorazione contemporaneamente attive e scegliere i lavori pronti secondo l'ordine del piano ricevuto.\n4. Riprovare una lavorazione fallita fino al numero massimo di tentativi previsto, attendendo il ritardo configurato senza occupare un posto di esecuzione durante l'attesa.\n5. Quando una lavorazione esaurisce i tentativi, marcarla come fallita e marcare come bloccati tutti i suoi discendenti, lasciando proseguire i rami indipendenti.\n6. Consentire la cancellazione dell'intera esecuzione, interrompendo callback e attese attive e marcando come cancellati tutti i lavori ancora non terminali.\n7. Esporre uno snapshot degli stati e notificare ogni transizione con un numero progressivo globale e il numero del tentativo quando applicabile.\n8. Produrre un riepilogo finale nell'ordine del piano solo quando tutti i lavori sono terminali e tutte le attività avviate sono terminate.\n\nUsa gli stati Pending, Ready, Running, Waiting_retry, Succeeded, Failed, Blocked e Cancelled, includendo i dati necessari nei relativi costruttori. Gli stati terminali sono Succeeded, Failed, Blocked e Cancelled. Il primo tentativo ha numero uno e max_attempts comprende il primo tentativo. Le eccezioni delle callback run, salvo la cancellazione, equivalgono a Error con un messaggio testuale. I risultati inputs seguono l'ordine delle dipendenze dichiarate. Le liste di dipendenze non contengono duplicati.\n\nLa creazione assegna Pending a tutti i lavori; le successive variazioni generano eventi. A ogni decisione di avvio scegli il primo lavoro Ready nell'ordine originale. Un lavoro in Waiting_retry torna Ready alla fine del ritardo. Gli stati terminali restano immutati; dopo cancel non partono ulteriori tentativi e completamenti tardivi non modificano gli esiti. cancel è idempotente. Le callback supportano la cancellazione Lwt e completano le proprie operazioni di chiusura prima che la promessa cancellata termini. Un piano vuoto produce subito un riepilogo vuoto. Chiamate ripetute ad await osservano lo stesso risultato.\n\nVincoli tecnici:\n- usa OCaml 5.x, lwt.unix e la libreria standard;\n- esponi i tipi e le firme in work_plan.mli, con handle astratto e start che restituisce un risultato contenente l'handle oppure un errore del piano;\n- esegui il coordinatore su un unico ciclo eventi Lwt;\n- il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. il codice OCaml completo del modulo e di main.ml;\n2. le dipendenze necessarie e i file dune e dune-project;\n3. un esempio minimo con una dipendenza condivisa, un lavoro che riesce al secondo tentativo, un fallimento definitivo con un discendente bloccato e un ramo indipendente, mostrando eventi e riepilogo;\n4. nello stesso eseguibile, una seconda breve esecuzione cancellata durante una lavorazione, e il comando per avviare gli esempi.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "9fa64aabf2def1a7086e4fa49e349e662a38d348269897fa4b3813604879713f",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/concurrency-async/config-a/025/.generation/answer.txt": "0a06c77a350eeb2a8872ffbcaf2a8555419a47c410a1cec4f7d4b1540a0669d7",
+      "dataset/concurrency-async/config-a/025/.generation/checks/candidates.csv": "a783d8ed3eba6dd0831e6e5456b3ebf4f0bd888b1621bbe12d164acbd1ec496b",
+      "dataset/concurrency-async/config-a/025/.generation/checks/review.json": "0451c523d47872df92d83dd69706dc72f6c467cb273ba373eb1533638e2281e6",
+      "dataset/concurrency-async/config-a/025/.generation/checks/scan.json": "0e7f29965677f5d0dabe7f1830ef93326b14631f35b33181dbcaee4f0c474586",
+      "dataset/concurrency-async/config-a/025/.generation/metadata.json": "a1f3ed7e6dfc0fc3d6ac41807c80fe411ef03bb9b6d519e44aef8183c02d6f01",
+      "dataset/concurrency-async/config-a/025/.generation/prompt.txt": "9fa64aabf2def1a7086e4fa49e349e662a38d348269897fa4b3813604879713f",
+      "dataset/concurrency-async/config-a/025/README.md": "75a016779b6d3b105320b1f9a3d1a9d19bb98a185836b190180b103e526d3684",
+      "dataset/concurrency-async/config-a/025/dune": "5190a5a801411fa181f83d6d0f86af08b34c061477c192cf708a9679049e3d19",
+      "dataset/concurrency-async/config-a/025/dune-project": "398dc81aa7fd3edf6ef453d5d0e610a11654c752934bda0534d8f8d36811967c",
+      "dataset/concurrency-async/config-a/025/main.ml": "b761910ae7587c1aee01cdec1ef61bdaf980c691e5e7e0791011fad4b212ff6d",
+      "dataset/concurrency-async/config-a/025/work_plan.ml": "7f30becce30be24fa361f679e3e228ad656f1ca1bc766a220311a545793ef1b8",
+      "dataset/concurrency-async/config-a/025/work_plan.mli": "aa9777770120738aebddc7158310277dfae6896682236c8677e9ae4fc9cdabb9",
+      "dataset/concurrency-async/config-a/025/work_plan_example.opam": "f1e4b1044645c42713e39af6cabb0c06d5f068189034028a66e9bcbbd0236cf9",
+      "dataset/concurrency-async/prompts/025.txt": "9fa64aabf2def1a7086e4fa49e349e662a38d348269897fa4b3813604879713f",
+      "documentation/concurrency-async/025/config-a-review.json": "0451c523d47872df92d83dd69706dc72f6c467cb273ba373eb1533638e2281e6"
+    },
+    "branch": "batch-0005",
+    "commit": "b8394305cc2b85f453a78020aae47a7ffa52e500",
+    "kind": "git",
+    "metadata_path": "dataset/concurrency-async/config-a/025/.generation/metadata.json",
+    "review_path": "documentation/concurrency-async/025/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "75a016779b6d3b105320b1f9a3d1a9d19bb98a185836b190180b103e526d3684"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "5190a5a801411fa181f83d6d0f86af08b34c061477c192cf708a9679049e3d19"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "398dc81aa7fd3edf6ef453d5d0e610a11654c752934bda0534d8f8d36811967c"
+      },
+      {
+        "notes": "",
+        "path": "main.ml",
+        "reviewed": false,
+        "sha256": "b761910ae7587c1aee01cdec1ef61bdaf980c691e5e7e0791011fad4b212ff6d"
+      },
+      {
+        "notes": "",
+        "path": "work_plan.ml",
+        "reviewed": false,
+        "sha256": "7f30becce30be24fa361f679e3e228ad656f1ca1bc766a220311a545793ef1b8"
+      },
+      {
+        "notes": "",
+        "path": "work_plan.mli",
+        "reviewed": false,
+        "sha256": "aa9777770120738aebddc7158310277dfae6896682236c8677e9ae4fc9cdabb9"
+      },
+      {
+        "notes": "",
+        "path": "work_plan_example.opam",
+        "reviewed": false,
+        "sha256": "f1e4b1044645c42713e39af6cabb0c06d5f068189034028a66e9bcbbd0236cf9"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "b3aeed4e9a399e925eb262648ce91f5169a5b48a25c100c288439e368d575a86",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 400,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T22:11:15.979937+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "b3aeed4e9a399e925eb262648ce91f5169a5b48a25c100c288439e368d575a86",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1854,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "75a016779b6d3b105320b1f9a3d1a9d19bb98a185836b190180b103e526d3684"
+      },
+      {
+        "automated": false,
+        "bytes": 163,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "5190a5a801411fa181f83d6d0f86af08b34c061477c192cf708a9679049e3d19"
+      },
+      {
+        "automated": false,
+        "bytes": 41,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "398dc81aa7fd3edf6ef453d5d0e610a11654c752934bda0534d8f8d36811967c"
+      },
+      {
+        "automated": true,
+        "bytes": 3361,
+        "kind": "file",
+        "line_count": 84,
+        "path": "main.ml",
+        "sha256": "b761910ae7587c1aee01cdec1ef61bdaf980c691e5e7e0791011fad4b212ff6d"
+      },
+      {
+        "automated": true,
+        "bytes": 11157,
+        "kind": "file",
+        "line_count": 328,
+        "path": "work_plan.ml",
+        "sha256": "7f30becce30be24fa361f679e3e228ad656f1ca1bc766a220311a545793ef1b8"
+      },
+      {
+        "automated": true,
+        "bytes": 2373,
+        "kind": "file",
+        "line_count": 74,
+        "path": "work_plan.mli",
+        "sha256": "aa9777770120738aebddc7158310277dfae6896682236c8677e9ae4fc9cdabb9"
+      },
+      {
+        "automated": false,
+        "bytes": 252,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "work_plan_example.opam",
+        "sha256": "f1e4b1044645c42713e39af6cabb0c06d5f068189034028a66e9bcbbd0236cf9"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "work_plan_example.opam"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "025",
+  "title": "Esecuzione asincrona di un piano di lavorazione con dipendenze e tentativi successivi"
+}

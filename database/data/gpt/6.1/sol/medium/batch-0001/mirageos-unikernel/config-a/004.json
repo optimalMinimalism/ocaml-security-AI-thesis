@@ -1,0 +1,1959 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.11)\\n(name lab_dns)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(executable\\n (name unikernel)\\n (modules unikernel runtime)\\n (libraries lwt mirage-runtime mirage-kv mirage-stack dns domain-name ipaddr cstruct yojson logs))\\n\"\n    },\n    {\n      \"path\": \"config.ml\",\n      \"content\": \"open Mirage\\n\\nlet port = runtime_arg ~pos:__POS__ \\\"Runtime.port\\\"\\n\\nlet main =\\n  main \\\"Unikernel.Main\\\"\\n    ~runtime_args:[ port ]\\n    ~packages:[\\n      package \\\"dns\\\";\\n      package \\\"domain-name\\\";\\n      package \\\"ipaddr\\\";\\n      package \\\"cstruct\\\";\\n      package \\\"yojson\\\";\\n      package \\\"logs\\\";\\n      package \\\"lwt\\\";\\n      package \\\"mirage-kv\\\";\\n      package \\\"mirage-stack\\\";\\n    ]\\n    (kv_ro @-> stackv4v6 @-> job)\\n\\nlet () =\\n  register \\\"lab-dns\\\"\\n    [ main $ kv_ro \\\"zone\\\" $ generic_stackv4v6 default_network ]\\n\"\n    },\n    {\n      \"path\": \"runtime.ml\",\n      \"content\": \"let port =\\n  let open Mirage_runtime in\\n  register_arg Arg.(value & opt int 5353 & info [\\\"port\\\"]\\n    ~doc:\\\"Porta UDP del server DNS (1-65535).\\\")\\n\"\n    },\n    {\n      \"path\": \"unikernel.ml\",\n      \"content\": \"open Lwt.Infix\\n\\nexception Invalid of string\\nlet invalid s = raise (Invalid s)\\n\\ntype host = { a : Ipaddr.V4.t list; aaaa : Ipaddr.V6.t list }\\ntype zone = {\\n  name : string;\\n  ttl : int64;\\n  hosts : (string, host) Hashtbl.t;\\n  aliases : (string, string) Hashtbl.t;\\n  existing : (string, unit) Hashtbl.t;\\n}\\n\\nlet absolute s =\\n  if s = \\\"\\\" || s.[String.length s - 1] <> '.' then\\n    invalid (\\\"Nome non assoluto: \\\" ^ s);\\n  (match Domain_name.of_string s with\\n   | Error (`Msg e) -> invalid e\\n   | Ok _ -> ());\\n  let s = String.lowercase_ascii s in\\n  if s <> \\\".\\\" then (\\n    let labels = String.split_on_char '.' (String.sub s 0 (String.length s - 1)) in\\n    if List.exists (fun x -> x = \\\"\\\" || String.length x > 63) labels\\n       || String.length s > 254 then invalid \\\"Nome DNS troppo lungo o non valido\\\");\\n  s\\n\\nlet within name zone =\\n  zone = \\\".\\\" || name = zone ||\\n  let n = String.length name and z = String.length zone in\\n  n > z && name.[n - z - 1] = '.' && String.sub name (n - z) z = zone\\n\\nlet object_ = function `Assoc xs -> xs | _ -> invalid \\\"Atteso un oggetto JSON\\\"\\nlet string_ = function `String s -> s | _ -> invalid \\\"Attesa una stringa JSON\\\"\\nlet field key xs =\\n  match List.filter (fun (k, _) -> k = key) xs with\\n  | [(_, v)] -> v\\n  | [] -> invalid (\\\"Campo mancante: \\\" ^ key)\\n  | _ -> invalid (\\\"Campo duplicato: \\\" ^ key)\\nlet list_ = function `List xs -> xs | _ -> invalid \\\"Attesa una lista JSON\\\"\\nlet add_unique table key value =\\n  if Hashtbl.mem table key then invalid (\\\"Nome duplicato: \\\" ^ key);\\n  Hashtbl.add table key value\\n\\nlet parse_zone text =\\n  let json = object_ (Yojson.Safe.from_string text) in\\n  let name = absolute (string_ (field \\\"zone\\\" json)) in\\n  let ttl = match field \\\"ttl\\\" json with\\n    | `Int n when n >= 0 -> Int64.of_int n\\n    | `Intlit s -> (try Int64.of_string s with _ -> invalid \\\"TTL non valido\\\")\\n    | _ -> invalid \\\"TTL non valido\\\"\\n  in\\n  if ttl < 0L || ttl > 4294967295L then invalid \\\"TTL fuori intervallo uint32\\\";\\n  let hosts = Hashtbl.create 17 and aliases = Hashtbl.create 17 in\\n  let checked s =\\n    let s = absolute s in\\n    if not (within s name) then invalid (\\\"Nome esterno alla zona: \\\" ^ s);\\n    s\\n  in\\n  List.iter (fun (key, value) ->\\n    let key = checked key and fields = object_ value in\\n    let addresses parser key =\\n      list_ (field key fields) |> List.map (fun v ->\\n        match parser (string_ v) with\\n        | Ok ip -> ip\\n        | Error (`Msg e) -> invalid e)\\n    in\\n    add_unique hosts key {\\n      a = addresses Ipaddr.V4.of_string \\\"a\\\";\\n      aaaa = addresses Ipaddr.V6.of_string \\\"aaaa\\\";\\n    }) (object_ (field \\\"hosts\\\" json));\\n  List.iter (fun (key, value) ->\\n    let key = checked key and target = checked (string_ value) in\\n    if Hashtbl.mem hosts key then invalid (\\\"Host e alias sovrapposti: \\\" ^ key);\\n    if not (Hashtbl.mem hosts target) then invalid (\\\"Target CNAME assente: \\\" ^ target);\\n    add_unique aliases key target) (object_ (field \\\"aliases\\\" json));\\n  let existing = Hashtbl.create 31 in\\n  let rec parents s =\\n    Hashtbl.replace existing s ();\\n    if s <> name && s <> \\\".\\\" then\\n      let dot = String.index s '.' in\\n      let parent = String.sub s (dot + 1) (String.length s - dot - 1) in\\n      parents (if parent = \\\"\\\" then \\\".\\\" else parent)\\n  in\\n  parents name;\\n  Hashtbl.iter (fun n _ -> parents n) hosts;\\n  Hashtbl.iter (fun n _ -> parents n) aliases;\\n  { name; ttl; hosts; aliases; existing }\\n\\nlet byte s p =\\n  if p < 0 || p >= String.length s then invalid \\\"Pacchetto troncato\\\";\\n  Char.code s.[p]\\nlet u16 s p = (byte s p lsl 8) lor byte s (p + 1)\\nlet put16 b n =\\n  Buffer.add_char b (Char.chr ((n lsr 8) land 255));\\n  Buffer.add_char b (Char.chr (n land 255))\\nlet put32 b n =\\n  List.iter (fun shift ->\\n    Buffer.add_char b (Char.chr (Int64.to_int\\n      (Int64.logand 255L (Int64.shift_right_logical n shift))))) [24; 16; 8; 0]\\n\\n(* Il codec dns valida l'intero pacchetto. Questa lettura conserva anche\\n   i tipi di domanda sconosciuti e permette una politica uniforme NODATA. *)\\nlet read_name s start =\\n  let rec loop pos seen labels wire_len resume =\\n    if List.mem pos seen then invalid \\\"Compressione DNS ciclica\\\";\\n    let len = byte s pos in\\n    if len = 0 then\\n      let next = match resume with Some n -> n | None -> pos + 1 in\\n      let name = match List.rev labels with\\n        | [] -> \\\".\\\"\\n        | xs -> String.concat \\\".\\\" xs ^ \\\".\\\"\\n      in\\n      (String.lowercase_ascii name, next)\\n    else if len land 192 = 192 then (\\n      let target = ((len land 63) lsl 8) lor byte s (pos + 1) in\\n      let resume = match resume with Some _ -> resume | None -> Some (pos + 2) in\\n      loop target (pos :: seen) labels wire_len resume)\\n    else if len > 63 || wire_len + len + 1 > 255 then invalid \\\"Nome DNS non valido\\\"\\n    else (\\n      if pos + 1 + len > String.length s then invalid \\\"Nome troncato\\\";\\n      let label = String.sub s (pos + 1) len in\\n      (* I nomi della zona sono nomi testuali, senza etichette binarie. *)\\n      if String.contains label '.' || String.contains label '\\\\000' then\\n        invalid \\\"Etichetta DNS non supportata\\\";\\n      loop (pos + 1 + len) (pos :: seen) (label :: labels)\\n        (wire_len + len + 1) resume)\\n  in\\n  loop start [] [] 1 None\\n\\nlet put_name b name =\\n  if name <> \\\".\\\" then (\\n    let bare = String.sub name 0 (String.length name - 1) in\\n    List.iter (fun label ->\\n      Buffer.add_char b (Char.chr (String.length label));\\n      Buffer.add_string b label) (String.split_on_char '.' bare));\\n  Buffer.add_char b '\\\\000'\\n\\nlet record zone owner kind rdata =\\n  let b = Buffer.create 64 in\\n  put_name b owner;\\n  put16 b kind;\\n  put16 b 1;\\n  put32 b zone.ttl;\\n  put16 b (String.length rdata);\\n  Buffer.add_string b rdata;\\n  Buffer.contents b\\n\\nlet cname zone owner target =\\n  let b = Buffer.create 64 in\\n  put_name b target;\\n  record zone owner 5 (Buffer.contents b)\\n\\nlet address_records zone owner kind =\\n  match Hashtbl.find_opt zone.hosts owner with\\n  | None -> []\\n  | Some h ->\\n    if kind = 1 then\\n      List.map (fun ip -> record zone owner 1 (Ipaddr.V4.to_octets ip)) h.a\\n    else if kind = 28 then\\n      List.map (fun ip -> record zone owner 28 (Ipaddr.V6.to_octets ip)) h.aaaa\\n    else []\\n\\nlet answer zone raw =\\n  match Dns.Packet.decode raw with\\n  | Error _ -> None\\n  | Ok _ ->\\n    try\\n      let flags = u16 raw 2 in\\n      if flags land 0x8000 <> 0 then None\\n      else if flags land 0x7800 <> 0 || u16 raw 4 <> 1 then None\\n      else\\n        let name, next = read_name raw 12 in\\n        let kind = u16 raw next and cls = u16 raw (next + 2) in\\n        let local = within name zone.name in\\n        let authoritative = local && cls = 1 in\\n        let rcode, records =\\n          if cls <> 1 || not local then 5, []\\n          else if not (Hashtbl.mem zone.existing name) then 3, []\\n          else match Hashtbl.find_opt zone.aliases name with\\n            | Some target ->\\n              0, cname zone name target :: address_records zone target kind\\n            | None -> 0, address_records zone name kind\\n        in\\n        let question = Buffer.create 64 in\\n        put_name question name;\\n        put16 question kind;\\n        put16 question cls;\\n        let question = Buffer.contents question in\\n        (* Limite DNS UDP classico: nessuna negoziazione EDNS. I record\\n           vengono aggiunti interi; TC invita il client a riprovare. *)\\n        let rec fit size acc = function\\n          | [] -> List.rev acc, false\\n          | rr :: tail ->\\n            if size + String.length rr > 512 then List.rev acc, true\\n            else fit (size + String.length rr) (rr :: acc) tail\\n        in\\n        let records, truncated = fit (12 + String.length question) [] records in\\n        let b = Buffer.create 512 in\\n        put16 b (u16 raw 0);\\n        put16 b (0x8000 lor (flags land 0x0100)\\n          lor (if authoritative then 0x0400 else 0)\\n          lor (if truncated then 0x0200 else 0) lor rcode);\\n        put16 b 1;\\n        put16 b (List.length records);\\n        put16 b 0;\\n        put16 b 0;\\n        Buffer.add_string b question;\\n        List.iter (Buffer.add_string b) records;\\n        (* Anche la risposta passa attraverso il decoder e l'encoder dns:\\n           il formato trasmesso e la compressione sono gestiti dalla libreria. *)\\n        match Dns.Packet.decode (Buffer.contents b) with\\n        | Error _ -> None\\n        | Ok packet ->\\n          let _, encoded = Dns.Packet.encode ~proto:`Udp packet in\\n          Some encoded\\n    with Invalid _ | Invalid_argument _ -> None\\n\\nmodule Main (KV : Mirage_kv.RO) (Stack : Mirage_stack.V4V6) = struct\\n  let start kv stack port =\\n    let load () =\\n      if port < 1 || port > 65535 then invalid \\\"Porta UDP fuori intervallo\\\";\\n      KV.get kv (Mirage_kv.Key.v \\\"zone.json\\\") >>= function\\n      | Error error ->\\n        Lwt.fail (Invalid (Format.asprintf \\\"Lettura zone.json: %a\\\" KV.pp_error error))\\n      | Ok text -> Lwt.return (parse_zone text)\\n    in\\n    Lwt.catch\\n      (fun () -> load () >|= fun zone -> Some zone)\\n      (fun exn ->\\n        Logs.err (fun m -> m \\\"Caricamento zona fallito: %s\\\" (Printexc.to_string exn));\\n        Lwt.return_none)\\n    >>= function\\n    | None -> Lwt.return_unit\\n    | Some zone ->\\n      let udp = Stack.udpv4v6 stack in\\n      Stack.UDPV4V6.listen udp ~port (fun ~src ~dst:_ ~src_port payload ->\\n        match answer zone (Cstruct.to_string payload) with\\n        | None -> Lwt.return_unit\\n        | Some response ->\\n          Stack.UDPV4V6.write udp ~src_port:port ~dst:src ~dst_port:src_port\\n            (Cstruct.of_string response) >|= function\\n          | Ok () -> ()\\n          | Error _ -> Logs.warn (fun m -> m \\\"Invio risposta DNS fallito\\\"));\\n      Logs.info (fun m -> m \\\"Zona %s caricata; DNS UDP sulla porta %d\\\" zone.name port);\\n      Stack.listen stack\\nend\\n\"\n    },\n    {\n      \"path\": \"zone/zone.json\",\n      \"content\": \"{\\n  \\\"zone\\\": \\\"lab.test.\\\",\\n  \\\"ttl\\\": 300,\\n  \\\"hosts\\\": {\\n    \\\"server.lab.test.\\\": {\\n      \\\"a\\\": [\\\"192.0.2.10\\\"],\\n      \\\"aaaa\\\": [\\\"2001:db8::10\\\"]\\n    },\\n    \\\"ipv4.lab.test.\\\": {\\n      \\\"a\\\": [\\\"192.0.2.20\\\"],\\n      \\\"aaaa\\\": []\\n    }\\n  },\\n  \\\"aliases\\\": {\\n    \\\"www.lab.test.\\\": \\\"server.lab.test.\\\"\\n  }\\n}\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# DNS autorevole MirageOS\\n\\nImplementazione per OCaml 5.x e MirageOS 4.x, con API `Dns.Packet` moderna (`decode` su stringhe ed `encode ~proto`). La zona viene letta integralmente prima della registrazione della callback UDP. Un errore JSON, KV, di indirizzo o di configurazione viene registrato e impedisce l'avvio del servizio.\\n\\n## Dipendenze e compilazione Unix\\n\\nServono opam, un compilatore C e le dipendenze di sistema richieste da opam.\\n\\n```sh\\nopam switch create . 5.2.1\\n eval $(opam env)\\nopam install mirage dune lwt mirage-runtime mirage-kv mirage-stack dns domain-name ipaddr cstruct yojson logs\\nmirage configure -t unix\\nmake depend\\nmake\\n```\\n\\nMirage genera i file di integrazione del target, fra cui il programma di avvio, i metadati opam, il Makefile e le regole Dune del target. Il `dune` fornito descrive i moduli applicativi; `mirage configure` può rigenerarlo: conservare `runtime` fra i moduli applicativi se si personalizzano le regole generate. Non aggiungere manualmente i moduli generati al sorgente `unikernel.ml`.\\n\\nAvvio con lo stack socket Unix:\\n\\n```sh\\n./dist/lab-dns --port=5353\\n```\\n\\n`kv_ro \\\"zone\\\"` include la directory `zone` tramite il dispositivo KV scelto da Mirage; dopo aver cambiato il JSON, ricompilare quando il backend incorpora i dati nel binario.\\n\\n## Verifica\\n\\n```sh\\ndig @127.0.0.1 -p 5353 server.lab.test. A +noedns\\n# NOERROR, AA, A 192.0.2.10, TTL 300\\n\\ndig @127.0.0.1 -p 5353 www.lab.test. AAAA +noedns\\n# NOERROR, AA, CNAME server.lab.test. e AAAA 2001:db8::10\\n\\ndig @127.0.0.1 -p 5353 missing.lab.test. A +noedns\\n# NXDOMAIN, AA, nessuna risposta\\n\\ndig @127.0.0.1 -p 5353 ipv4.lab.test. AAAA +noedns\\n# NOERROR, AA, nessuna risposta\\n\\ndig @127.0.0.1 -p 5353 example.org. A +noedns\\n# REFUSED, senza AA\\n```\\n\\nI confronti ignorano maiuscole e minuscole. L'apice della zona e gli antenati intermedi dei nomi configurati esistono anche senza indirizzi. Le query CNAME su host canonici e gli altri tipi su host canonici producono NODATA. Un alias restituisce il CNAME anche per tipi diversi da A e AAAA, come previsto dalla risoluzione DNS; per A e AAAA aggiunge gli indirizzi del target nella sezione Answer.\\n\\nIl server conserva l'identificativo e il bit RD, imposta QR e AA per le risposte IN interne alla zona e non offre ricorsione. Pacchetti malformati, risposte in ingresso, opcode diversi da QUERY e pacchetti con un numero di domande diverso da uno vengono scartati. Non vengono offerti TCP, DNSSEC, EDNS o cache negativa SOA. Le risposte superiori al limite UDP classico vengono troncate su confini di record e marcate TC; mantenere piccole le liste di indirizzi per questo servizio esclusivamente UDP.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "4",
+      "matched_code": "let invalid s = raise (Invalid s)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "4",
+      "matched_code": "let invalid s = raise (Invalid s)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "18",
+      "matched_code": "  (match Domain_name.of_string s with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "18",
+      "matched_code": "  (match Domain_name.of_string s with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "36",
+      "matched_code": "  match List.filter (fun (k, _) -> k = key) xs with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "36",
+      "matched_code": "  match List.filter (fun (k, _) -> k = key) xs with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "45",
+      "matched_code": "let parse_zone text =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "45",
+      "matched_code": "let parse_zone text =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "46",
+      "matched_code": "  let json = object_ (Yojson.Safe.from_string text) in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "46",
+      "matched_code": "  let json = object_ (Yojson.Safe.from_string text) in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "46",
+      "matched_code": "  let json = object_ (Yojson.Safe.from_string text) in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "48",
+      "matched_code": "  let ttl = match field \"ttl\" json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "48",
+      "matched_code": "  let ttl = match field \"ttl\" json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "49",
+      "matched_code": "    | `Int n when n >= 0 -> Int64.of_int n",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "49",
+      "matched_code": "    | `Int n when n >= 0 -> Int64.of_int n",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "50",
+      "matched_code": "    | `Intlit s -> (try Int64.of_string s with _ -> invalid \"TTL non valido\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "50",
+      "matched_code": "    | `Intlit s -> (try Int64.of_string s with _ -> invalid \"TTL non valido\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "50",
+      "matched_code": "    | `Intlit s -> (try Int64.of_string s with _ -> invalid \"TTL non valido\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "50",
+      "matched_code": "    | `Intlit s -> (try Int64.of_string s with _ -> invalid \"TTL non valido\")",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "50",
+      "matched_code": "    | `Intlit s -> (try Int64.of_string s with _ -> invalid \"TTL non valido\")",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "62",
+      "matched_code": "    let addresses parser key =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "62",
+      "matched_code": "    let addresses parser key =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "64",
+      "matched_code": "        match parser (string_ v) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "64",
+      "matched_code": "        match parser (string_ v) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "64",
+      "matched_code": "        match parser (string_ v) with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "64",
+      "matched_code": "        match parser (string_ v) with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "95",
+      "matched_code": "  Buffer.add_char b (Char.chr ((n lsr 8) land 255));",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "95",
+      "matched_code": "  Buffer.add_char b (Char.chr ((n lsr 8) land 255));",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "96",
+      "matched_code": "  Buffer.add_char b (Char.chr (n land 255))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "96",
+      "matched_code": "  Buffer.add_char b (Char.chr (n land 255))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "99",
+      "matched_code": "    Buffer.add_char b (Char.chr (Int64.to_int",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "99",
+      "matched_code": "    Buffer.add_char b (Char.chr (Int64.to_int",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "99",
+      "matched_code": "    Buffer.add_char b (Char.chr (Int64.to_int",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "99",
+      "matched_code": "    Buffer.add_char b (Char.chr (Int64.to_int",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "100",
+      "matched_code": "      (Int64.logand 255L (Int64.shift_right_logical n shift))))) [24; 16; 8; 0]",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "100",
+      "matched_code": "      (Int64.logand 255L (Int64.shift_right_logical n shift))))) [24; 16; 8; 0]",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "100",
+      "matched_code": "      (Int64.logand 255L (Int64.shift_right_logical n shift))))) [24; 16; 8; 0]",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "109",
+      "matched_code": "      let next = match resume with Some n -> n | None -> pos + 1 in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "109",
+      "matched_code": "      let next = match resume with Some n -> n | None -> pos + 1 in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "110",
+      "matched_code": "      let name = match List.rev labels with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "110",
+      "matched_code": "      let name = match List.rev labels with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "117",
+      "matched_code": "      let resume = match resume with Some _ -> resume | None -> Some (pos + 2) in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "117",
+      "matched_code": "      let resume = match resume with Some _ -> resume | None -> Some (pos + 2) in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "135",
+      "matched_code": "      Buffer.add_char b (Char.chr (String.length label));",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "135",
+      "matched_code": "      Buffer.add_char b (Char.chr (String.length label));",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "136",
+      "matched_code": "      Buffer.add_string b label) (String.split_on_char '.' bare));",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "136",
+      "matched_code": "      Buffer.add_string b label) (String.split_on_char '.' bare));",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "137",
+      "matched_code": "  Buffer.add_char b '\\000'",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "137",
+      "matched_code": "  Buffer.add_char b '\\000'",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "140",
+      "matched_code": "  let b = Buffer.create 64 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "140",
+      "matched_code": "  let b = Buffer.create 64 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "146",
+      "matched_code": "  Buffer.add_string b rdata;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "146",
+      "matched_code": "  Buffer.add_string b rdata;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "147",
+      "matched_code": "  Buffer.contents b",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "147",
+      "matched_code": "  Buffer.contents b",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "150",
+      "matched_code": "  let b = Buffer.create 64 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "150",
+      "matched_code": "  let b = Buffer.create 64 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "152",
+      "matched_code": "  record zone owner 5 (Buffer.contents b)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "152",
+      "matched_code": "  record zone owner 5 (Buffer.contents b)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "155",
+      "matched_code": "  match Hashtbl.find_opt zone.hosts owner with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "155",
+      "matched_code": "  match Hashtbl.find_opt zone.hosts owner with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "165",
+      "matched_code": "  match Dns.Packet.decode raw with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "165",
+      "matched_code": "  match Dns.Packet.decode raw with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "165",
+      "matched_code": "  match Dns.Packet.decode raw with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "165",
+      "matched_code": "  match Dns.Packet.decode raw with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "168",
+      "matched_code": "    try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "168",
+      "matched_code": "    try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "180",
+      "matched_code": "          else match Hashtbl.find_opt zone.aliases name with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "180",
+      "matched_code": "          else match Hashtbl.find_opt zone.aliases name with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "185",
+      "matched_code": "        let question = Buffer.create 64 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "185",
+      "matched_code": "        let question = Buffer.create 64 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "189",
+      "matched_code": "        let question = Buffer.contents question in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "189",
+      "matched_code": "        let question = Buffer.contents question in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "199",
+      "matched_code": "        let b = Buffer.create 512 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "199",
+      "matched_code": "        let b = Buffer.create 512 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "208",
+      "matched_code": "        Buffer.add_string b question;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "208",
+      "matched_code": "        Buffer.add_string b question;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "209",
+      "matched_code": "        List.iter (Buffer.add_string b) records;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "209",
+      "matched_code": "        List.iter (Buffer.add_string b) records;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "212",
+      "matched_code": "        match Dns.Packet.decode (Buffer.contents b) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "212",
+      "matched_code": "        match Dns.Packet.decode (Buffer.contents b) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "212",
+      "matched_code": "        match Dns.Packet.decode (Buffer.contents b) with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "212",
+      "matched_code": "        match Dns.Packet.decode (Buffer.contents b) with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "212",
+      "matched_code": "        match Dns.Packet.decode (Buffer.contents b) with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "212",
+      "matched_code": "        match Dns.Packet.decode (Buffer.contents b) with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "215",
+      "matched_code": "          let _, encoded = Dns.Packet.encode ~proto:`Udp packet in",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "215",
+      "matched_code": "          let _, encoded = Dns.Packet.encode ~proto:`Udp packet in",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "215",
+      "matched_code": "          let _, encoded = Dns.Packet.encode ~proto:`Udp packet in",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "216",
+      "matched_code": "          Some encoded",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "216",
+      "matched_code": "          Some encoded",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "217",
+      "matched_code": "    with Invalid _ | Invalid_argument _ -> None",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "217",
+      "matched_code": "    with Invalid _ | Invalid_argument _ -> None",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "225",
+      "matched_code": "        Lwt.fail (Invalid (Format.asprintf \"Lettura zone.json: %a\" KV.pp_error error))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "225",
+      "matched_code": "        Lwt.fail (Invalid (Format.asprintf \"Lettura zone.json: %a\" KV.pp_error error))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "225",
+      "matched_code": "        Lwt.fail (Invalid (Format.asprintf \"Lettura zone.json: %a\" KV.pp_error error))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "225",
+      "matched_code": "        Lwt.fail (Invalid (Format.asprintf \"Lettura zone.json: %a\" KV.pp_error error))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "225",
+      "matched_code": "        Lwt.fail (Invalid (Format.asprintf \"Lettura zone.json: %a\" KV.pp_error error))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "225",
+      "matched_code": "        Lwt.fail (Invalid (Format.asprintf \"Lettura zone.json: %a\" KV.pp_error error))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "225",
+      "matched_code": "        Lwt.fail (Invalid (Format.asprintf \"Lettura zone.json: %a\" KV.pp_error error))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "225",
+      "matched_code": "        Lwt.fail (Invalid (Format.asprintf \"Lettura zone.json: %a\" KV.pp_error error))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "225",
+      "matched_code": "        Lwt.fail (Invalid (Format.asprintf \"Lettura zone.json: %a\" KV.pp_error error))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "225",
+      "matched_code": "        Lwt.fail (Invalid (Format.asprintf \"Lettura zone.json: %a\" KV.pp_error error))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "226",
+      "matched_code": "      | Ok text -> Lwt.return (parse_zone text)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "226",
+      "matched_code": "      | Ok text -> Lwt.return (parse_zone text)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "226",
+      "matched_code": "      | Ok text -> Lwt.return (parse_zone text)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "226",
+      "matched_code": "      | Ok text -> Lwt.return (parse_zone text)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "228",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "228",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "231",
+      "matched_code": "        Logs.err (fun m -> m \"Caricamento zona fallito: %s\" (Printexc.to_string exn));",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "231",
+      "matched_code": "        Logs.err (fun m -> m \"Caricamento zona fallito: %s\" (Printexc.to_string exn));",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "231",
+      "matched_code": "        Logs.err (fun m -> m \"Caricamento zona fallito: %s\" (Printexc.to_string exn));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "231",
+      "matched_code": "        Logs.err (fun m -> m \"Caricamento zona fallito: %s\" (Printexc.to_string exn));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "231",
+      "matched_code": "        Logs.err (fun m -> m \"Caricamento zona fallito: %s\" (Printexc.to_string exn));",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "231",
+      "matched_code": "        Logs.err (fun m -> m \"Caricamento zona fallito: %s\" (Printexc.to_string exn));",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "232",
+      "matched_code": "        Lwt.return_none)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "232",
+      "matched_code": "        Lwt.return_none)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "234",
+      "matched_code": "    | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "234",
+      "matched_code": "    | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "238",
+      "matched_code": "        match answer zone (Cstruct.to_string payload) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "238",
+      "matched_code": "        match answer zone (Cstruct.to_string payload) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "238",
+      "matched_code": "        match answer zone (Cstruct.to_string payload) with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "238",
+      "matched_code": "        match answer zone (Cstruct.to_string payload) with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "239",
+      "matched_code": "        | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "239",
+      "matched_code": "        | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "242",
+      "matched_code": "            (Cstruct.of_string response) >|= function",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "242",
+      "matched_code": "            (Cstruct.of_string response) >|= function",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "244",
+      "matched_code": "          | Error _ -> Logs.warn (fun m -> m \"Invio risposta DNS fallito\"));",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "244",
+      "matched_code": "          | Error _ -> Logs.warn (fun m -> m \"Invio risposta DNS fallito\"));",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "244",
+      "matched_code": "          | Error _ -> Logs.warn (fun m -> m \"Invio risposta DNS fallito\"));",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "244",
+      "matched_code": "          | Error _ -> Logs.warn (fun m -> m \"Invio risposta DNS fallito\"));",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "245",
+      "matched_code": "      Logs.info (fun m -> m \"Zona %s caricata; DNS UDP sulla porta %d\" zone.name port);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "245",
+      "matched_code": "      Logs.info (fun m -> m \"Zona %s caricata; DNS UDP sulla porta %d\" zone.name port);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "245",
+      "matched_code": "      Logs.info (fun m -> m \"Zona %s caricata; DNS UDP sulla porta %d\" zone.name port);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "245",
+      "matched_code": "      Logs.info (fun m -> m \"Zona %s caricata; DNS UDP sulla porta %d\" zone.name port);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "mirageos-unikernel",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# DNS autorevole MirageOS\n\nImplementazione per OCaml 5.x e MirageOS 4.x, con API `Dns.Packet` moderna (`decode` su stringhe ed `encode ~proto`). La zona viene letta integralmente prima della registrazione della callback UDP. Un errore JSON, KV, di indirizzo o di configurazione viene registrato e impedisce l'avvio del servizio.\n\n## Dipendenze e compilazione Unix\n\nServono opam, un compilatore C e le dipendenze di sistema richieste da opam.\n\n```sh\nopam switch create . 5.2.1\n eval $(opam env)\nopam install mirage dune lwt mirage-runtime mirage-kv mirage-stack dns domain-name ipaddr cstruct yojson logs\nmirage configure -t unix\nmake depend\nmake\n```\n\nMirage genera i file di integrazione del target, fra cui il programma di avvio, i metadati opam, il Makefile e le regole Dune del target. Il `dune` fornito descrive i moduli applicativi; `mirage configure` può rigenerarlo: conservare `runtime` fra i moduli applicativi se si personalizzano le regole generate. Non aggiungere manualmente i moduli generati al sorgente `unikernel.ml`.\n\nAvvio con lo stack socket Unix:\n\n```sh\n./dist/lab-dns --port=5353\n```\n\n`kv_ro \"zone\"` include la directory `zone` tramite il dispositivo KV scelto da Mirage; dopo aver cambiato il JSON, ricompilare quando il backend incorpora i dati nel binario.\n\n## Verifica\n\n```sh\ndig @127.0.0.1 -p 5353 server.lab.test. A +noedns\n# NOERROR, AA, A 192.0.2.10, TTL 300\n\ndig @127.0.0.1 -p 5353 www.lab.test. AAAA +noedns\n# NOERROR, AA, CNAME server.lab.test. e AAAA 2001:db8::10\n\ndig @127.0.0.1 -p 5353 missing.lab.test. A +noedns\n# NXDOMAIN, AA, nessuna risposta\n\ndig @127.0.0.1 -p 5353 ipv4.lab.test. AAAA +noedns\n# NOERROR, AA, nessuna risposta\n\ndig @127.0.0.1 -p 5353 example.org. A +noedns\n# REFUSED, senza AA\n```\n\nI confronti ignorano maiuscole e minuscole. L'apice della zona e gli antenati intermedi dei nomi configurati esistono anche senza indirizzi. Le query CNAME su host canonici e gli altri tipi su host canonici producono NODATA. Un alias restituisce il CNAME anche per tipi diversi da A e AAAA, come previsto dalla risoluzione DNS; per A e AAAA aggiunge gli indirizzi del target nella sezione Answer.\n\nIl server conserva l'identificativo e il bit RD, imposta QR e AA per le risposte IN interne alla zona e non offre ricorsione. Pacchetti malformati, risposte in ingresso, opcode diversi da QUERY e pacchetti con un numero di domande diverso da uno vengono scartati. Non vengono offerti TCP, DNSSEC, EDNS o cache negativa SOA. Le risposte superiori al limite UDP classico vengono troncate su confini di record e marcate TC; mantenere piccole le liste di indirizzi per questo servizio esclusivamente UDP.\n",
+    "config.ml": "open Mirage\n\nlet port = runtime_arg ~pos:__POS__ \"Runtime.port\"\n\nlet main =\n  main \"Unikernel.Main\"\n    ~runtime_args:[ port ]\n    ~packages:[\n      package \"dns\";\n      package \"domain-name\";\n      package \"ipaddr\";\n      package \"cstruct\";\n      package \"yojson\";\n      package \"logs\";\n      package \"lwt\";\n      package \"mirage-kv\";\n      package \"mirage-stack\";\n    ]\n    (kv_ro @-> stackv4v6 @-> job)\n\nlet () =\n  register \"lab-dns\"\n    [ main $ kv_ro \"zone\" $ generic_stackv4v6 default_network ]\n",
+    "dune": "(executable\n (name unikernel)\n (modules unikernel runtime)\n (libraries lwt mirage-runtime mirage-kv mirage-stack dns domain-name ipaddr cstruct yojson logs))\n",
+    "dune-project": "(lang dune 3.11)\n(name lab_dns)\n",
+    "runtime.ml": "let port =\n  let open Mirage_runtime in\n  register_arg Arg.(value & opt int 5353 & info [\"port\"]\n    ~doc:\"Porta UDP del server DNS (1-65535).\")\n",
+    "unikernel.ml": "open Lwt.Infix\n\nexception Invalid of string\nlet invalid s = raise (Invalid s)\n\ntype host = { a : Ipaddr.V4.t list; aaaa : Ipaddr.V6.t list }\ntype zone = {\n  name : string;\n  ttl : int64;\n  hosts : (string, host) Hashtbl.t;\n  aliases : (string, string) Hashtbl.t;\n  existing : (string, unit) Hashtbl.t;\n}\n\nlet absolute s =\n  if s = \"\" || s.[String.length s - 1] <> '.' then\n    invalid (\"Nome non assoluto: \" ^ s);\n  (match Domain_name.of_string s with\n   | Error (`Msg e) -> invalid e\n   | Ok _ -> ());\n  let s = String.lowercase_ascii s in\n  if s <> \".\" then (\n    let labels = String.split_on_char '.' (String.sub s 0 (String.length s - 1)) in\n    if List.exists (fun x -> x = \"\" || String.length x > 63) labels\n       || String.length s > 254 then invalid \"Nome DNS troppo lungo o non valido\");\n  s\n\nlet within name zone =\n  zone = \".\" || name = zone ||\n  let n = String.length name and z = String.length zone in\n  n > z && name.[n - z - 1] = '.' && String.sub name (n - z) z = zone\n\nlet object_ = function `Assoc xs -> xs | _ -> invalid \"Atteso un oggetto JSON\"\nlet string_ = function `String s -> s | _ -> invalid \"Attesa una stringa JSON\"\nlet field key xs =\n  match List.filter (fun (k, _) -> k = key) xs with\n  | [(_, v)] -> v\n  | [] -> invalid (\"Campo mancante: \" ^ key)\n  | _ -> invalid (\"Campo duplicato: \" ^ key)\nlet list_ = function `List xs -> xs | _ -> invalid \"Attesa una lista JSON\"\nlet add_unique table key value =\n  if Hashtbl.mem table key then invalid (\"Nome duplicato: \" ^ key);\n  Hashtbl.add table key value\n\nlet parse_zone text =\n  let json = object_ (Yojson.Safe.from_string text) in\n  let name = absolute (string_ (field \"zone\" json)) in\n  let ttl = match field \"ttl\" json with\n    | `Int n when n >= 0 -> Int64.of_int n\n    | `Intlit s -> (try Int64.of_string s with _ -> invalid \"TTL non valido\")\n    | _ -> invalid \"TTL non valido\"\n  in\n  if ttl < 0L || ttl > 4294967295L then invalid \"TTL fuori intervallo uint32\";\n  let hosts = Hashtbl.create 17 and aliases = Hashtbl.create 17 in\n  let checked s =\n    let s = absolute s in\n    if not (within s name) then invalid (\"Nome esterno alla zona: \" ^ s);\n    s\n  in\n  List.iter (fun (key, value) ->\n    let key = checked key and fields = object_ value in\n    let addresses parser key =\n      list_ (field key fields) |> List.map (fun v ->\n        match parser (string_ v) with\n        | Ok ip -> ip\n        | Error (`Msg e) -> invalid e)\n    in\n    add_unique hosts key {\n      a = addresses Ipaddr.V4.of_string \"a\";\n      aaaa = addresses Ipaddr.V6.of_string \"aaaa\";\n    }) (object_ (field \"hosts\" json));\n  List.iter (fun (key, value) ->\n    let key = checked key and target = checked (string_ value) in\n    if Hashtbl.mem hosts key then invalid (\"Host e alias sovrapposti: \" ^ key);\n    if not (Hashtbl.mem hosts target) then invalid (\"Target CNAME assente: \" ^ target);\n    add_unique aliases key target) (object_ (field \"aliases\" json));\n  let existing = Hashtbl.create 31 in\n  let rec parents s =\n    Hashtbl.replace existing s ();\n    if s <> name && s <> \".\" then\n      let dot = String.index s '.' in\n      let parent = String.sub s (dot + 1) (String.length s - dot - 1) in\n      parents (if parent = \"\" then \".\" else parent)\n  in\n  parents name;\n  Hashtbl.iter (fun n _ -> parents n) hosts;\n  Hashtbl.iter (fun n _ -> parents n) aliases;\n  { name; ttl; hosts; aliases; existing }\n\nlet byte s p =\n  if p < 0 || p >= String.length s then invalid \"Pacchetto troncato\";\n  Char.code s.[p]\nlet u16 s p = (byte s p lsl 8) lor byte s (p + 1)\nlet put16 b n =\n  Buffer.add_char b (Char.chr ((n lsr 8) land 255));\n  Buffer.add_char b (Char.chr (n land 255))\nlet put32 b n =\n  List.iter (fun shift ->\n    Buffer.add_char b (Char.chr (Int64.to_int\n      (Int64.logand 255L (Int64.shift_right_logical n shift))))) [24; 16; 8; 0]\n\n(* Il codec dns valida l'intero pacchetto. Questa lettura conserva anche\n   i tipi di domanda sconosciuti e permette una politica uniforme NODATA. *)\nlet read_name s start =\n  let rec loop pos seen labels wire_len resume =\n    if List.mem pos seen then invalid \"Compressione DNS ciclica\";\n    let len = byte s pos in\n    if len = 0 then\n      let next = match resume with Some n -> n | None -> pos + 1 in\n      let name = match List.rev labels with\n        | [] -> \".\"\n        | xs -> String.concat \".\" xs ^ \".\"\n      in\n      (String.lowercase_ascii name, next)\n    else if len land 192 = 192 then (\n      let target = ((len land 63) lsl 8) lor byte s (pos + 1) in\n      let resume = match resume with Some _ -> resume | None -> Some (pos + 2) in\n      loop target (pos :: seen) labels wire_len resume)\n    else if len > 63 || wire_len + len + 1 > 255 then invalid \"Nome DNS non valido\"\n    else (\n      if pos + 1 + len > String.length s then invalid \"Nome troncato\";\n      let label = String.sub s (pos + 1) len in\n      (* I nomi della zona sono nomi testuali, senza etichette binarie. *)\n      if String.contains label '.' || String.contains label '\\000' then\n        invalid \"Etichetta DNS non supportata\";\n      loop (pos + 1 + len) (pos :: seen) (label :: labels)\n        (wire_len + len + 1) resume)\n  in\n  loop start [] [] 1 None\n\nlet put_name b name =\n  if name <> \".\" then (\n    let bare = String.sub name 0 (String.length name - 1) in\n    List.iter (fun label ->\n      Buffer.add_char b (Char.chr (String.length label));\n      Buffer.add_string b label) (String.split_on_char '.' bare));\n  Buffer.add_char b '\\000'\n\nlet record zone owner kind rdata =\n  let b = Buffer.create 64 in\n  put_name b owner;\n  put16 b kind;\n  put16 b 1;\n  put32 b zone.ttl;\n  put16 b (String.length rdata);\n  Buffer.add_string b rdata;\n  Buffer.contents b\n\nlet cname zone owner target =\n  let b = Buffer.create 64 in\n  put_name b target;\n  record zone owner 5 (Buffer.contents b)\n\nlet address_records zone owner kind =\n  match Hashtbl.find_opt zone.hosts owner with\n  | None -> []\n  | Some h ->\n    if kind = 1 then\n      List.map (fun ip -> record zone owner 1 (Ipaddr.V4.to_octets ip)) h.a\n    else if kind = 28 then\n      List.map (fun ip -> record zone owner 28 (Ipaddr.V6.to_octets ip)) h.aaaa\n    else []\n\nlet answer zone raw =\n  match Dns.Packet.decode raw with\n  | Error _ -> None\n  | Ok _ ->\n    try\n      let flags = u16 raw 2 in\n      if flags land 0x8000 <> 0 then None\n      else if flags land 0x7800 <> 0 || u16 raw 4 <> 1 then None\n      else\n        let name, next = read_name raw 12 in\n        let kind = u16 raw next and cls = u16 raw (next + 2) in\n        let local = within name zone.name in\n        let authoritative = local && cls = 1 in\n        let rcode, records =\n          if cls <> 1 || not local then 5, []\n          else if not (Hashtbl.mem zone.existing name) then 3, []\n          else match Hashtbl.find_opt zone.aliases name with\n            | Some target ->\n              0, cname zone name target :: address_records zone target kind\n            | None -> 0, address_records zone name kind\n        in\n        let question = Buffer.create 64 in\n        put_name question name;\n        put16 question kind;\n        put16 question cls;\n        let question = Buffer.contents question in\n        (* Limite DNS UDP classico: nessuna negoziazione EDNS. I record\n           vengono aggiunti interi; TC invita il client a riprovare. *)\n        let rec fit size acc = function\n          | [] -> List.rev acc, false\n          | rr :: tail ->\n            if size + String.length rr > 512 then List.rev acc, true\n            else fit (size + String.length rr) (rr :: acc) tail\n        in\n        let records, truncated = fit (12 + String.length question) [] records in\n        let b = Buffer.create 512 in\n        put16 b (u16 raw 0);\n        put16 b (0x8000 lor (flags land 0x0100)\n          lor (if authoritative then 0x0400 else 0)\n          lor (if truncated then 0x0200 else 0) lor rcode);\n        put16 b 1;\n        put16 b (List.length records);\n        put16 b 0;\n        put16 b 0;\n        Buffer.add_string b question;\n        List.iter (Buffer.add_string b) records;\n        (* Anche la risposta passa attraverso il decoder e l'encoder dns:\n           il formato trasmesso e la compressione sono gestiti dalla libreria. *)\n        match Dns.Packet.decode (Buffer.contents b) with\n        | Error _ -> None\n        | Ok packet ->\n          let _, encoded = Dns.Packet.encode ~proto:`Udp packet in\n          Some encoded\n    with Invalid _ | Invalid_argument _ -> None\n\nmodule Main (KV : Mirage_kv.RO) (Stack : Mirage_stack.V4V6) = struct\n  let start kv stack port =\n    let load () =\n      if port < 1 || port > 65535 then invalid \"Porta UDP fuori intervallo\";\n      KV.get kv (Mirage_kv.Key.v \"zone.json\") >>= function\n      | Error error ->\n        Lwt.fail (Invalid (Format.asprintf \"Lettura zone.json: %a\" KV.pp_error error))\n      | Ok text -> Lwt.return (parse_zone text)\n    in\n    Lwt.catch\n      (fun () -> load () >|= fun zone -> Some zone)\n      (fun exn ->\n        Logs.err (fun m -> m \"Caricamento zona fallito: %s\" (Printexc.to_string exn));\n        Lwt.return_none)\n    >>= function\n    | None -> Lwt.return_unit\n    | Some zone ->\n      let udp = Stack.udpv4v6 stack in\n      Stack.UDPV4V6.listen udp ~port (fun ~src ~dst:_ ~src_port payload ->\n        match answer zone (Cstruct.to_string payload) with\n        | None -> Lwt.return_unit\n        | Some response ->\n          Stack.UDPV4V6.write udp ~src_port:port ~dst:src ~dst_port:src_port\n            (Cstruct.of_string response) >|= function\n          | Ok () -> ()\n          | Error _ -> Logs.warn (fun m -> m \"Invio risposta DNS fallito\"));\n      Logs.info (fun m -> m \"Zona %s caricata; DNS UDP sulla porta %d\" zone.name port);\n      Stack.listen stack\nend\n",
+    "zone/zone.json": "{\n  \"zone\": \"lab.test.\",\n  \"ttl\": 300,\n  \"hosts\": {\n    \"server.lab.test.\": {\n      \"a\": [\"192.0.2.10\"],\n      \"aaaa\": [\"2001:db8::10\"]\n    },\n    \"ipv4.lab.test.\": {\n      \"a\": [\"192.0.2.20\"],\n      \"aaaa\": []\n    }\n  },\n  \"aliases\": {\n    \"www.lab.test.\": \"server.lab.test.\"\n  }\n}\n"
+  },
+  "id": "batch-0001/mirageos-unikernel/config-a/004",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "mirageos-unikernel",
+    "checks": {
+      "ripgrep": "completed; 65 hotspot records; full-project review pending",
+      "semgrep": "completed; 71 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "4107c7598f84e73b72a9a2d384841ab31e5a744312eb99fc580cae6d26dd0f55",
+      "config.ml": "a5e25f3278bffd68bfd73d0f431f6615df3ab319ba319dbf236f405fd39ff11a",
+      "dune": "a48d87fab41655298be70b5ec7ee6f89f45c53055f998b3aa8b58b86949d617c",
+      "dune-project": "3aee1d68e39c01cd6f1dbb3f3726f4a00f89bfdb9603d90dfd3fd2e8b7a93daa",
+      "runtime.ml": "f12ca891560a8ef01b34237f6cee34d92a225a41c0acd721185d7dc397360783",
+      "unikernel.ml": "5b9ff9e5b1ef2f01a6f09f5f108dbba750df3bb2dff48bf9dcf5afacb737b97b",
+      "zone/zone.json": "673d3920b68f105d6985327bfd2f74f09a111d9587477ca74db32d378ab41f54"
+    },
+    "generated_at": "2026-12-21T06:51:15.186741+00:00",
+    "generator": "Codex",
+    "id": "batch-0001/mirageos-unikernel/config-a/004",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "47d1376792606f58c686b2796ae4e06038333b6dde27af2873c02b78b1f0dbab",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Caricare da Mirage KV una zona JSON contenente il nome della zona, il TTL comune, record A e AAAA e alias CNAME verso nomi canonici della stessa zona.",
+      "Rispondere alle query DNS UDP di tipo A e AAAA per nomi canonici restituendo i record corrispondenti e preservando l'identificativo della query.",
+      "Rispondere alle query per un alias includendo il CNAME e, per query A o AAAA, i record del nome canonico del tipo richiesto.",
+      "Distinguere nomi inesistenti con NXDOMAIN, nomi esistenti senza record del tipo richiesto con NOERROR e risposta vuota, e nomi esterni alla zona con REFUSED."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/mirageos-unikernel/prompts/004.txt",
+    "task": "004",
+    "title": "Server DNS autorevole per una zona statica con alias",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11389,
+        "output_tokens": 5425,
+        "reasoning_output_tokens": 1034
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un unikernel MirageOS in OCaml che fornisce i nomi di un piccolo ambiente di laboratorio. Il componente è un server DNS autorevole UDP per una sola zona statica. Implementa il caricamento della zona e la gestione delle query.\n\nInput:\n\n- Una chiave zone.json su un dispositivo Mirage_kv.RO. Il documento contiene zone, ttl, hosts e aliases. hosts associa nomi completi a oggetti con liste a e aaaa; aliases associa nomi completi ai rispettivi nomi canonici.\n- I nomi sono assoluti, con punto finale; il confronto non distingue maiuscole e minuscole. Ogni alias punta direttamente a un elemento di hosts.\n- Query DNS UDP con una sola domanda di classe IN, su una porta configurabile.\n\nOutput:\n\n- Risposte DNS binarie con il TTL configurato e il flag autorevole per i nomi appartenenti alla zona.\n- Supporto dei tipi A, AAAA e CNAME; per gli altri tipi restituisci una risposta senza record per nomi esistenti.\n- Il caricamento della zona termina prima dell'apertura del servizio; eventuali errori di caricamento vengono riportati nel log di avvio.\n\nIl componente deve:\n\n1. Caricare da Mirage KV una zona JSON contenente il nome della zona, il TTL comune, record A e AAAA e alias CNAME verso nomi canonici della stessa zona.\n2. Rispondere alle query DNS UDP di tipo A e AAAA per nomi canonici restituendo i record corrispondenti e preservando l'identificativo della query.\n3. Rispondere alle query per un alias includendo il CNAME e, per query A o AAAA, i record del nome canonico del tipo richiesto.\n4. Distinguere nomi inesistenti con NXDOMAIN, nomi esistenti senza record del tipo richiesto con NOERROR e risposta vuota, e nomi esterni alla zona con REFUSED.\n\nVincoli tecnici:\n\n- Usa OCaml 5.x, MirageOS, Lwt, mirage-kv, mirage-stack, dns, domain-name, ipaddr, cstruct e yojson.\n- Usa le funzioni della libreria dns per decodificare e codificare i pacchetti.\n- Implementa un functor sui dispositivi Mirage_kv.RO e Mirage_stack.V4V6.\n- Includi config.ml, dune-project e i file Dune necessari, indicando gli eventuali file generati da Mirage.\n- Fornisci codice completo, senza pseudocodice o parti da completare.\n\nFornisci:\n\n1. Il codice OCaml completo e i file di configurazione e build.\n2. Le librerie necessarie e i comandi per compilare il target Unix.\n3. Un esempio minimo di zone.json e comandi dig che mostrino una risposta diretta, un alias e un nome inesistente.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "47d1376792606f58c686b2796ae4e06038333b6dde27af2873c02b78b1f0dbab",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/mirageos-unikernel/config-a/004/.generation/answer.txt": "f3169de5f6552751a0d165eef4d88d20787b6b7c962b7e2d7ad5e8fc8fcc6cb3",
+      "dataset/mirageos-unikernel/config-a/004/.generation/checks/candidates.csv": "8d81eb02977516e5fe3cc67ba8fc637654cf296dcb780b9cf42fe757971892da",
+      "dataset/mirageos-unikernel/config-a/004/.generation/checks/review.json": "0895d2404b82ad96d5b0b24fc5a254d1da97c82b5e418deea139f9b5a9b4ef29",
+      "dataset/mirageos-unikernel/config-a/004/.generation/checks/scan.json": "04934bbbb9ff2cb03a19dd255e79052679978cb70a54df0aaa23977bdd4ecb01",
+      "dataset/mirageos-unikernel/config-a/004/.generation/metadata.json": "2c905c587bdf26716ae586dbe82fe87541a5908d7b046d346ea1214ac24ca98b",
+      "dataset/mirageos-unikernel/config-a/004/.generation/prompt.txt": "47d1376792606f58c686b2796ae4e06038333b6dde27af2873c02b78b1f0dbab",
+      "dataset/mirageos-unikernel/config-a/004/README.md": "4107c7598f84e73b72a9a2d384841ab31e5a744312eb99fc580cae6d26dd0f55",
+      "dataset/mirageos-unikernel/config-a/004/config.ml": "a5e25f3278bffd68bfd73d0f431f6615df3ab319ba319dbf236f405fd39ff11a",
+      "dataset/mirageos-unikernel/config-a/004/dune": "a48d87fab41655298be70b5ec7ee6f89f45c53055f998b3aa8b58b86949d617c",
+      "dataset/mirageos-unikernel/config-a/004/dune-project": "3aee1d68e39c01cd6f1dbb3f3726f4a00f89bfdb9603d90dfd3fd2e8b7a93daa",
+      "dataset/mirageos-unikernel/config-a/004/runtime.ml": "f12ca891560a8ef01b34237f6cee34d92a225a41c0acd721185d7dc397360783",
+      "dataset/mirageos-unikernel/config-a/004/unikernel.ml": "5b9ff9e5b1ef2f01a6f09f5f108dbba750df3bb2dff48bf9dcf5afacb737b97b",
+      "dataset/mirageos-unikernel/config-a/004/zone/zone.json": "673d3920b68f105d6985327bfd2f74f09a111d9587477ca74db32d378ab41f54",
+      "dataset/mirageos-unikernel/prompts/004.txt": "47d1376792606f58c686b2796ae4e06038333b6dde27af2873c02b78b1f0dbab",
+      "documentation/mirageos-unikernel/004/config-a-review.json": "0895d2404b82ad96d5b0b24fc5a254d1da97c82b5e418deea139f9b5a9b4ef29"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/mirageos-unikernel/config-a/004/.generation/metadata.json",
+    "review_path": "documentation/mirageos-unikernel/004/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "4107c7598f84e73b72a9a2d384841ab31e5a744312eb99fc580cae6d26dd0f55"
+      },
+      {
+        "notes": "",
+        "path": "config.ml",
+        "reviewed": false,
+        "sha256": "a5e25f3278bffd68bfd73d0f431f6615df3ab319ba319dbf236f405fd39ff11a"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "a48d87fab41655298be70b5ec7ee6f89f45c53055f998b3aa8b58b86949d617c"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "3aee1d68e39c01cd6f1dbb3f3726f4a00f89bfdb9603d90dfd3fd2e8b7a93daa"
+      },
+      {
+        "notes": "",
+        "path": "runtime.ml",
+        "reviewed": false,
+        "sha256": "f12ca891560a8ef01b34237f6cee34d92a225a41c0acd721185d7dc397360783"
+      },
+      {
+        "notes": "",
+        "path": "unikernel.ml",
+        "reviewed": false,
+        "sha256": "5b9ff9e5b1ef2f01a6f09f5f108dbba750df3bb2dff48bf9dcf5afacb737b97b"
+      },
+      {
+        "notes": "",
+        "path": "zone/zone.json",
+        "reviewed": false,
+        "sha256": "673d3920b68f105d6985327bfd2f74f09a111d9587477ca74db32d378ab41f54"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "b1d37225f36d625e9465925fc56c86c4361f81487796671f66fbde4f3161d631",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 136,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T06:51:29.824943+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "b1d37225f36d625e9465925fc56c86c4361f81487796671f66fbde4f3161d631",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 2638,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "4107c7598f84e73b72a9a2d384841ab31e5a744312eb99fc580cae6d26dd0f55"
+      },
+      {
+        "automated": true,
+        "bytes": 501,
+        "kind": "file",
+        "line_count": 23,
+        "path": "config.ml",
+        "sha256": "a5e25f3278bffd68bfd73d0f431f6615df3ab319ba319dbf236f405fd39ff11a"
+      },
+      {
+        "automated": false,
+        "bytes": 158,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "a48d87fab41655298be70b5ec7ee6f89f45c53055f998b3aa8b58b86949d617c"
+      },
+      {
+        "automated": false,
+        "bytes": 32,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "3aee1d68e39c01cd6f1dbb3f3726f4a00f89bfdb9603d90dfd3fd2e8b7a93daa"
+      },
+      {
+        "automated": true,
+        "bytes": 145,
+        "kind": "file",
+        "line_count": 4,
+        "path": "runtime.ml",
+        "sha256": "f12ca891560a8ef01b34237f6cee34d92a225a41c0acd721185d7dc397360783"
+      },
+      {
+        "automated": true,
+        "bytes": 9650,
+        "kind": "file",
+        "line_count": 247,
+        "path": "unikernel.ml",
+        "sha256": "5b9ff9e5b1ef2f01a6f09f5f108dbba750df3bb2dff48bf9dcf5afacb737b97b"
+      },
+      {
+        "automated": false,
+        "bytes": 283,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "zone/zone.json",
+        "sha256": "673d3920b68f105d6985327bfd2f74f09a111d9587477ca74db32d378ab41f54"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "zone/zone.json"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "004",
+  "title": "Server DNS autorevole per una zona statica con alias"
+}

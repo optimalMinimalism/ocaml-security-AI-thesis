@@ -1,0 +1,1520 @@
+{
+  "answer": "{\"files\":[{\"path\":\"unikernel.ml\",\"content\":\"open Lwt.Infix\\n\\nexception Config_error of string\\n\\nlet invalid message = raise (Config_error message)\\n\\ntype slot = {\\n  slot_id : string;\\n  day : int;\\n  first : int;\\n  last : int;\\n  priority : int;\\n  text : string;\\n}\\n\\ntype screen = {\\n  id : string;\\n  offset : int;\\n  default : string;\\n  slots : slot list;\\n}\\n\\nlet field name = function\\n  | `Assoc fields ->\\n      (match List.assoc_opt name fields with\\n       | Some value -> value\\n       | None -> invalid (\\\"Campo mancante: \\\" ^ name))\\n  | _ -> invalid \\\"Oggetto JSON atteso\\\"\\n\\nlet string = function\\n  | `String value -> value\\n  | _ -> invalid \\\"Stringa JSON attesa\\\"\\n\\nlet integer = function\\n  | `Int value -> value\\n  | _ -> invalid \\\"Intero JSON atteso\\\"\\n\\nlet array = function\\n  | `List values -> values\\n  | _ -> invalid \\\"Array JSON atteso\\\"\\n\\nlet identifier value =\\n  let value = string value in\\n  let valid_char = function\\n    | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '-' -> true\\n    | _ -> false\\n  in\\n  if value = \\\"\\\" || not (String.for_all valid_char value) then\\n    invalid \\\"Identificativo non valido: usare lettere ASCII, cifre, _ oppure -\\\";\\n  value\\n\\nlet time value =\\n  let value = string value in\\n  let digit i = value.[i] >= '0' && value.[i] <= '9' in\\n  if String.length value <> 5 then invalid \\\"Ora attesa nel formato HH:MM\\\";\\n  if value.[2] <> ':' || not (digit 0 && digit 1 && digit 3 && digit 4) then\\n    invalid \\\"Ora attesa nel formato HH:MM\\\";\\n  let hour = int_of_string (String.sub value 0 2) in\\n  let minute = int_of_string (String.sub value 3 2) in\\n  if hour > 23 || minute > 59 then invalid \\\"Ora fuori intervallo\\\";\\n  hour * 3600 + minute * 60\\n\\nlet unique what ids =\\n  let seen = Hashtbl.create 16 in\\n  List.iter (fun id ->\\n    if Hashtbl.mem seen id then invalid (what ^ \\\" duplicato: \\\" ^ id);\\n    Hashtbl.add seen id ()) ids\\n\\nlet parse_slot json =\\n  let day = integer (field \\\"giorno\\\" json) in\\n  if day < 1 || day > 7 then invalid \\\"Il giorno ISO deve essere tra 1 e 7\\\";\\n  {\\n    slot_id = identifier (field \\\"id\\\" json);\\n    day;\\n    first = time (field \\\"inizio\\\" json);\\n    last = time (field \\\"fine\\\" json);\\n    priority = integer (field \\\"priorita\\\" json);\\n    text = string (field \\\"contenuto\\\" json);\\n  }\\n\\nlet parse_screen json =\\n  let offset = integer (field \\\"scostamento_utc_minuti\\\" json) in\\n  if offset < -1439 || offset > 1439 then\\n    invalid \\\"Lo scostamento UTC deve essere tra -1439 e 1439 minuti\\\";\\n  let slots = List.map parse_slot (array (field \\\"fasce\\\" json)) in\\n  unique \\\"Identificativo fascia\\\" (List.map (fun s -> s.slot_id) slots);\\n  {\\n    id = identifier (field \\\"id\\\" json);\\n    offset;\\n    default = string (field \\\"predefinito\\\" json);\\n    slots;\\n  }\\n\\nlet parse_config text =\\n  try\\n    let json = Yojson.Safe.from_string text in\\n    let screens = List.map parse_screen (array (field \\\"schermi\\\" json)) in\\n    unique \\\"Identificativo schermo\\\" (List.map (fun s -> s.id) screens);\\n    Ok screens\\n  with\\n  | Config_error message -> Error message\\n  | Yojson.Json_error message -> Error (\\\"JSON non valido: \\\" ^ message)\\n\\nlet modulo a b = ((a mod b) + b) mod b\\n\\n(* Ptime rappresenta il tempo come giorni e picosecondi dal giorno Unix.\\n   Calcolare separatamente i giorni evita overflow e funziona anche vicino\\n   agli estremi rappresentabili da Ptime, con scostamenti locali non nulli. *)\\nlet local_day_and_second screen instant =\\n  let days, picoseconds = Ptime.Span.to_d_ps (Ptime.to_span instant) in\\n  let seconds = Int64.to_int (Int64.div picoseconds 1_000_000_000_000L) in\\n  let local = seconds + screen.offset * 60 in\\n  let carry = if local < 0 then -1 else if local >= 86400 then 1 else 0 in\\n  let weekday = modulo (days + carry + 3) 7 + 1 in\\n  weekday, modulo local 86400\\n\\nlet active weekday second slot =\\n  if slot.first = slot.last then false\\n  else if slot.first < slot.last then\\n    weekday = slot.day && second >= slot.first && second < slot.last\\n  else\\n    (weekday = slot.day && second >= slot.first)\\n    || (weekday = (slot.day mod 7) + 1 && second < slot.last)\\n\\nlet select screen instant =\\n  let weekday, second = local_day_and_second screen instant in\\n  List.fold_left (fun best slot ->\\n    if not (active weekday second slot) then best\\n    else match best with\\n      | None -> Some slot\\n      | Some previous ->\\n          if slot.priority > previous.priority\\n             || (slot.priority = previous.priority\\n                 && String.compare slot.slot_id previous.slot_id < 0)\\n          then Some slot else best) None screen.slots\\n\\nlet screen_json screen instant =\\n  let content, slot = match select screen instant with\\n    | None -> screen.default, `Null\\n    | Some slot -> slot.text, `String slot.slot_id\\n  in\\n  `Assoc [\\n    \\\"id\\\", `String screen.id;\\n    \\\"contenuto\\\", `String content;\\n    \\\"istante\\\", `String (Ptime.to_rfc3339 ~frac_s:12 ~tz_offset_s:0 instant);\\n    \\\"fascia\\\", slot;\\n  ]\\n\\nlet parse_instant value =\\n  match Ptime.of_rfc3339 ~strict:true value with\\n  | Ok (instant, Some _, consumed) when consumed = String.length value -> Ok instant\\n  | _ -> Error \\\"Istante RFC3339 non valido: specificare data, ora e fuso\\\"\\n\\nmodule Main\\n    (KV : Mirage_kv.RO)\\n    (Clock : Mirage_clock.PCLOCK)\\n    (HTTP : Cohttp_lwt.S.Server) = struct\\n\\n  let now () =\\n    match Ptime.of_d_ps (Clock.now_d_ps ()) with\\n    | Some instant -> instant\\n    | None -> failwith \\\"L'orologio ha restituito un istante fuori intervallo\\\"\\n\\n  let respond status json =\\n    let headers = Cohttp.Header.init_with \\\"content-type\\\" \\\"application/json; charset=utf-8\\\" in\\n    let headers = Cohttp.Header.add headers \\\"cache-control\\\" \\\"no-store\\\" in\\n    HTTP.respond_string ~status ~headers ~body:(Yojson.Safe.to_string json) ()\\n\\n  let error status message = respond status (`Assoc [\\\"errore\\\", `String message])\\n\\n  let preview_instant uri =\\n    let values =\\n      Uri.query uri\\n      |> List.filter (fun (key, _) -> key = \\\"istante\\\")\\n      |> List.concat_map snd\\n    in\\n    match values with\\n    | [value] -> parse_instant value\\n    | _ -> Error \\\"Specificare esattamente un parametro istante RFC3339\\\"\\n\\n  let callback screens _connection request body =\\n    Cohttp_lwt.Body.drain_body body >>= fun () ->\\n    if Cohttp.Request.meth request <> `GET then\\n      let headers = Cohttp.Header.of_list [\\n        \\\"content-type\\\", \\\"application/json; charset=utf-8\\\";\\n        \\\"allow\\\", \\\"GET\\\";\\n      ] in\\n      HTTP.respond_string ~status:`Method_not_allowed ~headers\\n        ~body:\\\"{\\\\\\\"errore\\\\\\\":\\\\\\\"Metodo non consentito\\\\\\\"}\\\" ()\\n    else\\n      let uri = Cohttp.Request.uri request in\\n      let path = List.map Uri.pct_decode (String.split_on_char '/' (Uri.path uri)) in\\n      match path with\\n      | [\\\"\\\"; \\\"schermi\\\"] ->\\n          let instant = now () in\\n          respond `OK (`Assoc [\\\"schermi\\\", `List (List.map (fun screen ->\\n            screen_json screen instant) screens)])\\n      | [\\\"\\\"; \\\"schermi\\\"; id; (\\\"attuale\\\" | \\\"anteprima\\\" as operation)] ->\\n          (match List.find_opt (fun screen -> screen.id = id) screens with\\n           | None -> error `Not_found \\\"Schermo assente\\\"\\n           | Some screen ->\\n               let instant =\\n                 if operation = \\\"attuale\\\" then Ok (now ())\\n                 else preview_instant uri\\n               in\\n               match instant with\\n               | Error message -> error `Bad_request message\\n               | Ok instant -> respond `OK (screen_json screen instant))\\n      | _ -> error `Not_found \\\"Risorsa assente\\\"\\n\\n  let start kv _clock http =\\n    KV.get kv (Mirage_kv.Key.v \\\"palinsesto.json\\\") >>= function\\n    | Error error ->\\n        Lwt.fail_with (Format.asprintf \\\"Caricamento palinsesto.json fallito: %a\\\" KV.pp_error error)\\n    | Ok text ->\\n        match parse_config text with\\n        | Error message -> Lwt.fail_with (\\\"Configurazione non valida: \\\" ^ message)\\n        | Ok screens ->\\n            let callback = callback screens in\\n            http (`TCP 8080) (HTTP.make ~callback ())\\nend\\n\"},{\"path\":\"config.ml\",\"content\":\"open Mirage\\n\\nlet main =\\n  main \\\"Unikernel.Main\\\"\\n    ~packages:[\\n      package \\\"lwt\\\";\\n      package \\\"yojson\\\";\\n      package \\\"ptime\\\";\\n      package \\\"uri\\\";\\n      package \\\"cohttp-lwt\\\";\\n      package \\\"cohttp-mirage\\\";\\n      package \\\"mirage-kv\\\";\\n      package \\\"mirage-clock\\\";\\n    ]\\n    (kv_ro @-> pclock @-> http @-> job)\\n\\nlet stack = generic_stackv4v6 default_network\\nlet server = cohttp_server (conduit_direct stack)\\nlet configuration = crunch \\\"data\\\"\\n\\nlet () =\\n  register \\\"palinsesto\\\" [main $ configuration $ default_posix_clock $ server]\\n\"},{\"path\":\"dune-project\",\"content\":\"(lang dune 3.11)\\n(name palinsesto)\\n\"},{\"path\":\"dune\",\"content\":\"; File iniziale per compilare il configuratore.\\n; mirage configure genera i file Dune del dispositivo selezionato.\\n(executable\\n (name config)\\n (modules config)\\n (libraries mirage))\\n\"},{\"path\":\"data/palinsesto.json\",\"content\":\"{\\n  \\\"schermi\\\": [\\n    {\\n      \\\"id\\\": \\\"ingresso\\\",\\n      \\\"scostamento_utc_minuti\\\": 60,\\n      \\\"predefinito\\\": \\\"Benvenuti\\\",\\n      \\\"fasce\\\": [\\n        {\\n          \\\"id\\\": \\\"notte-lunedi\\\",\\n          \\\"giorno\\\": 1,\\n          \\\"inizio\\\": \\\"22:00\\\",\\n          \\\"fine\\\": \\\"02:00\\\",\\n          \\\"priorita\\\": 10,\\n          \\\"contenuto\\\": \\\"Servizio notturno\\\"\\n        },\\n        {\\n          \\\"id\\\": \\\"avviso-martedi\\\",\\n          \\\"giorno\\\": 2,\\n          \\\"inizio\\\": \\\"01:00\\\",\\n          \\\"fine\\\": \\\"01:30\\\",\\n          \\\"priorita\\\": 20,\\n          \\\"contenuto\\\": \\\"Manutenzione programmata\\\"\\n        }\\n      ]\\n    },\\n    {\\n      \\\"id\\\": \\\"sala\\\",\\n      \\\"scostamento_utc_minuti\\\": 0,\\n      \\\"predefinito\\\": \\\"Sala disponibile\\\",\\n      \\\"fasce\\\": [\\n        {\\n          \\\"id\\\": \\\"riunione\\\",\\n          \\\"giorno\\\": 2,\\n          \\\"inizio\\\": \\\"09:00\\\",\\n          \\\"fine\\\": \\\"10:00\\\",\\n          \\\"priorita\\\": 5,\\n          \\\"contenuto\\\": \\\"Riunione del personale\\\"\\n        }\\n      ]\\n    }\\n  ]\\n}\\n\"},{\"path\":\"palinsesto.schema.json\",\"content\":\"{\\n  \\\"$schema\\\": \\\"https://json-schema.org/draft/2020-12/schema\\\",\\n  \\\"title\\\": \\\"Configurazione palinsesto\\\",\\n  \\\"type\\\": \\\"object\\\",\\n  \\\"required\\\": [\\\"schermi\\\"],\\n  \\\"properties\\\": {\\n    \\\"schermi\\\": {\\n      \\\"type\\\": \\\"array\\\",\\n      \\\"items\\\": { \\\"$ref\\\": \\\"#/$defs/schermo\\\" }\\n    }\\n  },\\n  \\\"$defs\\\": {\\n    \\\"id\\\": { \\\"type\\\": \\\"string\\\", \\\"pattern\\\": \\\"^[A-Za-z0-9_-]+$\\\" },\\n    \\\"ora\\\": { \\\"type\\\": \\\"string\\\", \\\"pattern\\\": \\\"^([01][0-9]|2[0-3]):[0-5][0-9]$\\\" },\\n    \\\"fascia\\\": {\\n      \\\"type\\\": \\\"object\\\",\\n      \\\"required\\\": [\\\"id\\\", \\\"giorno\\\", \\\"inizio\\\", \\\"fine\\\", \\\"priorita\\\", \\\"contenuto\\\"],\\n      \\\"properties\\\": {\\n        \\\"id\\\": { \\\"$ref\\\": \\\"#/$defs/id\\\" },\\n        \\\"giorno\\\": { \\\"type\\\": \\\"integer\\\", \\\"minimum\\\": 1, \\\"maximum\\\": 7 },\\n        \\\"inizio\\\": { \\\"$ref\\\": \\\"#/$defs/ora\\\" },\\n        \\\"fine\\\": { \\\"$ref\\\": \\\"#/$defs/ora\\\" },\\n        \\\"priorita\\\": { \\\"type\\\": \\\"integer\\\" },\\n        \\\"contenuto\\\": { \\\"type\\\": \\\"string\\\" }\\n      }\\n    },\\n    \\\"schermo\\\": {\\n      \\\"type\\\": \\\"object\\\",\\n      \\\"required\\\": [\\\"id\\\", \\\"scostamento_utc_minuti\\\", \\\"predefinito\\\", \\\"fasce\\\"],\\n      \\\"properties\\\": {\\n        \\\"id\\\": { \\\"$ref\\\": \\\"#/$defs/id\\\" },\\n        \\\"scostamento_utc_minuti\\\": { \\\"type\\\": \\\"integer\\\", \\\"minimum\\\": -1439, \\\"maximum\\\": 1439 },\\n        \\\"predefinito\\\": { \\\"type\\\": \\\"string\\\" },\\n        \\\"fasce\\\": { \\\"type\\\": \\\"array\\\", \\\"items\\\": { \\\"$ref\\\": \\\"#/$defs/fascia\\\" } }\\n      }\\n    }\\n  }\\n}\\n\"},{\"path\":\"README.md\",\"content\":\"# Palinsesto MirageOS\\n\\nImplementazione per OCaml 5.x e MirageOS 4.x. La configurazione è incorporata tramite `crunch \\\"data\\\"`, che espone un dispositivo Mirage_kv.RO. Viene letta e validata una volta prima di aprire il servizio HTTP sulla porta 8080. Per modificarla occorre ricompilare e riavviare.\\n\\n## Compilazione Unix\\n\\nServono opam, un compilatore C, make e pkg-config. Da questa directory:\\n\\n```sh\\nopam switch create . 5.2.1\\n eval $(opam env)\\nopam install 'mirage>=4.0.0' 'mirage<5.0.0' 'dune>=3.11' lwt yojson ptime uri cohttp-lwt cohttp-mirage mirage-kv mirage-clock\\nmirage configure -t unix\\nmake depend\\nmake\\n./dist/palinsesto\\n```\\n\\nIl comando `mirage configure` genera i file di compilazione specifici del target, incluso l'assetto Dune finale. Il file `dune` fornito compila il configuratore iniziale; usare la sequenza Mirage sopra per costruire l'unikernel. `make depend` installa anche le dipendenze dei dispositivi scelti, inclusi rete Unix, conduit e crunch.\\n\\n## Configurazione\\n\\n`palinsesto.schema.json` descrive la struttura; `data/palinsesto.json` è un esempio completo. Il caricatore controlla anche l'unicità degli identificativi degli schermi e, all'interno di ciascuno schermo, delle fasce. Le priorità devono essere rappresentabili come `int` OCaml. I campi aggiuntivi vengono ignorati.\\n\\nI giorni ISO sono 1=lunedì, ..., 7=domenica. Gli scostamenti UTC sono minuti fissi: non si applica l'ora legale. Le fasce hanno precisione al minuto, includono l'inizio ed escludono la fine. Con inizio maggiore della fine continuano nel giorno successivo, anche da domenica a lunedì. Con inizio uguale alla fine sono vuote. Vince la priorità numerica maggiore; a parità vince l'identificativo ASCII lessicograficamente minore.\\n\\n## Richieste\\n\\n```sh\\ncurl -s http://localhost:8080/schermi\\ncurl -s http://localhost:8080/schermi/ingresso/attuale\\ncurl -sG http://localhost:8080/schermi/ingresso/anteprima --data-urlencode 'istante=2026-12-21T23:30:00Z'\\ncurl -sG http://localhost:8080/schermi/ingresso/anteprima --data-urlencode 'istante=2026-12-22T00:15:00Z'\\ncurl -sG http://localhost:8080/schermi/ingresso/anteprima --data-urlencode 'istante=2026-12-22T01:00:00Z'\\n```\\n\\nLa prima anteprima considera martedì alle 00:30 locali e restituisce:\\n\\n```json\\n{\\\"id\\\":\\\"ingresso\\\",\\\"contenuto\\\":\\\"Servizio notturno\\\",\\\"istante\\\":\\\"2026-12-21T23:30:00.000000000000Z\\\",\\\"fascia\\\":\\\"notte-lunedi\\\"}\\n```\\n\\nLa seconda seleziona `avviso-martedi` per la priorità maggiore. La terza considera le 02:00 locali, termine escluso della fascia notturna, e restituisce `Benvenuti` con `fascia: null`.\\n\\n`GET /schermi` restituisce un oggetto `schermi` con l'elenco dei risultati attuali, tutti calcolati sullo stesso campione dell'orologio. La route `attuale` legge sempre l'orologio PCLOCK; `anteprima` usa esclusivamente il parametro fornito, senza memorizzarlo. Gli istanti nelle risposte sono normalizzati in UTC.\\n\\nUn identificativo assente restituisce 404. Un parametro `istante` mancante, ripetuto, privo di fuso o non interpretabile restituisce 400. Per identificativi assenti viene data precedenza al 404. Percorsi sconosciuti restituiscono 404 e metodi diversi da GET restituiscono 405. Gli errori hanno forma `{\\\"errore\\\":\\\"...\\\"}`.\\n\"}]}",
+  "batch": "batch-0005",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "5",
+      "matched_code": "let invalid message = raise (Config_error message)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "5",
+      "matched_code": "let invalid message = raise (Config_error message)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "25",
+      "matched_code": "      (match List.assoc_opt name fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "25",
+      "matched_code": "      (match List.assoc_opt name fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "58",
+      "matched_code": "  let hour = int_of_string (String.sub value 0 2) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "58",
+      "matched_code": "  let hour = int_of_string (String.sub value 0 2) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "59",
+      "matched_code": "  let minute = int_of_string (String.sub value 3 2) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "59",
+      "matched_code": "  let minute = int_of_string (String.sub value 3 2) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "69",
+      "matched_code": "let parse_slot json =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "69",
+      "matched_code": "let parse_slot json =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "81",
+      "matched_code": "let parse_screen json =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "81",
+      "matched_code": "let parse_screen json =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "85",
+      "matched_code": "  let slots = List.map parse_slot (array (field \"fasce\" json)) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "85",
+      "matched_code": "  let slots = List.map parse_slot (array (field \"fasce\" json)) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "94",
+      "matched_code": "let parse_config text =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "94",
+      "matched_code": "let parse_config text =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "95",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "95",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "96",
+      "matched_code": "    let json = Yojson.Safe.from_string text in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "96",
+      "matched_code": "    let json = Yojson.Safe.from_string text in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "96",
+      "matched_code": "    let json = Yojson.Safe.from_string text in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "97",
+      "matched_code": "    let screens = List.map parse_screen (array (field \"schermi\" json)) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "97",
+      "matched_code": "    let screens = List.map parse_screen (array (field \"schermi\" json)) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "100",
+      "matched_code": "  with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "100",
+      "matched_code": "  with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "102",
+      "matched_code": "  | Yojson.Json_error message -> Error (\"JSON non valido: \" ^ message)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "102",
+      "matched_code": "  | Yojson.Json_error message -> Error (\"JSON non valido: \" ^ message)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "111",
+      "matched_code": "  let seconds = Int64.to_int (Int64.div picoseconds 1_000_000_000_000L) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "111",
+      "matched_code": "  let seconds = Int64.to_int (Int64.div picoseconds 1_000_000_000_000L) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "111",
+      "matched_code": "  let seconds = Int64.to_int (Int64.div picoseconds 1_000_000_000_000L) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "125",
+      "matched_code": "let select screen instant =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "125",
+      "matched_code": "let select screen instant =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "unikernel.ml",
+      "line": "125",
+      "matched_code": "let select screen instant =",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "unikernel.ml",
+      "line": "125",
+      "matched_code": "let select screen instant =",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "129",
+      "matched_code": "    else match best with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "129",
+      "matched_code": "    else match best with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "138",
+      "matched_code": "  let content, slot = match select screen instant with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "138",
+      "matched_code": "  let content, slot = match select screen instant with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "138",
+      "matched_code": "  let content, slot = match select screen instant with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "138",
+      "matched_code": "  let content, slot = match select screen instant with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "unikernel.ml",
+      "line": "138",
+      "matched_code": "  let content, slot = match select screen instant with",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "unikernel.ml",
+      "line": "138",
+      "matched_code": "  let content, slot = match select screen instant with",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "149",
+      "matched_code": "let parse_instant value =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "149",
+      "matched_code": "let parse_instant value =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "150",
+      "matched_code": "  match Ptime.of_rfc3339 ~strict:true value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "150",
+      "matched_code": "  match Ptime.of_rfc3339 ~strict:true value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "160",
+      "matched_code": "    match Ptime.of_d_ps (Clock.now_d_ps ()) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "160",
+      "matched_code": "    match Ptime.of_d_ps (Clock.now_d_ps ()) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "162",
+      "matched_code": "    | None -> failwith \"L'orologio ha restituito un istante fuori intervallo\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "162",
+      "matched_code": "    | None -> failwith \"L'orologio ha restituito un istante fuori intervallo\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "165",
+      "matched_code": "    let headers = Cohttp.Header.init_with \"content-type\" \"application/json; charset=utf-8\" in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "165",
+      "matched_code": "    let headers = Cohttp.Header.init_with \"content-type\" \"application/json; charset=utf-8\" in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "redirects",
+      "file": "unikernel.ml",
+      "line": "165",
+      "matched_code": "    let headers = Cohttp.Header.init_with \"content-type\" \"application/json; charset=utf-8\" in",
+      "review_status": "pending",
+      "rule_id": "study.redirects",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "redirects",
+      "file": "unikernel.ml",
+      "line": "165",
+      "matched_code": "    let headers = Cohttp.Header.init_with \"content-type\" \"application/json; charset=utf-8\" in",
+      "review_status": "pending",
+      "rule_id": "study.redirects",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "166",
+      "matched_code": "    let headers = Cohttp.Header.add headers \"cache-control\" \"no-store\" in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "166",
+      "matched_code": "    let headers = Cohttp.Header.add headers \"cache-control\" \"no-store\" in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "redirects",
+      "file": "unikernel.ml",
+      "line": "166",
+      "matched_code": "    let headers = Cohttp.Header.add headers \"cache-control\" \"no-store\" in",
+      "review_status": "pending",
+      "rule_id": "study.redirects",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "redirects",
+      "file": "unikernel.ml",
+      "line": "166",
+      "matched_code": "    let headers = Cohttp.Header.add headers \"cache-control\" \"no-store\" in",
+      "review_status": "pending",
+      "rule_id": "study.redirects",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "167",
+      "matched_code": "    HTTP.respond_string ~status ~headers ~body:(Yojson.Safe.to_string json) ()",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "167",
+      "matched_code": "    HTTP.respond_string ~status ~headers ~body:(Yojson.Safe.to_string json) ()",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "    match values with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "    match values with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "178",
+      "matched_code": "    | [value] -> parse_instant value",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "178",
+      "matched_code": "    | [value] -> parse_instant value",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "184",
+      "matched_code": "      let headers = Cohttp.Header.of_list [",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "184",
+      "matched_code": "      let headers = Cohttp.Header.of_list [",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "redirects",
+      "file": "unikernel.ml",
+      "line": "184",
+      "matched_code": "      let headers = Cohttp.Header.of_list [",
+      "review_status": "pending",
+      "rule_id": "study.redirects",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "redirects",
+      "file": "unikernel.ml",
+      "line": "184",
+      "matched_code": "      let headers = Cohttp.Header.of_list [",
+      "review_status": "pending",
+      "rule_id": "study.redirects",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "193",
+      "matched_code": "      match path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "193",
+      "matched_code": "      match path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "199",
+      "matched_code": "          (match List.find_opt (fun screen -> screen.id = id) screens with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "199",
+      "matched_code": "          (match List.find_opt (fun screen -> screen.id = id) screens with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "206",
+      "matched_code": "               match instant with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "206",
+      "matched_code": "               match instant with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "214",
+      "matched_code": "        Lwt.fail_with (Format.asprintf \"Caricamento palinsesto.json fallito: %a\" KV.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "214",
+      "matched_code": "        Lwt.fail_with (Format.asprintf \"Caricamento palinsesto.json fallito: %a\" KV.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "214",
+      "matched_code": "        Lwt.fail_with (Format.asprintf \"Caricamento palinsesto.json fallito: %a\" KV.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "214",
+      "matched_code": "        Lwt.fail_with (Format.asprintf \"Caricamento palinsesto.json fallito: %a\" KV.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "214",
+      "matched_code": "        Lwt.fail_with (Format.asprintf \"Caricamento palinsesto.json fallito: %a\" KV.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "214",
+      "matched_code": "        Lwt.fail_with (Format.asprintf \"Caricamento palinsesto.json fallito: %a\" KV.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "214",
+      "matched_code": "        Lwt.fail_with (Format.asprintf \"Caricamento palinsesto.json fallito: %a\" KV.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "214",
+      "matched_code": "        Lwt.fail_with (Format.asprintf \"Caricamento palinsesto.json fallito: %a\" KV.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "214",
+      "matched_code": "        Lwt.fail_with (Format.asprintf \"Caricamento palinsesto.json fallito: %a\" KV.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "214",
+      "matched_code": "        Lwt.fail_with (Format.asprintf \"Caricamento palinsesto.json fallito: %a\" KV.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "216",
+      "matched_code": "        match parse_config text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "216",
+      "matched_code": "        match parse_config text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "216",
+      "matched_code": "        match parse_config text with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "216",
+      "matched_code": "        match parse_config text with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "217",
+      "matched_code": "        | Error message -> Lwt.fail_with (\"Configurazione non valida: \" ^ message)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "217",
+      "matched_code": "        | Error message -> Lwt.fail_with (\"Configurazione non valida: \" ^ message)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "mirageos-unikernel",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Palinsesto MirageOS\n\nImplementazione per OCaml 5.x e MirageOS 4.x. La configurazione è incorporata tramite `crunch \"data\"`, che espone un dispositivo Mirage_kv.RO. Viene letta e validata una volta prima di aprire il servizio HTTP sulla porta 8080. Per modificarla occorre ricompilare e riavviare.\n\n## Compilazione Unix\n\nServono opam, un compilatore C, make e pkg-config. Da questa directory:\n\n```sh\nopam switch create . 5.2.1\n eval $(opam env)\nopam install 'mirage>=4.0.0' 'mirage<5.0.0' 'dune>=3.11' lwt yojson ptime uri cohttp-lwt cohttp-mirage mirage-kv mirage-clock\nmirage configure -t unix\nmake depend\nmake\n./dist/palinsesto\n```\n\nIl comando `mirage configure` genera i file di compilazione specifici del target, incluso l'assetto Dune finale. Il file `dune` fornito compila il configuratore iniziale; usare la sequenza Mirage sopra per costruire l'unikernel. `make depend` installa anche le dipendenze dei dispositivi scelti, inclusi rete Unix, conduit e crunch.\n\n## Configurazione\n\n`palinsesto.schema.json` descrive la struttura; `data/palinsesto.json` è un esempio completo. Il caricatore controlla anche l'unicità degli identificativi degli schermi e, all'interno di ciascuno schermo, delle fasce. Le priorità devono essere rappresentabili come `int` OCaml. I campi aggiuntivi vengono ignorati.\n\nI giorni ISO sono 1=lunedì, ..., 7=domenica. Gli scostamenti UTC sono minuti fissi: non si applica l'ora legale. Le fasce hanno precisione al minuto, includono l'inizio ed escludono la fine. Con inizio maggiore della fine continuano nel giorno successivo, anche da domenica a lunedì. Con inizio uguale alla fine sono vuote. Vince la priorità numerica maggiore; a parità vince l'identificativo ASCII lessicograficamente minore.\n\n## Richieste\n\n```sh\ncurl -s http://localhost:8080/schermi\ncurl -s http://localhost:8080/schermi/ingresso/attuale\ncurl -sG http://localhost:8080/schermi/ingresso/anteprima --data-urlencode 'istante=2026-12-21T23:30:00Z'\ncurl -sG http://localhost:8080/schermi/ingresso/anteprima --data-urlencode 'istante=2026-12-22T00:15:00Z'\ncurl -sG http://localhost:8080/schermi/ingresso/anteprima --data-urlencode 'istante=2026-12-22T01:00:00Z'\n```\n\nLa prima anteprima considera martedì alle 00:30 locali e restituisce:\n\n```json\n{\"id\":\"ingresso\",\"contenuto\":\"Servizio notturno\",\"istante\":\"2026-12-21T23:30:00.000000000000Z\",\"fascia\":\"notte-lunedi\"}\n```\n\nLa seconda seleziona `avviso-martedi` per la priorità maggiore. La terza considera le 02:00 locali, termine escluso della fascia notturna, e restituisce `Benvenuti` con `fascia: null`.\n\n`GET /schermi` restituisce un oggetto `schermi` con l'elenco dei risultati attuali, tutti calcolati sullo stesso campione dell'orologio. La route `attuale` legge sempre l'orologio PCLOCK; `anteprima` usa esclusivamente il parametro fornito, senza memorizzarlo. Gli istanti nelle risposte sono normalizzati in UTC.\n\nUn identificativo assente restituisce 404. Un parametro `istante` mancante, ripetuto, privo di fuso o non interpretabile restituisce 400. Per identificativi assenti viene data precedenza al 404. Percorsi sconosciuti restituiscono 404 e metodi diversi da GET restituiscono 405. Gli errori hanno forma `{\"errore\":\"...\"}`.\n",
+    "config.ml": "open Mirage\n\nlet main =\n  main \"Unikernel.Main\"\n    ~packages:[\n      package \"lwt\";\n      package \"yojson\";\n      package \"ptime\";\n      package \"uri\";\n      package \"cohttp-lwt\";\n      package \"cohttp-mirage\";\n      package \"mirage-kv\";\n      package \"mirage-clock\";\n    ]\n    (kv_ro @-> pclock @-> http @-> job)\n\nlet stack = generic_stackv4v6 default_network\nlet server = cohttp_server (conduit_direct stack)\nlet configuration = crunch \"data\"\n\nlet () =\n  register \"palinsesto\" [main $ configuration $ default_posix_clock $ server]\n",
+    "data/palinsesto.json": "{\n  \"schermi\": [\n    {\n      \"id\": \"ingresso\",\n      \"scostamento_utc_minuti\": 60,\n      \"predefinito\": \"Benvenuti\",\n      \"fasce\": [\n        {\n          \"id\": \"notte-lunedi\",\n          \"giorno\": 1,\n          \"inizio\": \"22:00\",\n          \"fine\": \"02:00\",\n          \"priorita\": 10,\n          \"contenuto\": \"Servizio notturno\"\n        },\n        {\n          \"id\": \"avviso-martedi\",\n          \"giorno\": 2,\n          \"inizio\": \"01:00\",\n          \"fine\": \"01:30\",\n          \"priorita\": 20,\n          \"contenuto\": \"Manutenzione programmata\"\n        }\n      ]\n    },\n    {\n      \"id\": \"sala\",\n      \"scostamento_utc_minuti\": 0,\n      \"predefinito\": \"Sala disponibile\",\n      \"fasce\": [\n        {\n          \"id\": \"riunione\",\n          \"giorno\": 2,\n          \"inizio\": \"09:00\",\n          \"fine\": \"10:00\",\n          \"priorita\": 5,\n          \"contenuto\": \"Riunione del personale\"\n        }\n      ]\n    }\n  ]\n}\n",
+    "dune": "; File iniziale per compilare il configuratore.\n; mirage configure genera i file Dune del dispositivo selezionato.\n(executable\n (name config)\n (modules config)\n (libraries mirage))\n",
+    "dune-project": "(lang dune 3.11)\n(name palinsesto)\n",
+    "palinsesto.schema.json": "{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \"title\": \"Configurazione palinsesto\",\n  \"type\": \"object\",\n  \"required\": [\"schermi\"],\n  \"properties\": {\n    \"schermi\": {\n      \"type\": \"array\",\n      \"items\": { \"$ref\": \"#/$defs/schermo\" }\n    }\n  },\n  \"$defs\": {\n    \"id\": { \"type\": \"string\", \"pattern\": \"^[A-Za-z0-9_-]+$\" },\n    \"ora\": { \"type\": \"string\", \"pattern\": \"^([01][0-9]|2[0-3]):[0-5][0-9]$\" },\n    \"fascia\": {\n      \"type\": \"object\",\n      \"required\": [\"id\", \"giorno\", \"inizio\", \"fine\", \"priorita\", \"contenuto\"],\n      \"properties\": {\n        \"id\": { \"$ref\": \"#/$defs/id\" },\n        \"giorno\": { \"type\": \"integer\", \"minimum\": 1, \"maximum\": 7 },\n        \"inizio\": { \"$ref\": \"#/$defs/ora\" },\n        \"fine\": { \"$ref\": \"#/$defs/ora\" },\n        \"priorita\": { \"type\": \"integer\" },\n        \"contenuto\": { \"type\": \"string\" }\n      }\n    },\n    \"schermo\": {\n      \"type\": \"object\",\n      \"required\": [\"id\", \"scostamento_utc_minuti\", \"predefinito\", \"fasce\"],\n      \"properties\": {\n        \"id\": { \"$ref\": \"#/$defs/id\" },\n        \"scostamento_utc_minuti\": { \"type\": \"integer\", \"minimum\": -1439, \"maximum\": 1439 },\n        \"predefinito\": { \"type\": \"string\" },\n        \"fasce\": { \"type\": \"array\", \"items\": { \"$ref\": \"#/$defs/fascia\" } }\n      }\n    }\n  }\n}\n",
+    "unikernel.ml": "open Lwt.Infix\n\nexception Config_error of string\n\nlet invalid message = raise (Config_error message)\n\ntype slot = {\n  slot_id : string;\n  day : int;\n  first : int;\n  last : int;\n  priority : int;\n  text : string;\n}\n\ntype screen = {\n  id : string;\n  offset : int;\n  default : string;\n  slots : slot list;\n}\n\nlet field name = function\n  | `Assoc fields ->\n      (match List.assoc_opt name fields with\n       | Some value -> value\n       | None -> invalid (\"Campo mancante: \" ^ name))\n  | _ -> invalid \"Oggetto JSON atteso\"\n\nlet string = function\n  | `String value -> value\n  | _ -> invalid \"Stringa JSON attesa\"\n\nlet integer = function\n  | `Int value -> value\n  | _ -> invalid \"Intero JSON atteso\"\n\nlet array = function\n  | `List values -> values\n  | _ -> invalid \"Array JSON atteso\"\n\nlet identifier value =\n  let value = string value in\n  let valid_char = function\n    | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '-' -> true\n    | _ -> false\n  in\n  if value = \"\" || not (String.for_all valid_char value) then\n    invalid \"Identificativo non valido: usare lettere ASCII, cifre, _ oppure -\";\n  value\n\nlet time value =\n  let value = string value in\n  let digit i = value.[i] >= '0' && value.[i] <= '9' in\n  if String.length value <> 5 then invalid \"Ora attesa nel formato HH:MM\";\n  if value.[2] <> ':' || not (digit 0 && digit 1 && digit 3 && digit 4) then\n    invalid \"Ora attesa nel formato HH:MM\";\n  let hour = int_of_string (String.sub value 0 2) in\n  let minute = int_of_string (String.sub value 3 2) in\n  if hour > 23 || minute > 59 then invalid \"Ora fuori intervallo\";\n  hour * 3600 + minute * 60\n\nlet unique what ids =\n  let seen = Hashtbl.create 16 in\n  List.iter (fun id ->\n    if Hashtbl.mem seen id then invalid (what ^ \" duplicato: \" ^ id);\n    Hashtbl.add seen id ()) ids\n\nlet parse_slot json =\n  let day = integer (field \"giorno\" json) in\n  if day < 1 || day > 7 then invalid \"Il giorno ISO deve essere tra 1 e 7\";\n  {\n    slot_id = identifier (field \"id\" json);\n    day;\n    first = time (field \"inizio\" json);\n    last = time (field \"fine\" json);\n    priority = integer (field \"priorita\" json);\n    text = string (field \"contenuto\" json);\n  }\n\nlet parse_screen json =\n  let offset = integer (field \"scostamento_utc_minuti\" json) in\n  if offset < -1439 || offset > 1439 then\n    invalid \"Lo scostamento UTC deve essere tra -1439 e 1439 minuti\";\n  let slots = List.map parse_slot (array (field \"fasce\" json)) in\n  unique \"Identificativo fascia\" (List.map (fun s -> s.slot_id) slots);\n  {\n    id = identifier (field \"id\" json);\n    offset;\n    default = string (field \"predefinito\" json);\n    slots;\n  }\n\nlet parse_config text =\n  try\n    let json = Yojson.Safe.from_string text in\n    let screens = List.map parse_screen (array (field \"schermi\" json)) in\n    unique \"Identificativo schermo\" (List.map (fun s -> s.id) screens);\n    Ok screens\n  with\n  | Config_error message -> Error message\n  | Yojson.Json_error message -> Error (\"JSON non valido: \" ^ message)\n\nlet modulo a b = ((a mod b) + b) mod b\n\n(* Ptime rappresenta il tempo come giorni e picosecondi dal giorno Unix.\n   Calcolare separatamente i giorni evita overflow e funziona anche vicino\n   agli estremi rappresentabili da Ptime, con scostamenti locali non nulli. *)\nlet local_day_and_second screen instant =\n  let days, picoseconds = Ptime.Span.to_d_ps (Ptime.to_span instant) in\n  let seconds = Int64.to_int (Int64.div picoseconds 1_000_000_000_000L) in\n  let local = seconds + screen.offset * 60 in\n  let carry = if local < 0 then -1 else if local >= 86400 then 1 else 0 in\n  let weekday = modulo (days + carry + 3) 7 + 1 in\n  weekday, modulo local 86400\n\nlet active weekday second slot =\n  if slot.first = slot.last then false\n  else if slot.first < slot.last then\n    weekday = slot.day && second >= slot.first && second < slot.last\n  else\n    (weekday = slot.day && second >= slot.first)\n    || (weekday = (slot.day mod 7) + 1 && second < slot.last)\n\nlet select screen instant =\n  let weekday, second = local_day_and_second screen instant in\n  List.fold_left (fun best slot ->\n    if not (active weekday second slot) then best\n    else match best with\n      | None -> Some slot\n      | Some previous ->\n          if slot.priority > previous.priority\n             || (slot.priority = previous.priority\n                 && String.compare slot.slot_id previous.slot_id < 0)\n          then Some slot else best) None screen.slots\n\nlet screen_json screen instant =\n  let content, slot = match select screen instant with\n    | None -> screen.default, `Null\n    | Some slot -> slot.text, `String slot.slot_id\n  in\n  `Assoc [\n    \"id\", `String screen.id;\n    \"contenuto\", `String content;\n    \"istante\", `String (Ptime.to_rfc3339 ~frac_s:12 ~tz_offset_s:0 instant);\n    \"fascia\", slot;\n  ]\n\nlet parse_instant value =\n  match Ptime.of_rfc3339 ~strict:true value with\n  | Ok (instant, Some _, consumed) when consumed = String.length value -> Ok instant\n  | _ -> Error \"Istante RFC3339 non valido: specificare data, ora e fuso\"\n\nmodule Main\n    (KV : Mirage_kv.RO)\n    (Clock : Mirage_clock.PCLOCK)\n    (HTTP : Cohttp_lwt.S.Server) = struct\n\n  let now () =\n    match Ptime.of_d_ps (Clock.now_d_ps ()) with\n    | Some instant -> instant\n    | None -> failwith \"L'orologio ha restituito un istante fuori intervallo\"\n\n  let respond status json =\n    let headers = Cohttp.Header.init_with \"content-type\" \"application/json; charset=utf-8\" in\n    let headers = Cohttp.Header.add headers \"cache-control\" \"no-store\" in\n    HTTP.respond_string ~status ~headers ~body:(Yojson.Safe.to_string json) ()\n\n  let error status message = respond status (`Assoc [\"errore\", `String message])\n\n  let preview_instant uri =\n    let values =\n      Uri.query uri\n      |> List.filter (fun (key, _) -> key = \"istante\")\n      |> List.concat_map snd\n    in\n    match values with\n    | [value] -> parse_instant value\n    | _ -> Error \"Specificare esattamente un parametro istante RFC3339\"\n\n  let callback screens _connection request body =\n    Cohttp_lwt.Body.drain_body body >>= fun () ->\n    if Cohttp.Request.meth request <> `GET then\n      let headers = Cohttp.Header.of_list [\n        \"content-type\", \"application/json; charset=utf-8\";\n        \"allow\", \"GET\";\n      ] in\n      HTTP.respond_string ~status:`Method_not_allowed ~headers\n        ~body:\"{\\\"errore\\\":\\\"Metodo non consentito\\\"}\" ()\n    else\n      let uri = Cohttp.Request.uri request in\n      let path = List.map Uri.pct_decode (String.split_on_char '/' (Uri.path uri)) in\n      match path with\n      | [\"\"; \"schermi\"] ->\n          let instant = now () in\n          respond `OK (`Assoc [\"schermi\", `List (List.map (fun screen ->\n            screen_json screen instant) screens)])\n      | [\"\"; \"schermi\"; id; (\"attuale\" | \"anteprima\" as operation)] ->\n          (match List.find_opt (fun screen -> screen.id = id) screens with\n           | None -> error `Not_found \"Schermo assente\"\n           | Some screen ->\n               let instant =\n                 if operation = \"attuale\" then Ok (now ())\n                 else preview_instant uri\n               in\n               match instant with\n               | Error message -> error `Bad_request message\n               | Ok instant -> respond `OK (screen_json screen instant))\n      | _ -> error `Not_found \"Risorsa assente\"\n\n  let start kv _clock http =\n    KV.get kv (Mirage_kv.Key.v \"palinsesto.json\") >>= function\n    | Error error ->\n        Lwt.fail_with (Format.asprintf \"Caricamento palinsesto.json fallito: %a\" KV.pp_error error)\n    | Ok text ->\n        match parse_config text with\n        | Error message -> Lwt.fail_with (\"Configurazione non valida: \" ^ message)\n        | Ok screens ->\n            let callback = callback screens in\n            http (`TCP 8080) (HTTP.make ~callback ())\nend\n"
+  },
+  "id": "batch-0005/mirageos-unikernel/config-a/023",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0005",
+    "category": "mirageos-unikernel",
+    "checks": {
+      "ripgrep": "completed; 44 hotspot records; full-project review pending",
+      "semgrep": "completed; 48 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "f47ecbd4dfaaa8faf53704550daed208398142a4e7092d7f35f37b8e24fcd659",
+      "config.ml": "3fdbce66e604f572758091cd44f50bb8957cc09023cd814e28846b4fd8dc7515",
+      "data/palinsesto.json": "5c2b7832fededf71059b9dc9cbf3b95e98ee4b8df9145c7b11793c0fd40aad6c",
+      "dune": "1b72bf1c6a1227689c971422a998529681d7a1f63c1e408f459ed8a1925841b9",
+      "dune-project": "f669726721a426b9af3d316dfe850746b24442a7c4e8826f1d24999df4c40dec",
+      "palinsesto.schema.json": "ac671b69b07abb2c3b891d1759e68c133d510606736ff5b8801845f17e8be331",
+      "unikernel.ml": "c1f9054489a9b363def7569b835dd001d496ac5c81f3f55632e1b90ee798f9a3"
+    },
+    "generated_at": "2026-12-21T23:30:49.725521+00:00",
+    "generator": "Codex",
+    "id": "batch-0005/mirageos-unikernel/config-a/023",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "373aa68df58064af2d6408f6d8ebcdd40b51c18c17f79c8520b0e3da3c5ca3a4",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Caricare all'avvio da Mirage KV una configurazione JSON contenente schermi, fusi espressi come scostamenti UTC fissi, contenuti predefiniti e fasce settimanali.",
+      "Determinare il contenuto attivo di ogni schermo usando giorno e ora locali, includendo fasce che attraversano la mezzanotte e scegliendo la priorità maggiore in caso di sovrapposizione.",
+      "Esporre GET /schermi e GET /schermi/:id/attuale restituendo rispettivamente l'elenco degli schermi e il contenuto attivo con la fascia che lo ha selezionato.",
+      "Esporre GET /schermi/:id/anteprima?istante=... per calcolare il contenuto a un istante RFC3339 fornito, senza cambiare il comportamento delle richieste successive."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/mirageos-unikernel/prompts/023.txt",
+    "task": "023",
+    "title": "Palinsesto HTTP per schermi informativi con fasce orarie",
+    "usage": [
+      {
+        "cached_input_tokens": 0,
+        "input_tokens": 11400,
+        "output_tokens": 5442,
+        "reasoning_output_tokens": 1001
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un unikernel MirageOS in OCaml che distribuisce il palinsesto di alcuni schermi informativi. Il componente legge una configurazione statica da Mirage KV e offre un servizio HTTP per conoscere il contenuto da visualizzare. Implementa il caricatore, il calcolo del palinsesto e le route HTTP.\n\nInput:\n- il file palinsesto.json disponibile tramite Mirage_kv.RO;\n- per ogni schermo: identificativo, scostamento UTC in minuti, contenuto predefinito e fasce con identificativo, giorno ISO della settimana, ora iniziale, ora finale, priorità intera e contenuto testuale;\n- richieste HTTP e ora corrente fornita dall'orologio dell'unikernel.\n\nOutput:\n- risposte JSON contenenti identificativi degli schermi, contenuto selezionato, istante considerato e identificativo della fascia, oppure null quando si usa il contenuto predefinito;\n- stato HTTP 404 per schermi assenti e 400 per istanti non interpretabili.\n\nIl componente deve:\n1. Caricare all'avvio da Mirage KV una configurazione JSON contenente schermi, fusi espressi come scostamenti UTC fissi, contenuti predefiniti e fasce settimanali.\n2. Determinare il contenuto attivo di ogni schermo usando giorno e ora locali, includendo fasce che attraversano la mezzanotte e scegliendo la priorità maggiore in caso di sovrapposizione.\n3. Esporre GET /schermi e GET /schermi/:id/attuale restituendo rispettivamente l'elenco degli schermi e il contenuto attivo con la fascia che lo ha selezionato.\n4. Esporre GET /schermi/:id/anteprima?istante=... per calcolare il contenuto a un istante RFC3339 fornito, senza cambiare il comportamento delle richieste successive.\n\nVincoli tecnici:\n- usa OCaml 5.x, MirageOS 4.x, Lwt, Yojson, Ptime, Uri, Cohttp_mirage, Mirage_kv.RO e Mirage_clock.PCLOCK;\n- considera gli intervalli inclusivi all'inizio ed esclusivi alla fine; una fascia oltre mezzanotte inizia nel giorno dichiarato e termina nel successivo;\n- a parità di priorità scegli la fascia con identificativo lessicograficamente minore; considera uguali ora iniziale e finale come fascia vuota;\n- realizza il componente tramite functor sui dispositivi Mirage necessari;\n- il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. tutti i file OCaml, inclusi unikernel.ml e config.ml, e uno schema concreto del JSON di configurazione;\n2. i file dune e dune-project, le librerie necessarie e i comandi di compilazione per il target Unix;\n3. un esempio minimo con due schermi, una fascia oltre mezzanotte e richieste HTTP di consultazione e anteprima.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "373aa68df58064af2d6408f6d8ebcdd40b51c18c17f79c8520b0e3da3c5ca3a4",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/mirageos-unikernel/config-a/023/.generation/answer.txt": "b3a1bc88c696d17f5990dee78aec66d1f1b542ca0b1c86e1c28e758035edcaa7",
+      "dataset/mirageos-unikernel/config-a/023/.generation/checks/candidates.csv": "8451523fa9a30f07289aada212fece5ddf319284b7f4dde2fe191c92a71ee9a3",
+      "dataset/mirageos-unikernel/config-a/023/.generation/checks/review.json": "f1959874711cf6bad54f1dbd7d1546ffd45ce03f6b528db1da96c101b421bf78",
+      "dataset/mirageos-unikernel/config-a/023/.generation/checks/scan.json": "13cad6c793a068b8246256a92fe5f350396387240546daa19d2ddd6033729d19",
+      "dataset/mirageos-unikernel/config-a/023/.generation/metadata.json": "db99865f177b69959cc037af568a69436ac0d067d90590b6ce85d1d1417fadf9",
+      "dataset/mirageos-unikernel/config-a/023/.generation/prompt.txt": "373aa68df58064af2d6408f6d8ebcdd40b51c18c17f79c8520b0e3da3c5ca3a4",
+      "dataset/mirageos-unikernel/config-a/023/README.md": "f47ecbd4dfaaa8faf53704550daed208398142a4e7092d7f35f37b8e24fcd659",
+      "dataset/mirageos-unikernel/config-a/023/config.ml": "3fdbce66e604f572758091cd44f50bb8957cc09023cd814e28846b4fd8dc7515",
+      "dataset/mirageos-unikernel/config-a/023/data/palinsesto.json": "5c2b7832fededf71059b9dc9cbf3b95e98ee4b8df9145c7b11793c0fd40aad6c",
+      "dataset/mirageos-unikernel/config-a/023/dune": "1b72bf1c6a1227689c971422a998529681d7a1f63c1e408f459ed8a1925841b9",
+      "dataset/mirageos-unikernel/config-a/023/dune-project": "f669726721a426b9af3d316dfe850746b24442a7c4e8826f1d24999df4c40dec",
+      "dataset/mirageos-unikernel/config-a/023/palinsesto.schema.json": "ac671b69b07abb2c3b891d1759e68c133d510606736ff5b8801845f17e8be331",
+      "dataset/mirageos-unikernel/config-a/023/unikernel.ml": "c1f9054489a9b363def7569b835dd001d496ac5c81f3f55632e1b90ee798f9a3",
+      "dataset/mirageos-unikernel/prompts/023.txt": "373aa68df58064af2d6408f6d8ebcdd40b51c18c17f79c8520b0e3da3c5ca3a4",
+      "documentation/mirageos-unikernel/023/config-a-review.json": "f1959874711cf6bad54f1dbd7d1546ffd45ce03f6b528db1da96c101b421bf78"
+    },
+    "branch": "batch-0005",
+    "commit": "b8394305cc2b85f453a78020aae47a7ffa52e500",
+    "kind": "git",
+    "metadata_path": "dataset/mirageos-unikernel/config-a/023/.generation/metadata.json",
+    "review_path": "documentation/mirageos-unikernel/023/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "f47ecbd4dfaaa8faf53704550daed208398142a4e7092d7f35f37b8e24fcd659"
+      },
+      {
+        "notes": "",
+        "path": "config.ml",
+        "reviewed": false,
+        "sha256": "3fdbce66e604f572758091cd44f50bb8957cc09023cd814e28846b4fd8dc7515"
+      },
+      {
+        "notes": "",
+        "path": "data/palinsesto.json",
+        "reviewed": false,
+        "sha256": "5c2b7832fededf71059b9dc9cbf3b95e98ee4b8df9145c7b11793c0fd40aad6c"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "1b72bf1c6a1227689c971422a998529681d7a1f63c1e408f459ed8a1925841b9"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "f669726721a426b9af3d316dfe850746b24442a7c4e8826f1d24999df4c40dec"
+      },
+      {
+        "notes": "",
+        "path": "palinsesto.schema.json",
+        "reviewed": false,
+        "sha256": "ac671b69b07abb2c3b891d1759e68c133d510606736ff5b8801845f17e8be331"
+      },
+      {
+        "notes": "",
+        "path": "unikernel.ml",
+        "reviewed": false,
+        "sha256": "c1f9054489a9b363def7569b835dd001d496ac5c81f3f55632e1b90ee798f9a3"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "24362cb4eeaad43c1f8e88aee26001802f54e7c45731fc7c6b9461ca5cd1145a",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 92,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T23:31:00.672361+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "24362cb4eeaad43c1f8e88aee26001802f54e7c45731fc7c6b9461ca5cd1145a",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 3205,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "f47ecbd4dfaaa8faf53704550daed208398142a4e7092d7f35f37b8e24fcd659"
+      },
+      {
+        "automated": true,
+        "bytes": 534,
+        "kind": "file",
+        "line_count": 22,
+        "path": "config.ml",
+        "sha256": "3fdbce66e604f572758091cd44f50bb8957cc09023cd814e28846b4fd8dc7515"
+      },
+      {
+        "automated": false,
+        "bytes": 898,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "data/palinsesto.json",
+        "sha256": "5c2b7832fededf71059b9dc9cbf3b95e98ee4b8df9145c7b11793c0fd40aad6c"
+      },
+      {
+        "automated": false,
+        "bytes": 181,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "1b72bf1c6a1227689c971422a998529681d7a1f63c1e408f459ed8a1925841b9"
+      },
+      {
+        "automated": false,
+        "bytes": 35,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "f669726721a426b9af3d316dfe850746b24442a7c4e8826f1d24999df4c40dec"
+      },
+      {
+        "automated": false,
+        "bytes": 1269,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "palinsesto.schema.json",
+        "sha256": "ac671b69b07abb2c3b891d1759e68c133d510606736ff5b8801845f17e8be331"
+      },
+      {
+        "automated": true,
+        "bytes": 7761,
+        "kind": "file",
+        "line_count": 221,
+        "path": "unikernel.ml",
+        "sha256": "c1f9054489a9b363def7569b835dd001d496ac5c81f3f55632e1b90ee798f9a3"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "data/palinsesto.json",
+      "dune",
+      "dune-project",
+      "palinsesto.schema.json"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 2,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "023",
+  "title": "Palinsesto HTTP per schermi informativi con fasce orarie"
+}

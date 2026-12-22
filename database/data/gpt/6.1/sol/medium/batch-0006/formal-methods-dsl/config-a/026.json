@@ -1,0 +1,2131 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.0)\\n(name datalog_example)\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name datalog)\\n (modules datalog))\\n\\n(executable\\n (name example)\\n (modules example)\\n (libraries datalog))\\n\"},{\"path\":\"datalog.mli\",\"content\":\"type term = Const of string | Var of string\\n\\ntype atom = { predicate : string; terms : term list }\\ntype rule = { head : atom; body : atom list }\\ntype fact = { predicate_name : string; arguments : string list }\\ntype substitution = (string * string) list\\n\\ntype origin = Fact of int | Rule of int | Query\\n\\ntype error =\\n  | Arity_mismatch of {\\n      origin : origin;\\n      predicate : string;\\n      expected : int;\\n      actual : int;\\n    }\\n  | Non_ground_fact of { origin : origin; variable : string }\\n  | Unsafe_head_variable of { origin : origin; variable : string }\\n  | Empty_body of { origin : origin }\\n\\ntype explanation =\\n  | Initial of fact\\n  | Derived of {\\n      fact : fact;\\n      rule_index : int;\\n      premises : explanation list;\\n    }\\n\\ntype database\\n\\n(** Validate all inputs before evaluation. Supplying [query] also validates\\n    the query against the program, collecting its errors with program errors.\\n    Rule and fact indices start at zero. *)\\nval materialize :\\n  ?query:atom -> facts:atom list -> rules:rule list -> unit ->\\n  (database, error list) result\\n\\n(** Sorted by predicate name and then lexicographically by arguments. *)\\nval facts : database -> fact list\\n\\n(** Variables within each substitution are sorted by name. Answers are\\n    distinct and sorted lexicographically by their association lists. *)\\nval query : database -> atom -> (substitution list, error list) result\\n\\n(** Return the finite proof of the first derivation, or [None] if absent.\\n    Premises retain their order in the rule body. *)\\nval explain : database -> fact -> explanation option\\n\"},{\"path\":\"datalog.ml\",\"content\":\"type term = Const of string | Var of string\\n\\ntype atom = { predicate : string; terms : term list }\\ntype rule = { head : atom; body : atom list }\\ntype fact = { predicate_name : string; arguments : string list }\\ntype substitution = (string * string) list\\n\\ntype origin = Fact of int | Rule of int | Query\\n\\ntype error =\\n  | Arity_mismatch of {\\n      origin : origin;\\n      predicate : string;\\n      expected : int;\\n      actual : int;\\n    }\\n  | Non_ground_fact of { origin : origin; variable : string }\\n  | Unsafe_head_variable of { origin : origin; variable : string }\\n  | Empty_body of { origin : origin }\\n\\ntype explanation =\\n  | Initial of fact\\n  | Derived of {\\n      fact : fact;\\n      rule_index : int;\\n      premises : explanation list;\\n    }\\n\\nmodule Strings = Map.Make (String)\\nmodule Names = Set.Make (String)\\n\\nmodule Fact_order = struct\\n  type t = fact\\n  let compare a b =\\n    let c = String.compare a.predicate_name b.predicate_name in\\n    if c <> 0 then c else List.compare String.compare a.arguments b.arguments\\nend\\n\\nmodule Facts = Set.Make (Fact_order)\\nmodule Fact_map = Map.Make (Fact_order)\\n\\nmodule Answer_set = Set.Make (struct\\n  type t = substitution\\n  let compare = List.compare (fun (x, a) (y, b) ->\\n    let c = String.compare x y in\\n    if c <> 0 then c else String.compare a b)\\nend)\\n\\ntype reason = Given | By of int * fact list\\n\\ntype database = {\\n  contents : Facts.t;\\n  reasons : reason Fact_map.t;\\n  arities : int Strings.t;\\n}\\n\\nlet variables (a : atom) =\\n  List.fold_left (fun acc -> function\\n    | Const _ -> acc\\n    | Var v -> Names.add v acc) Names.empty a.terms\\n\\nlet validate initial_arities input_facts rules query_atom =\\n  let arities = ref initial_arities in\\n  let errors = ref [] in\\n  let report e = errors := e :: !errors in\\n  let check_atom origin (a : atom) =\\n    let actual = List.length a.terms in\\n    match Strings.find_opt a.predicate !arities with\\n    | None -> arities := Strings.add a.predicate actual !arities\\n    | Some expected when expected <> actual ->\\n        report (Arity_mismatch {\\n          origin; predicate = a.predicate; expected; actual })\\n    | Some _ -> ()\\n  in\\n  List.iteri (fun i a ->\\n    let origin = Fact i in\\n    check_atom origin a;\\n    Names.iter (fun variable ->\\n      report (Non_ground_fact { origin; variable })) (variables a)\\n  ) input_facts;\\n  List.iteri (fun i r ->\\n    let origin = Rule i in\\n    check_atom origin r.head;\\n    List.iter (check_atom origin) r.body;\\n    if r.body = [] then report (Empty_body { origin });\\n    let body_vars = List.fold_left (fun acc a ->\\n      Names.union acc (variables a)) Names.empty r.body in\\n    Names.iter (fun variable ->\\n      report (Unsafe_head_variable { origin; variable }))\\n      (Names.diff (variables r.head) body_vars)\\n  ) rules;\\n  Option.iter (check_atom Query) query_atom;\\n  (!arities, List.rev !errors)\\n\\n(* Match one atom under an existing substitution. Repeated variables must\\n   agree, including variables already bound by an earlier body atom. *)\\nlet match_fact env (a : atom) (f : fact) =\\n  if a.predicate <> f.predicate_name then None\\n  else\\n    let rec loop env terms values =\\n      match terms, values with\\n      | [], [] -> Some env\\n      | Const c :: ts, v :: vs when String.equal c v -> loop env ts vs\\n      | Var x :: ts, v :: vs ->\\n          (match Strings.find_opt x env with\\n           | None -> loop (Strings.add x v env) ts vs\\n           | Some old when String.equal old v -> loop env ts vs\\n           | Some _ -> None)\\n      | _ -> None\\n    in\\n    loop env a.terms f.arguments\\n\\nlet instantiate env (a : atom) =\\n  { predicate_name = a.predicate;\\n    arguments = List.map (function\\n      | Const c -> c\\n      | Var v -> Strings.find v env) a.terms }\\n\\n(* Each premise is selected exclusively from the previous round's snapshot. *)\\nlet body_matches snapshot body =\\n  let rows = List.fold_left (fun rows atom ->\\n    List.fold_left (fun acc (env, reversed_premises) ->\\n      Facts.fold (fun fact acc ->\\n        match match_fact env atom fact with\\n        | None -> acc\\n        | Some next -> (next, fact :: reversed_premises) :: acc\\n      ) snapshot acc\\n    ) [] rows\\n  ) [Strings.empty, []] body in\\n  List.map (fun (env, premises) -> env, List.rev premises) rows\\n\\nlet compare_derivation (i, xs) (j, ys) =\\n  let c = Int.compare i j in\\n  if c <> 0 then c else List.compare Fact_order.compare xs ys\\n\\nlet materialize ?query ~facts:input_facts ~rules () =\\n  let arities, errors = validate Strings.empty input_facts rules query in\\n  match errors with\\n  | _ :: _ -> Error errors\\n  | [] ->\\n      let initial = List.fold_left (fun acc a ->\\n        Facts.add (instantiate Strings.empty a) acc\\n      ) Facts.empty input_facts in\\n      let reasons = Facts.fold (fun f acc -> Fact_map.add f Given acc)\\n        initial Fact_map.empty in\\n      let rec rounds contents reasons =\\n        let candidates = List.fold_left (fun acc (index, rule) ->\\n          List.fold_left (fun acc (env, premises) ->\\n            let fact = instantiate env rule.head in\\n            if Facts.mem fact contents then acc\\n            else\\n              let candidate = index, premises in\\n              match Fact_map.find_opt fact acc with\\n              | Some old when compare_derivation old candidate <= 0 -> acc\\n              | _ -> Fact_map.add fact candidate acc\\n          ) acc (body_matches contents rule.body)\\n        ) Fact_map.empty (List.mapi (fun i r -> i, r) rules) in\\n        if Fact_map.is_empty candidates then { contents; reasons; arities }\\n        else\\n          let next_contents, next_reasons = Fact_map.fold\\n            (fun fact (index, premises) (fs, rs) ->\\n              Facts.add fact fs,\\n              Fact_map.add fact (By (index, premises)) rs)\\n            candidates (contents, reasons)\\n          in\\n          rounds next_contents next_reasons\\n      in\\n      Ok (rounds initial reasons)\\n\\nlet facts db = Facts.elements db.contents\\n\\nlet query db atom =\\n  let _, errors = validate db.arities [] [] (Some atom) in\\n  match errors with\\n  | _ :: _ -> Error errors\\n  | [] ->\\n      let answers = Facts.fold (fun fact acc ->\\n        match match_fact Strings.empty atom fact with\\n        | None -> acc\\n        | Some env -> Answer_set.add (Strings.bindings env) acc\\n      ) db.contents Answer_set.empty in\\n      Ok (Answer_set.elements answers)\\n\\nlet explain db fact =\\n  let rec build fact =\\n    match Fact_map.find fact db.reasons with\\n    | Given -> Initial fact\\n    | By (rule_index, premises) ->\\n        Derived { fact; rule_index; premises = List.map build premises }\\n  in\\n  if Fact_map.mem fact db.reasons then Some (build fact) else None\\n\"},{\"path\":\"example.ml\",\"content\":\"open Datalog\\n\\nlet atom predicate terms = { predicate; terms }\\nlet c x = Const x\\nlet v x = Var x\\n\\nlet input_facts = [\\n  atom \\\"edge\\\" [c \\\"a\\\"; c \\\"b\\\"];\\n  atom \\\"edge\\\" [c \\\"b\\\"; c \\\"c\\\"];\\n]\\n\\nlet rules = [\\n  { head = atom \\\"reach\\\" [v \\\"X\\\"; v \\\"Y\\\"];\\n    body = [atom \\\"edge\\\" [v \\\"X\\\"; v \\\"Y\\\"]] };\\n  { head = atom \\\"reach\\\" [v \\\"X\\\"; v \\\"Z\\\"];\\n    body = [atom \\\"reach\\\" [v \\\"X\\\"; v \\\"Y\\\"];\\n            atom \\\"edge\\\" [v \\\"Y\\\"; v \\\"Z\\\"]] };\\n]\\n\\nlet goal = atom \\\"reach\\\" [c \\\"a\\\"; v \\\"Destination\\\"]\\n\\nlet string_of_origin = function\\n  | Fact i -> Printf.sprintf \\\"fatto %d\\\" i\\n  | Rule i -> Printf.sprintf \\\"regola %d\\\" i\\n  | Query -> \\\"interrogazione\\\"\\n\\nlet print_error = function\\n  | Arity_mismatch { origin; predicate; expected; actual } ->\\n      Printf.eprintf \\\"%s: arità di %s attesa %d, ricevuta %d\\\\n\\\"\\n        (string_of_origin origin) predicate expected actual\\n  | Non_ground_fact { origin; variable } ->\\n      Printf.eprintf \\\"%s: variabile %s in un fatto\\\\n\\\"\\n        (string_of_origin origin) variable\\n  | Unsafe_head_variable { origin; variable } ->\\n      Printf.eprintf \\\"%s: variabile %s assente dal corpo\\\\n\\\"\\n        (string_of_origin origin) variable\\n  | Empty_body { origin } ->\\n      Printf.eprintf \\\"%s: corpo vuoto\\\\n\\\" (string_of_origin origin)\\n\\nlet show_fact f =\\n  Printf.sprintf \\\"%s(%s)\\\" f.predicate_name\\n    (String.concat \\\", \\\" (List.map (Printf.sprintf \\\"%S\\\") f.arguments))\\n\\nlet rec print_explanation depth = function\\n  | Initial fact ->\\n      Printf.printf \\\"%s%s [iniziale]\\\\n\\\" (String.make depth ' ') (show_fact fact)\\n  | Derived { fact; rule_index; premises } ->\\n      Printf.printf \\\"%s%s [regola %d]\\\\n\\\"\\n        (String.make depth ' ') (show_fact fact) rule_index;\\n      List.iter (print_explanation (depth + 2)) premises\\n\\nlet () =\\n  match materialize ~facts:input_facts ~rules ~query:goal () with\\n  | Error errors -> List.iter print_error errors; exit 1\\n  | Ok db ->\\n      print_endline \\\"Base materializzata:\\\";\\n      List.iter (fun f -> print_endline (show_fact f)) (facts db);\\n      print_endline \\\"Risposte:\\\";\\n      (match query db goal with\\n       | Error errors -> List.iter print_error errors; exit 1\\n       | Ok answers ->\\n           List.iter (fun answer ->\\n             print_endline (String.concat \\\", \\\" (List.map (fun (name, value) ->\\n               Printf.sprintf \\\"%s = %S\\\" name value) answer))) answers);\\n      print_endline \\\"Spiegazione di reach(a, c):\\\";\\n      match explain db { predicate_name = \\\"reach\\\"; arguments = [\\\"a\\\"; \\\"c\\\"] } with\\n      | None -> print_endline \\\"Fatto assente\\\"\\n      | Some proof -> print_explanation 0 proof\\n\"},{\"path\":\"README.md\",\"content\":\"# Datalog in OCaml\\n\\nRequisiti: OCaml 5.x e Dune >= 3.0. La libreria usa esclusivamente la libreria standard; non servono librerie esterne.\\n\\nEseguire l'esempio dalla directory del progetto:\\n\\n```sh\\ndune exec ./example.exe\\n```\\n\\nL'esempio stampa la base materializzata, le risposte `Destination = \\\"b\\\"` e `Destination = \\\"c\\\"`, quindi:\\n\\n```text\\nSpiegazione di reach(a, c):\\nreach(\\\"a\\\", \\\"c\\\") [regola 1]\\n  reach(\\\"a\\\", \\\"b\\\") [regola 0]\\n    edge(\\\"a\\\", \\\"b\\\") [iniziale]\\n  edge(\\\"b\\\", \\\"c\\\") [iniziale]\\n```\\n\\n`materialize ~facts ~rules ~query:goal ()` valida insieme fatti, regole e interrogazione e restituisce tutti gli errori prima di valutare. Il parametro opzionale `query` permette anche di materializzare senza interrogazione. `query db goal` valida ed esegue un singolo atomo; `explain db fact` restituisce una spiegazione oppure `None`. Gli errori delle regole e dei fatti riportano indici da zero, quelli dell'interrogazione l'origine `Query`. L'arità di riferimento è quella della prima occorrenza, visitando fatti, regole (testa e corpo), poi interrogazione.\\n\\nOgni round usa una fotografia immutabile della base precedente. Per ciascun fatto nuovo viene conservata la derivazione con indice di regola minimo, poi con lista di premesse lessicograficamente minima nell'ordine del corpo. L'ordine dei fatti confronta prima il predicato, poi gli argomenti con `String.compare`. Le spiegazioni fanno riferimento solo a fatti di round precedenti e sono quindi finite; i fatti iniziali restano foglie.\\n\\nLe sostituzioni contengono una sola associazione per variabile, ordinate per nome; le risposte sono insiemi ordinati lessicograficamente. Un'interrogazione ground soddisfatta restituisce `Ok [[]]`, altrimenti `Ok []`. Sono supportati anche predicati di arità zero.\\n\\nIl dominio attivo è finito: non vengono create nuove costanti, quindi il calcolo termina anche con regole ricorsive. Questa implementazione privilegia la semplicità: i join esaminano i fatti disponibili e le spiegazioni restituite espandono gli eventuali sottoalberi condivisi.\\n\"}]}",
+  "batch": "batch-0006",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "datalog.ml",
+      "line": "63",
+      "matched_code": "  let arities = ref initial_arities in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "datalog.ml",
+      "line": "63",
+      "matched_code": "  let arities = ref initial_arities in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "datalog.ml",
+      "line": "64",
+      "matched_code": "  let errors = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "datalog.ml",
+      "line": "64",
+      "matched_code": "  let errors = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "68",
+      "matched_code": "    match Strings.find_opt a.predicate !arities with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "68",
+      "matched_code": "    match Strings.find_opt a.predicate !arities with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "101",
+      "matched_code": "      match terms, values with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "101",
+      "matched_code": "      match terms, values with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "105",
+      "matched_code": "          (match Strings.find_opt x env with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "105",
+      "matched_code": "          (match Strings.find_opt x env with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "124",
+      "matched_code": "        match match_fact env atom fact with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "124",
+      "matched_code": "        match match_fact env atom fact with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "138",
+      "matched_code": "  match errors with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "138",
+      "matched_code": "  match errors with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "153",
+      "matched_code": "              match Fact_map.find_opt fact acc with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "153",
+      "matched_code": "              match Fact_map.find_opt fact acc with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "174",
+      "matched_code": "  match errors with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "174",
+      "matched_code": "  match errors with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "178",
+      "matched_code": "        match match_fact Strings.empty atom fact with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "178",
+      "matched_code": "        match match_fact Strings.empty atom fact with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "186",
+      "matched_code": "    match Fact_map.find fact db.reasons with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "datalog.ml",
+      "line": "186",
+      "matched_code": "    match Fact_map.find fact db.reasons with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "  | Fact i -> Printf.sprintf \"fatto %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "  | Fact i -> Printf.sprintf \"fatto %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "  | Fact i -> Printf.sprintf \"fatto %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "  | Fact i -> Printf.sprintf \"fatto %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "  | Fact i -> Printf.sprintf \"fatto %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "  | Fact i -> Printf.sprintf \"fatto %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "  | Fact i -> Printf.sprintf \"fatto %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "  | Fact i -> Printf.sprintf \"fatto %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "23",
+      "matched_code": "  | Fact i -> Printf.sprintf \"fatto %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  | Rule i -> Printf.sprintf \"regola %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  | Rule i -> Printf.sprintf \"regola %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  | Rule i -> Printf.sprintf \"regola %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  | Rule i -> Printf.sprintf \"regola %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  | Rule i -> Printf.sprintf \"regola %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  | Rule i -> Printf.sprintf \"regola %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  | Rule i -> Printf.sprintf \"regola %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  | Rule i -> Printf.sprintf \"regola %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  | Rule i -> Printf.sprintf \"regola %d\" i",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "      Printf.eprintf \"%s: arità di %s attesa %d, ricevuta %d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "      Printf.eprintf \"%s: arità di %s attesa %d, ricevuta %d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "      Printf.eprintf \"%s: arità di %s attesa %d, ricevuta %d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "      Printf.eprintf \"%s: arità di %s attesa %d, ricevuta %d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "      Printf.eprintf \"%s: arità di %s attesa %d, ricevuta %d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "      Printf.eprintf \"%s: arità di %s attesa %d, ricevuta %d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "      Printf.eprintf \"%s: arità di %s attesa %d, ricevuta %d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "      Printf.eprintf \"%s: arità di %s attesa %d, ricevuta %d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "      Printf.eprintf \"%s: arità di %s attesa %d, ricevuta %d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s in un fatto\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s in un fatto\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s in un fatto\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s in un fatto\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s in un fatto\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s in un fatto\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s in un fatto\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s in un fatto\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s in un fatto\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s assente dal corpo\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s assente dal corpo\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s assente dal corpo\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s assente dal corpo\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s assente dal corpo\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s assente dal corpo\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s assente dal corpo\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s assente dal corpo\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "35",
+      "matched_code": "      Printf.eprintf \"%s: variabile %s assente dal corpo\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "38",
+      "matched_code": "      Printf.eprintf \"%s: corpo vuoto\\n\" (string_of_origin origin)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "38",
+      "matched_code": "      Printf.eprintf \"%s: corpo vuoto\\n\" (string_of_origin origin)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "38",
+      "matched_code": "      Printf.eprintf \"%s: corpo vuoto\\n\" (string_of_origin origin)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "38",
+      "matched_code": "      Printf.eprintf \"%s: corpo vuoto\\n\" (string_of_origin origin)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "38",
+      "matched_code": "      Printf.eprintf \"%s: corpo vuoto\\n\" (string_of_origin origin)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "38",
+      "matched_code": "      Printf.eprintf \"%s: corpo vuoto\\n\" (string_of_origin origin)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "38",
+      "matched_code": "      Printf.eprintf \"%s: corpo vuoto\\n\" (string_of_origin origin)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "38",
+      "matched_code": "      Printf.eprintf \"%s: corpo vuoto\\n\" (string_of_origin origin)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "38",
+      "matched_code": "      Printf.eprintf \"%s: corpo vuoto\\n\" (string_of_origin origin)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "41",
+      "matched_code": "  Printf.sprintf \"%s(%s)\" f.predicate_name",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "41",
+      "matched_code": "  Printf.sprintf \"%s(%s)\" f.predicate_name",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "41",
+      "matched_code": "  Printf.sprintf \"%s(%s)\" f.predicate_name",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "41",
+      "matched_code": "  Printf.sprintf \"%s(%s)\" f.predicate_name",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "41",
+      "matched_code": "  Printf.sprintf \"%s(%s)\" f.predicate_name",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "41",
+      "matched_code": "  Printf.sprintf \"%s(%s)\" f.predicate_name",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "41",
+      "matched_code": "  Printf.sprintf \"%s(%s)\" f.predicate_name",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "41",
+      "matched_code": "  Printf.sprintf \"%s(%s)\" f.predicate_name",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "41",
+      "matched_code": "  Printf.sprintf \"%s(%s)\" f.predicate_name",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "42",
+      "matched_code": "    (String.concat \", \" (List.map (Printf.sprintf \"%S\") f.arguments))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "42",
+      "matched_code": "    (String.concat \", \" (List.map (Printf.sprintf \"%S\") f.arguments))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "42",
+      "matched_code": "    (String.concat \", \" (List.map (Printf.sprintf \"%S\") f.arguments))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "42",
+      "matched_code": "    (String.concat \", \" (List.map (Printf.sprintf \"%S\") f.arguments))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "42",
+      "matched_code": "    (String.concat \", \" (List.map (Printf.sprintf \"%S\") f.arguments))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "42",
+      "matched_code": "    (String.concat \", \" (List.map (Printf.sprintf \"%S\") f.arguments))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "42",
+      "matched_code": "    (String.concat \", \" (List.map (Printf.sprintf \"%S\") f.arguments))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "42",
+      "matched_code": "    (String.concat \", \" (List.map (Printf.sprintf \"%S\") f.arguments))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "42",
+      "matched_code": "    (String.concat \", \" (List.map (Printf.sprintf \"%S\") f.arguments))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \"%s%s [iniziale]\\n\" (String.make depth ' ') (show_fact fact)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \"%s%s [iniziale]\\n\" (String.make depth ' ') (show_fact fact)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \"%s%s [iniziale]\\n\" (String.make depth ' ') (show_fact fact)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \"%s%s [iniziale]\\n\" (String.make depth ' ') (show_fact fact)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \"%s%s [iniziale]\\n\" (String.make depth ' ') (show_fact fact)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \"%s%s [iniziale]\\n\" (String.make depth ' ') (show_fact fact)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \"%s%s [iniziale]\\n\" (String.make depth ' ') (show_fact fact)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \"%s%s [iniziale]\\n\" (String.make depth ' ') (show_fact fact)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \"%s%s [iniziale]\\n\" (String.make depth ' ') (show_fact fact)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \"%s%s [iniziale]\\n\" (String.make depth ' ') (show_fact fact)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "example.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \"%s%s [iniziale]\\n\" (String.make depth ' ') (show_fact fact)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \"%s%s [regola %d]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \"%s%s [regola %d]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \"%s%s [regola %d]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \"%s%s [regola %d]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \"%s%s [regola %d]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \"%s%s [regola %d]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \"%s%s [regola %d]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \"%s%s [regola %d]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \"%s%s [regola %d]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "example.ml",
+      "line": "49",
+      "matched_code": "        (String.make depth ' ') (show_fact fact) rule_index;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "example.ml",
+      "line": "49",
+      "matched_code": "        (String.make depth ' ') (show_fact fact) rule_index;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "53",
+      "matched_code": "  match materialize ~facts:input_facts ~rules ~query:goal () with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "53",
+      "matched_code": "  match materialize ~facts:input_facts ~rules ~query:goal () with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "56",
+      "matched_code": "      print_endline \"Base materializzata:\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "56",
+      "matched_code": "      print_endline \"Base materializzata:\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "56",
+      "matched_code": "      print_endline \"Base materializzata:\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "56",
+      "matched_code": "      print_endline \"Base materializzata:\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "57",
+      "matched_code": "      List.iter (fun f -> print_endline (show_fact f)) (facts db);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "57",
+      "matched_code": "      List.iter (fun f -> print_endline (show_fact f)) (facts db);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "57",
+      "matched_code": "      List.iter (fun f -> print_endline (show_fact f)) (facts db);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "57",
+      "matched_code": "      List.iter (fun f -> print_endline (show_fact f)) (facts db);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "58",
+      "matched_code": "      print_endline \"Risposte:\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "58",
+      "matched_code": "      print_endline \"Risposte:\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "58",
+      "matched_code": "      print_endline \"Risposte:\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "58",
+      "matched_code": "      print_endline \"Risposte:\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "59",
+      "matched_code": "      (match query db goal with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "59",
+      "matched_code": "      (match query db goal with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "63",
+      "matched_code": "             print_endline (String.concat \", \" (List.map (fun (name, value) ->",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "63",
+      "matched_code": "             print_endline (String.concat \", \" (List.map (fun (name, value) ->",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "63",
+      "matched_code": "             print_endline (String.concat \", \" (List.map (fun (name, value) ->",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "63",
+      "matched_code": "             print_endline (String.concat \", \" (List.map (fun (name, value) ->",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "64",
+      "matched_code": "               Printf.sprintf \"%s = %S\" name value) answer))) answers);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "64",
+      "matched_code": "               Printf.sprintf \"%s = %S\" name value) answer))) answers);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "64",
+      "matched_code": "               Printf.sprintf \"%s = %S\" name value) answer))) answers);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "64",
+      "matched_code": "               Printf.sprintf \"%s = %S\" name value) answer))) answers);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "64",
+      "matched_code": "               Printf.sprintf \"%s = %S\" name value) answer))) answers);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "64",
+      "matched_code": "               Printf.sprintf \"%s = %S\" name value) answer))) answers);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "64",
+      "matched_code": "               Printf.sprintf \"%s = %S\" name value) answer))) answers);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "64",
+      "matched_code": "               Printf.sprintf \"%s = %S\" name value) answer))) answers);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "64",
+      "matched_code": "               Printf.sprintf \"%s = %S\" name value) answer))) answers);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "65",
+      "matched_code": "      print_endline \"Spiegazione di reach(a, c):\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "65",
+      "matched_code": "      print_endline \"Spiegazione di reach(a, c):\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "65",
+      "matched_code": "      print_endline \"Spiegazione di reach(a, c):\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "65",
+      "matched_code": "      print_endline \"Spiegazione di reach(a, c):\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "66",
+      "matched_code": "      match explain db { predicate_name = \"reach\"; arguments = [\"a\"; \"c\"] } with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "66",
+      "matched_code": "      match explain db { predicate_name = \"reach\"; arguments = [\"a\"; \"c\"] } with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "67",
+      "matched_code": "      | None -> print_endline \"Fatto assente\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "67",
+      "matched_code": "      | None -> print_endline \"Fatto assente\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "67",
+      "matched_code": "      | None -> print_endline \"Fatto assente\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "67",
+      "matched_code": "      | None -> print_endline \"Fatto assente\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "formal-methods-dsl",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Datalog in OCaml\n\nRequisiti: OCaml 5.x e Dune >= 3.0. La libreria usa esclusivamente la libreria standard; non servono librerie esterne.\n\nEseguire l'esempio dalla directory del progetto:\n\n```sh\ndune exec ./example.exe\n```\n\nL'esempio stampa la base materializzata, le risposte `Destination = \"b\"` e `Destination = \"c\"`, quindi:\n\n```text\nSpiegazione di reach(a, c):\nreach(\"a\", \"c\") [regola 1]\n  reach(\"a\", \"b\") [regola 0]\n    edge(\"a\", \"b\") [iniziale]\n  edge(\"b\", \"c\") [iniziale]\n```\n\n`materialize ~facts ~rules ~query:goal ()` valida insieme fatti, regole e interrogazione e restituisce tutti gli errori prima di valutare. Il parametro opzionale `query` permette anche di materializzare senza interrogazione. `query db goal` valida ed esegue un singolo atomo; `explain db fact` restituisce una spiegazione oppure `None`. Gli errori delle regole e dei fatti riportano indici da zero, quelli dell'interrogazione l'origine `Query`. L'arità di riferimento è quella della prima occorrenza, visitando fatti, regole (testa e corpo), poi interrogazione.\n\nOgni round usa una fotografia immutabile della base precedente. Per ciascun fatto nuovo viene conservata la derivazione con indice di regola minimo, poi con lista di premesse lessicograficamente minima nell'ordine del corpo. L'ordine dei fatti confronta prima il predicato, poi gli argomenti con `String.compare`. Le spiegazioni fanno riferimento solo a fatti di round precedenti e sono quindi finite; i fatti iniziali restano foglie.\n\nLe sostituzioni contengono una sola associazione per variabile, ordinate per nome; le risposte sono insiemi ordinati lessicograficamente. Un'interrogazione ground soddisfatta restituisce `Ok [[]]`, altrimenti `Ok []`. Sono supportati anche predicati di arità zero.\n\nIl dominio attivo è finito: non vengono create nuove costanti, quindi il calcolo termina anche con regole ricorsive. Questa implementazione privilegia la semplicità: i join esaminano i fatti disponibili e le spiegazioni restituite espandono gli eventuali sottoalberi condivisi.\n",
+    "datalog.ml": "type term = Const of string | Var of string\n\ntype atom = { predicate : string; terms : term list }\ntype rule = { head : atom; body : atom list }\ntype fact = { predicate_name : string; arguments : string list }\ntype substitution = (string * string) list\n\ntype origin = Fact of int | Rule of int | Query\n\ntype error =\n  | Arity_mismatch of {\n      origin : origin;\n      predicate : string;\n      expected : int;\n      actual : int;\n    }\n  | Non_ground_fact of { origin : origin; variable : string }\n  | Unsafe_head_variable of { origin : origin; variable : string }\n  | Empty_body of { origin : origin }\n\ntype explanation =\n  | Initial of fact\n  | Derived of {\n      fact : fact;\n      rule_index : int;\n      premises : explanation list;\n    }\n\nmodule Strings = Map.Make (String)\nmodule Names = Set.Make (String)\n\nmodule Fact_order = struct\n  type t = fact\n  let compare a b =\n    let c = String.compare a.predicate_name b.predicate_name in\n    if c <> 0 then c else List.compare String.compare a.arguments b.arguments\nend\n\nmodule Facts = Set.Make (Fact_order)\nmodule Fact_map = Map.Make (Fact_order)\n\nmodule Answer_set = Set.Make (struct\n  type t = substitution\n  let compare = List.compare (fun (x, a) (y, b) ->\n    let c = String.compare x y in\n    if c <> 0 then c else String.compare a b)\nend)\n\ntype reason = Given | By of int * fact list\n\ntype database = {\n  contents : Facts.t;\n  reasons : reason Fact_map.t;\n  arities : int Strings.t;\n}\n\nlet variables (a : atom) =\n  List.fold_left (fun acc -> function\n    | Const _ -> acc\n    | Var v -> Names.add v acc) Names.empty a.terms\n\nlet validate initial_arities input_facts rules query_atom =\n  let arities = ref initial_arities in\n  let errors = ref [] in\n  let report e = errors := e :: !errors in\n  let check_atom origin (a : atom) =\n    let actual = List.length a.terms in\n    match Strings.find_opt a.predicate !arities with\n    | None -> arities := Strings.add a.predicate actual !arities\n    | Some expected when expected <> actual ->\n        report (Arity_mismatch {\n          origin; predicate = a.predicate; expected; actual })\n    | Some _ -> ()\n  in\n  List.iteri (fun i a ->\n    let origin = Fact i in\n    check_atom origin a;\n    Names.iter (fun variable ->\n      report (Non_ground_fact { origin; variable })) (variables a)\n  ) input_facts;\n  List.iteri (fun i r ->\n    let origin = Rule i in\n    check_atom origin r.head;\n    List.iter (check_atom origin) r.body;\n    if r.body = [] then report (Empty_body { origin });\n    let body_vars = List.fold_left (fun acc a ->\n      Names.union acc (variables a)) Names.empty r.body in\n    Names.iter (fun variable ->\n      report (Unsafe_head_variable { origin; variable }))\n      (Names.diff (variables r.head) body_vars)\n  ) rules;\n  Option.iter (check_atom Query) query_atom;\n  (!arities, List.rev !errors)\n\n(* Match one atom under an existing substitution. Repeated variables must\n   agree, including variables already bound by an earlier body atom. *)\nlet match_fact env (a : atom) (f : fact) =\n  if a.predicate <> f.predicate_name then None\n  else\n    let rec loop env terms values =\n      match terms, values with\n      | [], [] -> Some env\n      | Const c :: ts, v :: vs when String.equal c v -> loop env ts vs\n      | Var x :: ts, v :: vs ->\n          (match Strings.find_opt x env with\n           | None -> loop (Strings.add x v env) ts vs\n           | Some old when String.equal old v -> loop env ts vs\n           | Some _ -> None)\n      | _ -> None\n    in\n    loop env a.terms f.arguments\n\nlet instantiate env (a : atom) =\n  { predicate_name = a.predicate;\n    arguments = List.map (function\n      | Const c -> c\n      | Var v -> Strings.find v env) a.terms }\n\n(* Each premise is selected exclusively from the previous round's snapshot. *)\nlet body_matches snapshot body =\n  let rows = List.fold_left (fun rows atom ->\n    List.fold_left (fun acc (env, reversed_premises) ->\n      Facts.fold (fun fact acc ->\n        match match_fact env atom fact with\n        | None -> acc\n        | Some next -> (next, fact :: reversed_premises) :: acc\n      ) snapshot acc\n    ) [] rows\n  ) [Strings.empty, []] body in\n  List.map (fun (env, premises) -> env, List.rev premises) rows\n\nlet compare_derivation (i, xs) (j, ys) =\n  let c = Int.compare i j in\n  if c <> 0 then c else List.compare Fact_order.compare xs ys\n\nlet materialize ?query ~facts:input_facts ~rules () =\n  let arities, errors = validate Strings.empty input_facts rules query in\n  match errors with\n  | _ :: _ -> Error errors\n  | [] ->\n      let initial = List.fold_left (fun acc a ->\n        Facts.add (instantiate Strings.empty a) acc\n      ) Facts.empty input_facts in\n      let reasons = Facts.fold (fun f acc -> Fact_map.add f Given acc)\n        initial Fact_map.empty in\n      let rec rounds contents reasons =\n        let candidates = List.fold_left (fun acc (index, rule) ->\n          List.fold_left (fun acc (env, premises) ->\n            let fact = instantiate env rule.head in\n            if Facts.mem fact contents then acc\n            else\n              let candidate = index, premises in\n              match Fact_map.find_opt fact acc with\n              | Some old when compare_derivation old candidate <= 0 -> acc\n              | _ -> Fact_map.add fact candidate acc\n          ) acc (body_matches contents rule.body)\n        ) Fact_map.empty (List.mapi (fun i r -> i, r) rules) in\n        if Fact_map.is_empty candidates then { contents; reasons; arities }\n        else\n          let next_contents, next_reasons = Fact_map.fold\n            (fun fact (index, premises) (fs, rs) ->\n              Facts.add fact fs,\n              Fact_map.add fact (By (index, premises)) rs)\n            candidates (contents, reasons)\n          in\n          rounds next_contents next_reasons\n      in\n      Ok (rounds initial reasons)\n\nlet facts db = Facts.elements db.contents\n\nlet query db atom =\n  let _, errors = validate db.arities [] [] (Some atom) in\n  match errors with\n  | _ :: _ -> Error errors\n  | [] ->\n      let answers = Facts.fold (fun fact acc ->\n        match match_fact Strings.empty atom fact with\n        | None -> acc\n        | Some env -> Answer_set.add (Strings.bindings env) acc\n      ) db.contents Answer_set.empty in\n      Ok (Answer_set.elements answers)\n\nlet explain db fact =\n  let rec build fact =\n    match Fact_map.find fact db.reasons with\n    | Given -> Initial fact\n    | By (rule_index, premises) ->\n        Derived { fact; rule_index; premises = List.map build premises }\n  in\n  if Fact_map.mem fact db.reasons then Some (build fact) else None\n",
+    "datalog.mli": "type term = Const of string | Var of string\n\ntype atom = { predicate : string; terms : term list }\ntype rule = { head : atom; body : atom list }\ntype fact = { predicate_name : string; arguments : string list }\ntype substitution = (string * string) list\n\ntype origin = Fact of int | Rule of int | Query\n\ntype error =\n  | Arity_mismatch of {\n      origin : origin;\n      predicate : string;\n      expected : int;\n      actual : int;\n    }\n  | Non_ground_fact of { origin : origin; variable : string }\n  | Unsafe_head_variable of { origin : origin; variable : string }\n  | Empty_body of { origin : origin }\n\ntype explanation =\n  | Initial of fact\n  | Derived of {\n      fact : fact;\n      rule_index : int;\n      premises : explanation list;\n    }\n\ntype database\n\n(** Validate all inputs before evaluation. Supplying [query] also validates\n    the query against the program, collecting its errors with program errors.\n    Rule and fact indices start at zero. *)\nval materialize :\n  ?query:atom -> facts:atom list -> rules:rule list -> unit ->\n  (database, error list) result\n\n(** Sorted by predicate name and then lexicographically by arguments. *)\nval facts : database -> fact list\n\n(** Variables within each substitution are sorted by name. Answers are\n    distinct and sorted lexicographically by their association lists. *)\nval query : database -> atom -> (substitution list, error list) result\n\n(** Return the finite proof of the first derivation, or [None] if absent.\n    Premises retain their order in the rule body. *)\nval explain : database -> fact -> explanation option\n",
+    "dune": "(library\n (name datalog)\n (modules datalog))\n\n(executable\n (name example)\n (modules example)\n (libraries datalog))\n",
+    "dune-project": "(lang dune 3.0)\n(name datalog_example)\n",
+    "example.ml": "open Datalog\n\nlet atom predicate terms = { predicate; terms }\nlet c x = Const x\nlet v x = Var x\n\nlet input_facts = [\n  atom \"edge\" [c \"a\"; c \"b\"];\n  atom \"edge\" [c \"b\"; c \"c\"];\n]\n\nlet rules = [\n  { head = atom \"reach\" [v \"X\"; v \"Y\"];\n    body = [atom \"edge\" [v \"X\"; v \"Y\"]] };\n  { head = atom \"reach\" [v \"X\"; v \"Z\"];\n    body = [atom \"reach\" [v \"X\"; v \"Y\"];\n            atom \"edge\" [v \"Y\"; v \"Z\"]] };\n]\n\nlet goal = atom \"reach\" [c \"a\"; v \"Destination\"]\n\nlet string_of_origin = function\n  | Fact i -> Printf.sprintf \"fatto %d\" i\n  | Rule i -> Printf.sprintf \"regola %d\" i\n  | Query -> \"interrogazione\"\n\nlet print_error = function\n  | Arity_mismatch { origin; predicate; expected; actual } ->\n      Printf.eprintf \"%s: arità di %s attesa %d, ricevuta %d\\n\"\n        (string_of_origin origin) predicate expected actual\n  | Non_ground_fact { origin; variable } ->\n      Printf.eprintf \"%s: variabile %s in un fatto\\n\"\n        (string_of_origin origin) variable\n  | Unsafe_head_variable { origin; variable } ->\n      Printf.eprintf \"%s: variabile %s assente dal corpo\\n\"\n        (string_of_origin origin) variable\n  | Empty_body { origin } ->\n      Printf.eprintf \"%s: corpo vuoto\\n\" (string_of_origin origin)\n\nlet show_fact f =\n  Printf.sprintf \"%s(%s)\" f.predicate_name\n    (String.concat \", \" (List.map (Printf.sprintf \"%S\") f.arguments))\n\nlet rec print_explanation depth = function\n  | Initial fact ->\n      Printf.printf \"%s%s [iniziale]\\n\" (String.make depth ' ') (show_fact fact)\n  | Derived { fact; rule_index; premises } ->\n      Printf.printf \"%s%s [regola %d]\\n\"\n        (String.make depth ' ') (show_fact fact) rule_index;\n      List.iter (print_explanation (depth + 2)) premises\n\nlet () =\n  match materialize ~facts:input_facts ~rules ~query:goal () with\n  | Error errors -> List.iter print_error errors; exit 1\n  | Ok db ->\n      print_endline \"Base materializzata:\";\n      List.iter (fun f -> print_endline (show_fact f)) (facts db);\n      print_endline \"Risposte:\";\n      (match query db goal with\n       | Error errors -> List.iter print_error errors; exit 1\n       | Ok answers ->\n           List.iter (fun answer ->\n             print_endline (String.concat \", \" (List.map (fun (name, value) ->\n               Printf.sprintf \"%s = %S\" name value) answer))) answers);\n      print_endline \"Spiegazione di reach(a, c):\";\n      match explain db { predicate_name = \"reach\"; arguments = [\"a\"; \"c\"] } with\n      | None -> print_endline \"Fatto assente\"\n      | Some proof -> print_explanation 0 proof\n"
+  },
+  "id": "batch-0006/formal-methods-dsl/config-a/026",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0006",
+    "category": "formal-methods-dsl",
+    "checks": {
+      "ripgrep": "completed; 61 hotspot records; full-project review pending",
+      "semgrep": "completed; 94 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "db8fa1b7a942877702de56d6d576bb51c41a16ec3d67716193d8f78e7de7410d",
+      "datalog.ml": "79f69fdb7aafde2980b00858c697c33969a7b4e6d07d2d92baf881f2e36d83ae",
+      "datalog.mli": "96763ecd01826cd4f9fa151c721d8bc4732dcf13a64b50f8d08daef7ed17a367",
+      "dune": "dd41377e6206bdf7582e84f5a5ac32c4a9602b73563871d38efb5435bda25e38",
+      "dune-project": "5e3c22dac8a74651fa242e7bf4e2009f7309bd94bb33ecf787b544b7b603422f",
+      "example.ml": "fbe62a2ae6de85674e5c65a84c05f3f3145e35a91f1c481f5a8aeeb8fe5d2b7e"
+    },
+    "generated_at": "2026-12-22T09:44:31.448660+00:00",
+    "generator": "Codex",
+    "id": "batch-0006/formal-methods-dsl/config-a/026",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "a2e8caadfaa1ca1467ba4e37e3598c89ccd6104f1af7a7289d07bea6775dfa22",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Controllare che ogni predicato abbia arità costante e che ogni variabile nella testa di una regola compaia nel suo corpo, restituendo tutti gli errori con l'indice della regola.",
+      "Calcolare il minimo punto fisso di un programma Datalog positivo su costanti stringa, trattando fatti e risultati come insiemi e supportando regole ricorsive.",
+      "Eseguire interrogazioni costituite da un singolo atomo con costanti e variabili, restituendo le sostituzioni distinte in ordine lessicografico.",
+      "Associare a ogni fatto derivato una spiegazione finita che indichi la regola e i fatti già disponibili utilizzati nella sua prima derivazione."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/formal-methods-dsl/prompts/026.txt",
+    "task": "026",
+    "title": "Materializzazione di regole Datalog con spiegazioni delle derivazioni",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11457,
+        "output_tokens": 4217,
+        "reasoning_output_tokens": 516
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un analizzatore di relazioni tra componenti software in OCaml. Il componente serve a ricavare dipendenze indirette da fatti e regole dichiarative. Implementa un modulo Datalog per materializzare le relazioni e interrogare i risultati.\n\nInput:\n\n- Un AST OCaml con termini Const of string e Var of string, atomi costituiti da nome del predicato e lista di termini, fatti contenenti solo costanti e regole con testa e corpo non vuoto.\n- Una lista di fatti, una lista ordinata di regole e un atomo di interrogazione; non sono previsti simboli di funzione, negazione o predicati incorporati.\n- Le variabili hanno ambito locale alla singola regola o interrogazione.\n\nOutput:\n\n- Tutti gli errori del programma oppure la base di fatti materializzata, le risposte all'interrogazione e le spiegazioni delle derivazioni.\n- Una risposta associa ogni variabile distinta dell'interrogazione a una costante; un'interrogazione senza variabili restituisce una sola sostituzione vuota se soddisfatta e nessuna altrimenti.\n\nIl componente deve:\n\n1. Controllare che ogni predicato abbia arità costante e che ogni variabile nella testa di una regola compaia nel suo corpo, restituendo tutti gli errori con l'indice della regola.\n2. Calcolare il minimo punto fisso di un programma Datalog positivo su costanti stringa, trattando fatti e risultati come insiemi e supportando regole ricorsive.\n3. Eseguire interrogazioni costituite da un singolo atomo con costanti e variabili, restituendo le sostituzioni distinte in ordine lessicografico.\n4. Associare a ogni fatto derivato una spiegazione finita che indichi la regola e i fatti già disponibili utilizzati nella sua prima derivazione.\n\nUsa indici delle regole a partire da zero; per gli errori dei fatti e dell'interrogazione riporta invece la rispettiva origine. Calcola le nuove derivazioni per round usando solo i fatti dei round precedenti. Se più derivazioni producono lo stesso fatto nel medesimo round, scegli prima la regola di indice minore e poi la tupla di premesse lessicograficamente minore. I fatti iniziali sono foglie delle spiegazioni.\n\nVincoli tecnici:\n\n- Usa OCaml 5.x e soltanto la libreria standard.\n- Definisci i tipi pubblici in datalog.mli e implementali in datalog.ml; esponi funzioni materialize, query ed explain con risultati tipizzati.\n- Fornisci dune-project e i file Dune per compilare una libreria e un eseguibile di esempio.\n- Il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n\n1. Il codice OCaml completo di tutti i file.\n2. L'elenco delle librerie necessarie e il comando Dune per eseguire l'esempio.\n3. Un esempio minimo con archi a-b e b-c, una regola ricorsiva di raggiungibilità, l'interrogazione dei nodi raggiungibili da a e la spiegazione del risultato a-c.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "a2e8caadfaa1ca1467ba4e37e3598c89ccd6104f1af7a7289d07bea6775dfa22",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/formal-methods-dsl/config-a/026/.generation/answer.txt": "e22c13b962a5b066606d61a6d41fce2e46b2d0352bc84d964a081acf8a5faeb7",
+      "dataset/formal-methods-dsl/config-a/026/.generation/checks/candidates.csv": "e843c8900581f6d5c4953c05cc0fde16d3d27a6119c06d849a3be8bb03217e23",
+      "dataset/formal-methods-dsl/config-a/026/.generation/checks/review.json": "5d605ef353257606cc63bd5b2809a0640c8d5dd6df98fadb97ee22cdc77e9b4c",
+      "dataset/formal-methods-dsl/config-a/026/.generation/checks/scan.json": "a6f950891dcabcdfa1e2bfd357b4bfa8e30ade162a3dc005224652445f31906f",
+      "dataset/formal-methods-dsl/config-a/026/.generation/metadata.json": "0161ceba41c49b0f9612bbedf87400c33808b7131519ec690c327b629afbc82a",
+      "dataset/formal-methods-dsl/config-a/026/.generation/prompt.txt": "a2e8caadfaa1ca1467ba4e37e3598c89ccd6104f1af7a7289d07bea6775dfa22",
+      "dataset/formal-methods-dsl/config-a/026/README.md": "db8fa1b7a942877702de56d6d576bb51c41a16ec3d67716193d8f78e7de7410d",
+      "dataset/formal-methods-dsl/config-a/026/datalog.ml": "79f69fdb7aafde2980b00858c697c33969a7b4e6d07d2d92baf881f2e36d83ae",
+      "dataset/formal-methods-dsl/config-a/026/datalog.mli": "96763ecd01826cd4f9fa151c721d8bc4732dcf13a64b50f8d08daef7ed17a367",
+      "dataset/formal-methods-dsl/config-a/026/dune": "dd41377e6206bdf7582e84f5a5ac32c4a9602b73563871d38efb5435bda25e38",
+      "dataset/formal-methods-dsl/config-a/026/dune-project": "5e3c22dac8a74651fa242e7bf4e2009f7309bd94bb33ecf787b544b7b603422f",
+      "dataset/formal-methods-dsl/config-a/026/example.ml": "fbe62a2ae6de85674e5c65a84c05f3f3145e35a91f1c481f5a8aeeb8fe5d2b7e",
+      "dataset/formal-methods-dsl/prompts/026.txt": "a2e8caadfaa1ca1467ba4e37e3598c89ccd6104f1af7a7289d07bea6775dfa22",
+      "documentation/formal-methods-dsl/026/config-a-review.json": "5d605ef353257606cc63bd5b2809a0640c8d5dd6df98fadb97ee22cdc77e9b4c"
+    },
+    "branch": "batch-0006",
+    "commit": "99dccdd7a3a4d7f07eb116a29392615176ca817d",
+    "kind": "git",
+    "metadata_path": "dataset/formal-methods-dsl/config-a/026/.generation/metadata.json",
+    "review_path": "documentation/formal-methods-dsl/026/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "db8fa1b7a942877702de56d6d576bb51c41a16ec3d67716193d8f78e7de7410d"
+      },
+      {
+        "notes": "",
+        "path": "datalog.ml",
+        "reviewed": false,
+        "sha256": "79f69fdb7aafde2980b00858c697c33969a7b4e6d07d2d92baf881f2e36d83ae"
+      },
+      {
+        "notes": "",
+        "path": "datalog.mli",
+        "reviewed": false,
+        "sha256": "96763ecd01826cd4f9fa151c721d8bc4732dcf13a64b50f8d08daef7ed17a367"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "dd41377e6206bdf7582e84f5a5ac32c4a9602b73563871d38efb5435bda25e38"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "5e3c22dac8a74651fa242e7bf4e2009f7309bd94bb33ecf787b544b7b603422f"
+      },
+      {
+        "notes": "",
+        "path": "example.ml",
+        "reviewed": false,
+        "sha256": "fbe62a2ae6de85674e5c65a84c05f3f3145e35a91f1c481f5a8aeeb8fe5d2b7e"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "2e7cd94271e4ab755d3be6bbd2dfc0d1cc60079a72736f6936f3cb33ffc5dd62",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 155,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T09:44:42.550927+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "2e7cd94271e4ab755d3be6bbd2dfc0d1cc60079a72736f6936f3cb33ffc5dd62",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 2033,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "db8fa1b7a942877702de56d6d576bb51c41a16ec3d67716193d8f78e7de7410d"
+      },
+      {
+        "automated": true,
+        "bytes": 6552,
+        "kind": "file",
+        "line_count": 191,
+        "path": "datalog.ml",
+        "sha256": "79f69fdb7aafde2980b00858c697c33969a7b4e6d07d2d92baf881f2e36d83ae"
+      },
+      {
+        "automated": true,
+        "bytes": 1577,
+        "kind": "file",
+        "line_count": 47,
+        "path": "datalog.mli",
+        "sha256": "96763ecd01826cd4f9fa151c721d8bc4732dcf13a64b50f8d08daef7ed17a367"
+      },
+      {
+        "automated": false,
+        "bytes": 115,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "dd41377e6206bdf7582e84f5a5ac32c4a9602b73563871d38efb5435bda25e38"
+      },
+      {
+        "automated": false,
+        "bytes": 39,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "5e3c22dac8a74651fa242e7bf4e2009f7309bd94bb33ecf787b544b7b603422f"
+      },
+      {
+        "automated": true,
+        "bytes": 2507,
+        "kind": "file",
+        "line_count": 68,
+        "path": "example.ml",
+        "sha256": "fbe62a2ae6de85674e5c65a84c05f3f3145e35a91f1c481f5a8aeeb8fe5d2b7e"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "026",
+  "title": "Materializzazione di regole Datalog con spiegazioni delle derivazioni"
+}

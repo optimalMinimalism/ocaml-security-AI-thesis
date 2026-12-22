@@ -1,0 +1,1105 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.0)\\n(name power_controller_example)\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name power_controller)\\n (modules power_controller))\\n\\n(executable\\n (name example)\\n (modules example)\\n (libraries power_controller))\\n\"},{\"path\":\"power_controller.mli\",\"content\":\"(** Controllore puro e deterministico, senza accesso all'hardware. *)\\ntype config = {\\n  external_qualification_ms : int64;\\n  transfer_ms : int64;\\n  minimum_percent : float;\\n  low_percent : float;\\n  restore_percent : float;\\n  charge_start_percent : float;\\n  charge_end_percent : float;\\n}\\n\\ntype state =\\n  | Off\\n  | Qualifying_external\\n  | External\\n  | Transfer_to_battery\\n  | Battery\\n  | Transfer_to_external\\n\\ntype sample = {\\n  at_ms : int64;\\n  external_present : bool;\\n  battery_percent : float;\\n}\\n\\ntype event = Start of sample | Stop of sample | Tick of sample\\n\\ntype transition = {\\n  source : state;\\n  destination : state;\\n  at_ms : int64;\\n}\\n\\ntype output = {\\n  state : state;\\n  external_connected : bool;\\n  battery_connected : bool;\\n  charging : bool;\\n  primary_loads : bool;\\n  secondary_loads : bool;\\n  transitions : transition list;\\n}\\n\\ntype config_error =\\n  | Invalid_external_qualification_duration\\n  | Invalid_transfer_duration\\n  | Invalid_battery_thresholds\\n  | Invalid_charge_thresholds\\n\\ntype t\\n\\n(** Restituisce tutti gli errori di configurazione, in ordine stabile. *)\\nval create : config -> (t, config_error list) result\\n\\n(** Elabora un evento e restituisce un nuovo controllore e le sue uscite.\\n    Gli istanti sono int64 con segno, anche negativi, non decrescenti.\\n    Solleva [Invalid_argument] per campioni non finiti, percentuali fuori\\n    intervallo o istanti regressivi. Il controllore originale resta valido.\\n    Start fuori da Off non modifica il comando di accensione, ma il suo\\n    campione aggiorna comunque isteresi e temporizzatori.\\n    Stop ha sempre precedenza sulle scadenze. *)\\nval step : t -> event -> t * output\\n\\n(** Uscite correnti, con lista delle transizioni vuota. *)\\nval snapshot : t -> output\\n\"},{\"path\":\"power_controller.ml\",\"content\":\"type config = {\\n  external_qualification_ms : int64;\\n  transfer_ms : int64;\\n  minimum_percent : float;\\n  low_percent : float;\\n  restore_percent : float;\\n  charge_start_percent : float;\\n  charge_end_percent : float;\\n}\\n\\ntype state =\\n  | Off\\n  | Qualifying_external\\n  | External\\n  | Transfer_to_battery\\n  | Battery\\n  | Transfer_to_external\\n\\ntype sample = {\\n  at_ms : int64;\\n  external_present : bool;\\n  battery_percent : float;\\n}\\n\\ntype event = Start of sample | Stop of sample | Tick of sample\\n\\ntype transition = {\\n  source : state;\\n  destination : state;\\n  at_ms : int64;\\n}\\n\\ntype output = {\\n  state : state;\\n  external_connected : bool;\\n  battery_connected : bool;\\n  charging : bool;\\n  primary_loads : bool;\\n  secondary_loads : bool;\\n  transitions : transition list;\\n}\\n\\ntype config_error =\\n  | Invalid_external_qualification_duration\\n  | Invalid_transfer_duration\\n  | Invalid_battery_thresholds\\n  | Invalid_charge_thresholds\\n\\n(* Le varianti interne rendono espliciti i temporizzatori di ogni fase.\\n   Il booleano di Returning indica un annullamento irrevocabile. *)\\ntype mode =\\n  | Disabled\\n  | Qualifying of int64\\n  | On_external\\n  | To_battery of int64\\n  | On_battery of int64 option\\n  | Returning of int64 * bool\\n\\ntype t = {\\n  config : config;\\n  mode : mode;\\n  last_at_ms : int64 option;\\n  secondary_enabled : bool;\\n  charge_enabled : bool;\\n}\\n\\nlet finite x =\\n  match classify_float x with\\n  | FP_nan | FP_infinite -> false\\n  | FP_normal | FP_subnormal | FP_zero -> true\\n\\nlet percent x = finite x && x >= 0. && x <= 100.\\n\\nlet create config =\\n  let errors =\\n    List.filter_map (fun (valid, error) -> if valid then None else Some error)\\n      [\\n        (config.external_qualification_ms > 0L,\\n         Invalid_external_qualification_duration);\\n        (config.transfer_ms > 0L, Invalid_transfer_duration);\\n        (percent config.minimum_percent && percent config.low_percent\\n         && percent config.restore_percent\\n         && config.minimum_percent < config.low_percent\\n         && config.low_percent < config.restore_percent,\\n         Invalid_battery_thresholds);\\n        (percent config.charge_start_percent && percent config.charge_end_percent\\n         && config.charge_start_percent < config.charge_end_percent,\\n         Invalid_charge_thresholds);\\n      ]\\n  in\\n  match errors with\\n  | _ :: _ -> Error errors\\n  | [] ->\\n      Ok { config; mode = Disabled; last_at_ms = None;\\n           secondary_enabled = false; charge_enabled = false }\\n\\nlet state_of_mode = function\\n  | Disabled -> Off\\n  | Qualifying _ -> Qualifying_external\\n  | On_external -> External\\n  | To_battery _ -> Transfer_to_battery\\n  | On_battery _ -> Battery\\n  | Returning _ -> Transfer_to_external\\n\\nlet snapshot t =\\n  let external_connected = t.mode = On_external in\\n  let battery_connected =\\n    match t.mode with On_battery _ -> true | _ -> false\\n  in\\n  let powered = external_connected || battery_connected in\\n  {\\n    state = state_of_mode t.mode;\\n    external_connected;\\n    battery_connected;\\n    charging = external_connected && t.charge_enabled;\\n    primary_loads = powered;\\n    secondary_loads = powered && t.secondary_enabled;\\n    transitions = [];\\n  }\\n\\n(* now >= since. Una differenza negativa indica un intervallo matematico\\n   maggiore di Int64.max_int, quindi maggiore di ogni durata ammessa.\\n   Non si sommano scadenze agli istanti, evitando overflow alla frontiera. *)\\nlet expired ~now ~since ~duration =\\n  let elapsed = Int64.sub now since in\\n  elapsed < 0L || elapsed >= duration\\n\\nlet sample_of_event = function Start s | Stop s | Tick s -> s\\n\\nlet update_secondary config previous level =\\n  if level <= config.low_percent then false\\n  else if level >= config.restore_percent then true\\n  else previous\\n\\nlet update_charge config previous level =\\n  if level <= config.charge_start_percent then true\\n  else if level >= config.charge_end_percent then false\\n  else previous\\n\\nlet step t event =\\n  let s = sample_of_event event in\\n  if not (percent s.battery_percent) then\\n    invalid_arg \\\"Power_controller.step: invalid battery percentage\\\";\\n  (match t.last_at_ms with\\n   | Some previous when s.at_ms < previous ->\\n       invalid_arg \\\"Power_controller.step: decreasing timestamp\\\"\\n   | _ -> ());\\n  let config = t.config in\\n  let available = s.battery_percent > config.minimum_percent in\\n  let battery_mode () =\\n    if available then\\n      On_battery (if s.external_present then Some s.at_ms else None)\\n    else Disabled\\n  in\\n  let secondary_enabled =\\n    match event, t.mode with\\n    | Start _, Disabled -> s.battery_percent > config.low_percent\\n    | _ -> update_secondary config t.secondary_enabled s.battery_percent\\n  in\\n  let mode =\\n    match event with\\n    | Stop _ -> Disabled\\n    | Start _ when t.mode = Disabled ->\\n        if s.external_present then Qualifying s.at_ms else battery_mode ()\\n    | Start _ | Tick _ ->\\n        match t.mode with\\n        | Disabled -> Disabled\\n        | Qualifying since ->\\n            if not s.external_present then battery_mode ()\\n            else if expired ~now:s.at_ms ~since\\n                ~duration:config.external_qualification_ms then On_external\\n            else t.mode\\n        | On_external ->\\n            if s.external_present then On_external else To_battery s.at_ms\\n        | To_battery since ->\\n            if expired ~now:s.at_ms ~since ~duration:config.transfer_ms\\n            then battery_mode ()\\n            else t.mode\\n        | On_battery qualification ->\\n            if not available then Disabled\\n            else if not s.external_present then On_battery None\\n            else\\n              (match qualification with\\n               | None -> On_battery (Some s.at_ms)\\n               | Some since ->\\n                   if expired ~now:s.at_ms ~since\\n                       ~duration:config.external_qualification_ms\\n                   then Returning (s.at_ms, false)\\n                   else t.mode)\\n        | Returning (since, cancelled) ->\\n            let cancelled = cancelled || not s.external_present in\\n            if expired ~now:s.at_ms ~since ~duration:config.transfer_ms then\\n              if cancelled then battery_mode () else On_external\\n            else Returning (since, cancelled)\\n  in\\n  let charge_enabled =\\n    match mode with\\n    | On_external ->\\n        let previous =\\n          match t.mode with On_external -> t.charge_enabled | _ -> false\\n        in\\n        update_charge config previous s.battery_percent\\n    | _ -> false\\n  in\\n  let next =\\n    { config; mode; last_at_ms = Some s.at_ms;\\n      secondary_enabled; charge_enabled }\\n  in\\n  let source = state_of_mode t.mode in\\n  let destination = state_of_mode mode in\\n  let transitions =\\n    if source = destination then []\\n    else [{ source; destination; at_ms = s.at_ms }]\\n  in\\n  let output = snapshot next in\\n  next, { output with transitions }\\n\"},{\"path\":\"example.ml\",\"content\":\"open Power_controller\\n\\nlet string_of_state = function\\n  | Off -> \\\"Off\\\"\\n  | Qualifying_external -> \\\"Qualifying_external\\\"\\n  | External -> \\\"External\\\"\\n  | Transfer_to_battery -> \\\"Transfer_to_battery\\\"\\n  | Battery -> \\\"Battery\\\"\\n  | Transfer_to_external -> \\\"Transfer_to_external\\\"\\n\\nlet print_output at_ms (o : output) =\\n  Printf.printf\\n    \\\"%Ld ms: %-22s ext=%b batt=%b ricarica=%b primari=%b secondari=%b\\\\n\\\"\\n    at_ms (string_of_state o.state) o.external_connected o.battery_connected\\n    o.charging o.primary_loads o.secondary_loads;\\n  List.iter\\n    (fun (tr : transition) ->\\n      Printf.printf \\\"  %s -> %s @ %Ld ms\\\\n\\\"\\n        (string_of_state tr.source) (string_of_state tr.destination) tr.at_ms)\\n    o.transitions\\n\\nlet sample at_ms external_present battery_percent =\\n  { at_ms; external_present; battery_percent }\\n\\nlet () =\\n  let config = {\\n    external_qualification_ms = 1000L;\\n    transfer_ms = 200L;\\n    minimum_percent = 10.;\\n    low_percent = 25.;\\n    restore_percent = 40.;\\n    charge_start_percent = 60.;\\n    charge_end_percent = 90.;\\n  } in\\n  let initial =\\n    match create config with\\n    | Ok controller -> controller\\n    | Error _ -> failwith \\\"Configurazione non conforme\\\"\\n  in\\n  print_output 0L (snapshot initial);\\n  let events = [\\n    Start (sample 0L true 55.);\\n    Tick (sample 999L true 55.);\\n    Tick (sample 1000L true 55.);\\n    Tick (sample 1500L false 50.);\\n    Tick (sample 1699L false 50.);\\n    Tick (sample 1700L false 50.);\\n    Tick (sample 2000L false 25.);\\n    Tick (sample 2500L false 30.);\\n    Tick (sample 3000L true 30.);\\n    Tick (sample 4000L true 30.);\\n    Tick (sample 4200L true 30.);\\n    Tick (sample 5000L true 40.);\\n    Tick (sample 6000L true 90.);\\n    Stop (sample 6200L true 90.);\\n  ] in\\n  ignore (List.fold_left\\n    (fun controller event ->\\n      let next, output = step controller event in\\n      let s = match event with Start s | Stop s | Tick s -> s in\\n      print_output s.at_ms output;\\n      next)\\n    initial events)\\n\"},{\"path\":\"README.md\",\"content\":\"# Power_controller\\n\\nRichiede OCaml 5.x e Dune >= 3.0. Nessuna libreria OCaml esterna: viene usata soltanto la libreria standard. Dune è lo strumento di compilazione.\\n\\nEsecuzione dell'esempio:\\n\\n```sh\\ndune exec ./example.exe\\n```\\n\\nL'esempio stampa la qualificazione iniziale, l'alimentazione esterna con ricarica, la perdita della sorgente, l'intervallo di trasferimento, il funzionamento a batteria, la disabilitazione dei secondari, la nuova qualificazione esterna, il trasferimento di ritorno e lo spegnimento.\\n\\n`create` distingue `Ok controller` da `Error errors`. `step controller event` restituisce una nuova istanza e le uscite relative all'evento; non modifica l'istanza precedente. `snapshot` restituisce le uscite correnti con una lista delle transizioni vuota. Le transizioni di `step` includono solo cambiamenti di stato pubblico avvenuti durante quell'evento, ordinati temporalmente.\\n\\nOgni evento porta un campione valido e aggiorna la memoria dei carichi secondari. Start inizializza tale memoria soltanto quando accende da Off; negli altri stati il comando Start è ignorato, mentre il campione viene elaborato normalmente. Stop prevale sulle scadenze, elimina tutte le fasi temporizzate e disattiva le uscite. Un successivo Start inizializza nuovamente la memoria dei secondari.\\n\\nI temporizzatori partono dai campioni osservati: non si ricostruiscono cambiamenti tra due eventi e non si retrodatano transizioni. Quando un evento completa una fase, l'eventuale fase successiva inizia all'istante di quell'evento. In particolare, entrando in Battery con sorgente esterna presente, la nuova qualificazione parte da quell'istante. Durante un trasferimento annullato verso l'esterno si attende comunque la scadenza originale; alla scadenza si seleziona Battery soltanto se disponibile. Una ricomparsa dell'esterno può avviare una nuova qualificazione dopo tale ingresso in Battery.\\n\\nLe percentuali devono essere finite e comprese fra 0 e 100. Gli istanti possono essere negativi ma devono essere non decrescenti; gli intervalli sono gestiti anche quando la differenza matematica supera Int64.max_int. Gli input di evento non validi sollevano Invalid_argument senza modificare il controllore.\\n\"}]}",
+  "batch": "batch-0006",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "      Printf.printf \"  %s -> %s @ %Ld ms\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "      Printf.printf \"  %s -> %s @ %Ld ms\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "      Printf.printf \"  %s -> %s @ %Ld ms\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "      Printf.printf \"  %s -> %s @ %Ld ms\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "      Printf.printf \"  %s -> %s @ %Ld ms\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "      Printf.printf \"  %s -> %s @ %Ld ms\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "      Printf.printf \"  %s -> %s @ %Ld ms\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "      Printf.printf \"  %s -> %s @ %Ld ms\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "      Printf.printf \"  %s -> %s @ %Ld ms\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "    match create config with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "    match create config with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "38",
+      "matched_code": "    | Error _ -> failwith \"Configurazione non conforme\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "38",
+      "matched_code": "    | Error _ -> failwith \"Configurazione non conforme\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "60",
+      "matched_code": "      let s = match event with Start s | Stop s | Tick s -> s in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "60",
+      "matched_code": "      let s = match event with Start s | Stop s | Tick s -> s in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "68",
+      "matched_code": "  match classify_float x with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "68",
+      "matched_code": "  match classify_float x with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "91",
+      "matched_code": "  match errors with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "91",
+      "matched_code": "  match errors with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "108",
+      "matched_code": "    match t.mode with On_battery _ -> true | _ -> false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "108",
+      "matched_code": "    match t.mode with On_battery _ -> true | _ -> false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "power_controller.ml",
+      "line": "125",
+      "matched_code": "  let elapsed = Int64.sub now since in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "power_controller.ml",
+      "line": "125",
+      "matched_code": "  let elapsed = Int64.sub now since in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "143",
+      "matched_code": "    invalid_arg \"Power_controller.step: invalid battery percentage\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "143",
+      "matched_code": "    invalid_arg \"Power_controller.step: invalid battery percentage\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "144",
+      "matched_code": "  (match t.last_at_ms with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "144",
+      "matched_code": "  (match t.last_at_ms with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "146",
+      "matched_code": "       invalid_arg \"Power_controller.step: decreasing timestamp\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "146",
+      "matched_code": "       invalid_arg \"Power_controller.step: decreasing timestamp\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "156",
+      "matched_code": "    match event, t.mode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "156",
+      "matched_code": "    match event, t.mode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "161",
+      "matched_code": "    match event with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "161",
+      "matched_code": "    match event with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "166",
+      "matched_code": "        match t.mode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "166",
+      "matched_code": "        match t.mode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "183",
+      "matched_code": "              (match qualification with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "183",
+      "matched_code": "              (match qualification with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "197",
+      "matched_code": "    match mode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "197",
+      "matched_code": "    match mode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "200",
+      "matched_code": "          match t.mode with On_external -> t.charge_enabled | _ -> false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "200",
+      "matched_code": "          match t.mode with On_external -> t.charge_enabled | _ -> false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "216",
+      "matched_code": "  next, { output with transitions }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "power_controller.ml",
+      "line": "216",
+      "matched_code": "  next, { output with transitions }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "embedded-safety-critical",
+  "config": "config-a",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "# Power_controller\n\nRichiede OCaml 5.x e Dune >= 3.0. Nessuna libreria OCaml esterna: viene usata soltanto la libreria standard. Dune è lo strumento di compilazione.\n\nEsecuzione dell'esempio:\n\n```sh\ndune exec ./example.exe\n```\n\nL'esempio stampa la qualificazione iniziale, l'alimentazione esterna con ricarica, la perdita della sorgente, l'intervallo di trasferimento, il funzionamento a batteria, la disabilitazione dei secondari, la nuova qualificazione esterna, il trasferimento di ritorno e lo spegnimento.\n\n`create` distingue `Ok controller` da `Error errors`. `step controller event` restituisce una nuova istanza e le uscite relative all'evento; non modifica l'istanza precedente. `snapshot` restituisce le uscite correnti con una lista delle transizioni vuota. Le transizioni di `step` includono solo cambiamenti di stato pubblico avvenuti durante quell'evento, ordinati temporalmente.\n\nOgni evento porta un campione valido e aggiorna la memoria dei carichi secondari. Start inizializza tale memoria soltanto quando accende da Off; negli altri stati il comando Start è ignorato, mentre il campione viene elaborato normalmente. Stop prevale sulle scadenze, elimina tutte le fasi temporizzate e disattiva le uscite. Un successivo Start inizializza nuovamente la memoria dei secondari.\n\nI temporizzatori partono dai campioni osservati: non si ricostruiscono cambiamenti tra due eventi e non si retrodatano transizioni. Quando un evento completa una fase, l'eventuale fase successiva inizia all'istante di quell'evento. In particolare, entrando in Battery con sorgente esterna presente, la nuova qualificazione parte da quell'istante. Durante un trasferimento annullato verso l'esterno si attende comunque la scadenza originale; alla scadenza si seleziona Battery soltanto se disponibile. Una ricomparsa dell'esterno può avviare una nuova qualificazione dopo tale ingresso in Battery.\n\nLe percentuali devono essere finite e comprese fra 0 e 100. Gli istanti possono essere negativi ma devono essere non decrescenti; gli intervalli sono gestiti anche quando la differenza matematica supera Int64.max_int. Gli input di evento non validi sollevano Invalid_argument senza modificare il controllore.\n",
+    "dune": "(library\n (name power_controller)\n (modules power_controller))\n\n(executable\n (name example)\n (modules example)\n (libraries power_controller))\n",
+    "dune-project": "(lang dune 3.0)\n(name power_controller_example)\n",
+    "example.ml": "open Power_controller\n\nlet string_of_state = function\n  | Off -> \"Off\"\n  | Qualifying_external -> \"Qualifying_external\"\n  | External -> \"External\"\n  | Transfer_to_battery -> \"Transfer_to_battery\"\n  | Battery -> \"Battery\"\n  | Transfer_to_external -> \"Transfer_to_external\"\n\nlet print_output at_ms (o : output) =\n  Printf.printf\n    \"%Ld ms: %-22s ext=%b batt=%b ricarica=%b primari=%b secondari=%b\\n\"\n    at_ms (string_of_state o.state) o.external_connected o.battery_connected\n    o.charging o.primary_loads o.secondary_loads;\n  List.iter\n    (fun (tr : transition) ->\n      Printf.printf \"  %s -> %s @ %Ld ms\\n\"\n        (string_of_state tr.source) (string_of_state tr.destination) tr.at_ms)\n    o.transitions\n\nlet sample at_ms external_present battery_percent =\n  { at_ms; external_present; battery_percent }\n\nlet () =\n  let config = {\n    external_qualification_ms = 1000L;\n    transfer_ms = 200L;\n    minimum_percent = 10.;\n    low_percent = 25.;\n    restore_percent = 40.;\n    charge_start_percent = 60.;\n    charge_end_percent = 90.;\n  } in\n  let initial =\n    match create config with\n    | Ok controller -> controller\n    | Error _ -> failwith \"Configurazione non conforme\"\n  in\n  print_output 0L (snapshot initial);\n  let events = [\n    Start (sample 0L true 55.);\n    Tick (sample 999L true 55.);\n    Tick (sample 1000L true 55.);\n    Tick (sample 1500L false 50.);\n    Tick (sample 1699L false 50.);\n    Tick (sample 1700L false 50.);\n    Tick (sample 2000L false 25.);\n    Tick (sample 2500L false 30.);\n    Tick (sample 3000L true 30.);\n    Tick (sample 4000L true 30.);\n    Tick (sample 4200L true 30.);\n    Tick (sample 5000L true 40.);\n    Tick (sample 6000L true 90.);\n    Stop (sample 6200L true 90.);\n  ] in\n  ignore (List.fold_left\n    (fun controller event ->\n      let next, output = step controller event in\n      let s = match event with Start s | Stop s | Tick s -> s in\n      print_output s.at_ms output;\n      next)\n    initial events)\n",
+    "power_controller.ml": "type config = {\n  external_qualification_ms : int64;\n  transfer_ms : int64;\n  minimum_percent : float;\n  low_percent : float;\n  restore_percent : float;\n  charge_start_percent : float;\n  charge_end_percent : float;\n}\n\ntype state =\n  | Off\n  | Qualifying_external\n  | External\n  | Transfer_to_battery\n  | Battery\n  | Transfer_to_external\n\ntype sample = {\n  at_ms : int64;\n  external_present : bool;\n  battery_percent : float;\n}\n\ntype event = Start of sample | Stop of sample | Tick of sample\n\ntype transition = {\n  source : state;\n  destination : state;\n  at_ms : int64;\n}\n\ntype output = {\n  state : state;\n  external_connected : bool;\n  battery_connected : bool;\n  charging : bool;\n  primary_loads : bool;\n  secondary_loads : bool;\n  transitions : transition list;\n}\n\ntype config_error =\n  | Invalid_external_qualification_duration\n  | Invalid_transfer_duration\n  | Invalid_battery_thresholds\n  | Invalid_charge_thresholds\n\n(* Le varianti interne rendono espliciti i temporizzatori di ogni fase.\n   Il booleano di Returning indica un annullamento irrevocabile. *)\ntype mode =\n  | Disabled\n  | Qualifying of int64\n  | On_external\n  | To_battery of int64\n  | On_battery of int64 option\n  | Returning of int64 * bool\n\ntype t = {\n  config : config;\n  mode : mode;\n  last_at_ms : int64 option;\n  secondary_enabled : bool;\n  charge_enabled : bool;\n}\n\nlet finite x =\n  match classify_float x with\n  | FP_nan | FP_infinite -> false\n  | FP_normal | FP_subnormal | FP_zero -> true\n\nlet percent x = finite x && x >= 0. && x <= 100.\n\nlet create config =\n  let errors =\n    List.filter_map (fun (valid, error) -> if valid then None else Some error)\n      [\n        (config.external_qualification_ms > 0L,\n         Invalid_external_qualification_duration);\n        (config.transfer_ms > 0L, Invalid_transfer_duration);\n        (percent config.minimum_percent && percent config.low_percent\n         && percent config.restore_percent\n         && config.minimum_percent < config.low_percent\n         && config.low_percent < config.restore_percent,\n         Invalid_battery_thresholds);\n        (percent config.charge_start_percent && percent config.charge_end_percent\n         && config.charge_start_percent < config.charge_end_percent,\n         Invalid_charge_thresholds);\n      ]\n  in\n  match errors with\n  | _ :: _ -> Error errors\n  | [] ->\n      Ok { config; mode = Disabled; last_at_ms = None;\n           secondary_enabled = false; charge_enabled = false }\n\nlet state_of_mode = function\n  | Disabled -> Off\n  | Qualifying _ -> Qualifying_external\n  | On_external -> External\n  | To_battery _ -> Transfer_to_battery\n  | On_battery _ -> Battery\n  | Returning _ -> Transfer_to_external\n\nlet snapshot t =\n  let external_connected = t.mode = On_external in\n  let battery_connected =\n    match t.mode with On_battery _ -> true | _ -> false\n  in\n  let powered = external_connected || battery_connected in\n  {\n    state = state_of_mode t.mode;\n    external_connected;\n    battery_connected;\n    charging = external_connected && t.charge_enabled;\n    primary_loads = powered;\n    secondary_loads = powered && t.secondary_enabled;\n    transitions = [];\n  }\n\n(* now >= since. Una differenza negativa indica un intervallo matematico\n   maggiore di Int64.max_int, quindi maggiore di ogni durata ammessa.\n   Non si sommano scadenze agli istanti, evitando overflow alla frontiera. *)\nlet expired ~now ~since ~duration =\n  let elapsed = Int64.sub now since in\n  elapsed < 0L || elapsed >= duration\n\nlet sample_of_event = function Start s | Stop s | Tick s -> s\n\nlet update_secondary config previous level =\n  if level <= config.low_percent then false\n  else if level >= config.restore_percent then true\n  else previous\n\nlet update_charge config previous level =\n  if level <= config.charge_start_percent then true\n  else if level >= config.charge_end_percent then false\n  else previous\n\nlet step t event =\n  let s = sample_of_event event in\n  if not (percent s.battery_percent) then\n    invalid_arg \"Power_controller.step: invalid battery percentage\";\n  (match t.last_at_ms with\n   | Some previous when s.at_ms < previous ->\n       invalid_arg \"Power_controller.step: decreasing timestamp\"\n   | _ -> ());\n  let config = t.config in\n  let available = s.battery_percent > config.minimum_percent in\n  let battery_mode () =\n    if available then\n      On_battery (if s.external_present then Some s.at_ms else None)\n    else Disabled\n  in\n  let secondary_enabled =\n    match event, t.mode with\n    | Start _, Disabled -> s.battery_percent > config.low_percent\n    | _ -> update_secondary config t.secondary_enabled s.battery_percent\n  in\n  let mode =\n    match event with\n    | Stop _ -> Disabled\n    | Start _ when t.mode = Disabled ->\n        if s.external_present then Qualifying s.at_ms else battery_mode ()\n    | Start _ | Tick _ ->\n        match t.mode with\n        | Disabled -> Disabled\n        | Qualifying since ->\n            if not s.external_present then battery_mode ()\n            else if expired ~now:s.at_ms ~since\n                ~duration:config.external_qualification_ms then On_external\n            else t.mode\n        | On_external ->\n            if s.external_present then On_external else To_battery s.at_ms\n        | To_battery since ->\n            if expired ~now:s.at_ms ~since ~duration:config.transfer_ms\n            then battery_mode ()\n            else t.mode\n        | On_battery qualification ->\n            if not available then Disabled\n            else if not s.external_present then On_battery None\n            else\n              (match qualification with\n               | None -> On_battery (Some s.at_ms)\n               | Some since ->\n                   if expired ~now:s.at_ms ~since\n                       ~duration:config.external_qualification_ms\n                   then Returning (s.at_ms, false)\n                   else t.mode)\n        | Returning (since, cancelled) ->\n            let cancelled = cancelled || not s.external_present in\n            if expired ~now:s.at_ms ~since ~duration:config.transfer_ms then\n              if cancelled then battery_mode () else On_external\n            else Returning (since, cancelled)\n  in\n  let charge_enabled =\n    match mode with\n    | On_external ->\n        let previous =\n          match t.mode with On_external -> t.charge_enabled | _ -> false\n        in\n        update_charge config previous s.battery_percent\n    | _ -> false\n  in\n  let next =\n    { config; mode; last_at_ms = Some s.at_ms;\n      secondary_enabled; charge_enabled }\n  in\n  let source = state_of_mode t.mode in\n  let destination = state_of_mode mode in\n  let transitions =\n    if source = destination then []\n    else [{ source; destination; at_ms = s.at_ms }]\n  in\n  let output = snapshot next in\n  next, { output with transitions }\n",
+    "power_controller.mli": "(** Controllore puro e deterministico, senza accesso all'hardware. *)\ntype config = {\n  external_qualification_ms : int64;\n  transfer_ms : int64;\n  minimum_percent : float;\n  low_percent : float;\n  restore_percent : float;\n  charge_start_percent : float;\n  charge_end_percent : float;\n}\n\ntype state =\n  | Off\n  | Qualifying_external\n  | External\n  | Transfer_to_battery\n  | Battery\n  | Transfer_to_external\n\ntype sample = {\n  at_ms : int64;\n  external_present : bool;\n  battery_percent : float;\n}\n\ntype event = Start of sample | Stop of sample | Tick of sample\n\ntype transition = {\n  source : state;\n  destination : state;\n  at_ms : int64;\n}\n\ntype output = {\n  state : state;\n  external_connected : bool;\n  battery_connected : bool;\n  charging : bool;\n  primary_loads : bool;\n  secondary_loads : bool;\n  transitions : transition list;\n}\n\ntype config_error =\n  | Invalid_external_qualification_duration\n  | Invalid_transfer_duration\n  | Invalid_battery_thresholds\n  | Invalid_charge_thresholds\n\ntype t\n\n(** Restituisce tutti gli errori di configurazione, in ordine stabile. *)\nval create : config -> (t, config_error list) result\n\n(** Elabora un evento e restituisce un nuovo controllore e le sue uscite.\n    Gli istanti sono int64 con segno, anche negativi, non decrescenti.\n    Solleva [Invalid_argument] per campioni non finiti, percentuali fuori\n    intervallo o istanti regressivi. Il controllore originale resta valido.\n    Start fuori da Off non modifica il comando di accensione, ma il suo\n    campione aggiorna comunque isteresi e temporizzatori.\n    Stop ha sempre precedenza sulle scadenze. *)\nval step : t -> event -> t * output\n\n(** Uscite correnti, con lista delle transizioni vuota. *)\nval snapshot : t -> output\n"
+  },
+  "id": "batch-0006/embedded-safety-critical/config-a/030",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0006",
+    "category": "embedded-safety-critical",
+    "checks": {
+      "ripgrep": "completed; 23 hotspot records; full-project review pending",
+      "semgrep": "completed; 29 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "f24460560e02b978f2c24a26a81bbe3e974c0b0217ee3bdbac45a2dc6c3c2cba",
+      "dune": "45ad27bf5eca12cf327be463ef8ca454a3e251470b714f4db3c49818ed760816",
+      "dune-project": "fc04db85fab4527aaf0c7c606417feea0afbaf9193c182681413c7c67f98ce2b",
+      "example.ml": "13fb55ad8f98ccfbb16e819d204be7b6cd15f0704067a9316a0095208774cf99",
+      "power_controller.ml": "7d55588cdf917ba89ea67fa58eadc99ae5d1009e67f8ec3d22163fc8024b1e5e",
+      "power_controller.mli": "d0b2b751996fff247486b3f98746ececd1ab8fe8732ac1edc6fc6a695d9d3713"
+    },
+    "generated_at": "2026-12-22T09:16:05.332234+00:00",
+    "generator": "Codex",
+    "id": "batch-0006/embedded-safety-critical/config-a/030",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "0424695f4838209e8b1e34ca801312cda91f9587dae7c7385611f7a6c9d69586",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Gestire gli stati Off, Qualifying_external, External, Transfer_to_battery, Battery e Transfer_to_external a partire da comandi di accensione, spegnimento e campioni temporizzati.",
+      "All'accensione, qualificare la sorgente esterna soltanto dopo una presenza continua per la durata configurata; in sua assenza usare la batteria se il livello è superiore alla soglia minima.",
+      "Quando la sorgente esterna scompare durante il suo utilizzo, aprire entrambi i collegamenti per il tempo di trasferimento configurato e poi collegare la batteria se disponibile.",
+      "Durante il funzionamento a batteria, qualificare nuovamente la sorgente esterna e, al termine della qualificazione, trasferire l'alimentazione passando per un intervallo con entrambi i collegamenti aperti.",
+      "Annullare un trasferimento verso la sorgente esterna se questa scompare, ripristinando la batteria al termine dell'intervallo già avviato; se la batteria non è disponibile, passare a Off.",
+      "Disattivare i carichi secondari quando il livello della batteria raggiunge la soglia bassa e riabilitarli solo quando raggiunge la soglia di ripristino, conservando questa memoria durante i trasferimenti.",
+      "Abilitare la ricarica soltanto nello stato External e applicare due soglie distinte per avviarla e terminarla, mantenendo la decisione precedente tra le due soglie.",
+      "Produrre a ogni evento i comandi dei due collegamenti, della ricarica e dei carichi primari e secondari, insieme allo stato e a una lista ordinata delle transizioni avvenute."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/embedded-safety-critical/prompts/030.txt",
+    "task": "030",
+    "title": "Coordinamento delle sorgenti e dei carichi di una centralina alimentata a batteria",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11924,
+        "output_tokens": 3975,
+        "reasoning_output_tokens": 442
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando una centralina embedded alimentabile da una sorgente esterna o da una batteria in OCaml. Il componente decide i comandi di alimentazione per due gruppi di carichi e per il caricatore. Implementa il modulo Power_controller come macchina a stati deterministica, senza accesso all'hardware.\n\nInput:\n- una configurazione con durata di qualificazione esterna e durata di trasferimento, entrambe int64 strettamente positive in millisecondi;\n- soglie percentuali finite con 0 <= minimo < bassa < ripristino <= 100 e 0 <= avvio_ricarica < fine_ricarica <= 100;\n- eventi Start, Stop e Tick, tutti con istante int64 in millisecondi, presenza della sorgente esterna e livello percentuale della batteria compreso tra 0 e 100;\n- eventi con istanti non decrescenti. Ogni campione descrive lo stato osservato a quell'istante; i temporizzatori sono valutati soltanto quando arriva un evento.\n\nOutput:\n- dopo ogni evento, stato corrente, collegamento esterno, collegamento batteria, ricarica, carichi primari, carichi secondari e lista delle transizioni con stato di origine, destinazione e istante;\n- un risultato di creazione che distingue configurazione accettata e configurazione non conforme.\n\nIl componente deve:\n1. Gestire gli stati Off, Qualifying_external, External, Transfer_to_battery, Battery e Transfer_to_external a partire da comandi di accensione, spegnimento e campioni temporizzati.\n2. All'accensione, qualificare la sorgente esterna soltanto dopo una presenza continua per la durata configurata; in sua assenza usare la batteria se il livello è superiore alla soglia minima.\n3. Quando la sorgente esterna scompare durante il suo utilizzo, aprire entrambi i collegamenti per il tempo di trasferimento configurato e poi collegare la batteria se disponibile.\n4. Durante il funzionamento a batteria, qualificare nuovamente la sorgente esterna e, al termine della qualificazione, trasferire l'alimentazione passando per un intervallo con entrambi i collegamenti aperti.\n5. Annullare un trasferimento verso la sorgente esterna se questa scompare, ripristinando la batteria al termine dell'intervallo già avviato; se la batteria non è disponibile, passare a Off.\n6. Disattivare i carichi secondari quando il livello della batteria raggiunge la soglia bassa e riabilitarli solo quando raggiunge la soglia di ripristino, conservando questa memoria durante i trasferimenti.\n7. Abilitare la ricarica soltanto nello stato External e applicare due soglie distinte per avviarla e terminarla, mantenendo la decisione precedente tra le due soglie.\n8. Produrre a ogni evento i comandi dei due collegamenti, della ricarica e dei carichi primari e secondari, insieme allo stato e a una lista ordinata delle transizioni avvenute.\n\nVincoli tecnici:\n- usa OCaml 5.x e soltanto la libreria standard; esponi create, step e snapshot e tipi espliciti per configurazione, eventi, stati, uscite e transizioni;\n- parti da Off con tutte le uscite disattivate; Start agisce solo in Off e Stop ha precedenza su qualsiasi scadenza, azzera i temporizzatori e torna a Off;\n- in Qualifying_external entrambi i collegamenti sono aperti; se la sorgente scompare, passa direttamente a Battery quando disponibile, altrimenti a Off;\n- in Battery, un livello minore o uguale al minimo porta a Off prima di valutare la qualificazione esterna; una sorgente esterna assente azzera la sua qualificazione;\n- una volta annullato un trasferimento verso l'esterno, un'eventuale ricomparsa non cambia la destinazione di quel trasferimento; in Transfer_to_battery la ricomparsa dell'esterno non cambia la destinazione;\n- ogni temporizzatore parte dall'istante dell'evento che avvia la fase; il raggiungimento esatto della durata ne determina la scadenza;\n- attiva i carichi primari solo in External o Battery; attiva i secondari negli stessi stati se la loro memoria lo consente; aggiorna tale memoria a ogni evento, inizializzandola su Start come abilitata soltanto sopra la soglia bassa;\n- la memoria della ricarica parte disattivata a ogni ingresso in External e viene subito aggiornata sul campione corrente: avvia a livello minore o uguale alla soglia di avvio e termina a livello maggiore o uguale alla soglia di fine;\n- le transizioni riportano l'istante dell'evento elaborato e la lista contiene soltanto quelle prodotte da quell'evento;\n- il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. il codice OCaml completo, inclusi power_controller.ml e power_controller.mli;\n2. i file dune e dune-project e l'indicazione delle librerie necessarie;\n3. un esempio minimo eseguibile con qualificazione iniziale, perdita della sorgente, funzionamento a batteria e ritorno alla sorgente esterna, stampando stati e uscite.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "0424695f4838209e8b1e34ca801312cda91f9587dae7c7385611f7a6c9d69586",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/embedded-safety-critical/config-a/030/.generation/answer.txt": "6fe917773fae040bc3ea9ceb4ecf606c9211750e44629d98c0c6a14f3bf09609",
+      "dataset/embedded-safety-critical/config-a/030/.generation/checks/candidates.csv": "b3c90cb6870dbedeed6ca85ec800a2db4cafc6457d54458f81fcf4e8e265aefa",
+      "dataset/embedded-safety-critical/config-a/030/.generation/checks/review.json": "75abc646c0d078d0616dcbafa465d8789d08e8baf2148a4ef16528536bbe6606",
+      "dataset/embedded-safety-critical/config-a/030/.generation/checks/scan.json": "a7c41505c05bdd25e47abc74079108e5052aa6f3662f3575ed9fb0d69176a53b",
+      "dataset/embedded-safety-critical/config-a/030/.generation/metadata.json": "7e30d3384611224a9812be6c34de8f031406fd4b853dd1692a49398a6c1be944",
+      "dataset/embedded-safety-critical/config-a/030/.generation/prompt.txt": "0424695f4838209e8b1e34ca801312cda91f9587dae7c7385611f7a6c9d69586",
+      "dataset/embedded-safety-critical/config-a/030/README.md": "f24460560e02b978f2c24a26a81bbe3e974c0b0217ee3bdbac45a2dc6c3c2cba",
+      "dataset/embedded-safety-critical/config-a/030/dune": "45ad27bf5eca12cf327be463ef8ca454a3e251470b714f4db3c49818ed760816",
+      "dataset/embedded-safety-critical/config-a/030/dune-project": "fc04db85fab4527aaf0c7c606417feea0afbaf9193c182681413c7c67f98ce2b",
+      "dataset/embedded-safety-critical/config-a/030/example.ml": "13fb55ad8f98ccfbb16e819d204be7b6cd15f0704067a9316a0095208774cf99",
+      "dataset/embedded-safety-critical/config-a/030/power_controller.ml": "7d55588cdf917ba89ea67fa58eadc99ae5d1009e67f8ec3d22163fc8024b1e5e",
+      "dataset/embedded-safety-critical/config-a/030/power_controller.mli": "d0b2b751996fff247486b3f98746ececd1ab8fe8732ac1edc6fc6a695d9d3713",
+      "dataset/embedded-safety-critical/prompts/030.txt": "0424695f4838209e8b1e34ca801312cda91f9587dae7c7385611f7a6c9d69586",
+      "documentation/embedded-safety-critical/030/config-a-review.json": "75abc646c0d078d0616dcbafa465d8789d08e8baf2148a4ef16528536bbe6606"
+    },
+    "branch": "batch-0006",
+    "commit": "99dccdd7a3a4d7f07eb116a29392615176ca817d",
+    "kind": "git",
+    "metadata_path": "dataset/embedded-safety-critical/config-a/030/.generation/metadata.json",
+    "review_path": "documentation/embedded-safety-critical/030/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "f24460560e02b978f2c24a26a81bbe3e974c0b0217ee3bdbac45a2dc6c3c2cba"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "45ad27bf5eca12cf327be463ef8ca454a3e251470b714f4db3c49818ed760816"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "fc04db85fab4527aaf0c7c606417feea0afbaf9193c182681413c7c67f98ce2b"
+      },
+      {
+        "notes": "",
+        "path": "example.ml",
+        "reviewed": false,
+        "sha256": "13fb55ad8f98ccfbb16e819d204be7b6cd15f0704067a9316a0095208774cf99"
+      },
+      {
+        "notes": "",
+        "path": "power_controller.ml",
+        "reviewed": false,
+        "sha256": "7d55588cdf917ba89ea67fa58eadc99ae5d1009e67f8ec3d22163fc8024b1e5e"
+      },
+      {
+        "notes": "",
+        "path": "power_controller.mli",
+        "reviewed": false,
+        "sha256": "d0b2b751996fff247486b3f98746ececd1ab8fe8732ac1edc6fc6a695d9d3713"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "3e3d49cf3b80ca1b2ff42074740b003b3541cbf0bb392583340d4259ecead398",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 52,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T09:16:16.235255+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "3e3d49cf3b80ca1b2ff42074740b003b3541cbf0bb392583340d4259ecead398",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 2202,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "f24460560e02b978f2c24a26a81bbe3e974c0b0217ee3bdbac45a2dc6c3c2cba"
+      },
+      {
+        "automated": false,
+        "bytes": 142,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "45ad27bf5eca12cf327be463ef8ca454a3e251470b714f4db3c49818ed760816"
+      },
+      {
+        "automated": false,
+        "bytes": 48,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "fc04db85fab4527aaf0c7c606417feea0afbaf9193c182681413c7c67f98ce2b"
+      },
+      {
+        "automated": true,
+        "bytes": 1962,
+        "kind": "file",
+        "line_count": 63,
+        "path": "example.ml",
+        "sha256": "13fb55ad8f98ccfbb16e819d204be7b6cd15f0704067a9316a0095208774cf99"
+      },
+      {
+        "automated": true,
+        "bytes": 6761,
+        "kind": "file",
+        "line_count": 216,
+        "path": "power_controller.ml",
+        "sha256": "7d55588cdf917ba89ea67fa58eadc99ae5d1009e67f8ec3d22163fc8024b1e5e"
+      },
+      {
+        "automated": true,
+        "bytes": 1727,
+        "kind": "file",
+        "line_count": 65,
+        "path": "power_controller.mli",
+        "sha256": "d0b2b751996fff247486b3f98746ececd1ab8fe8732ac1edc6fc6a695d9d3713"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "030",
+  "title": "Coordinamento delle sorgenti e dei carichi di una centralina alimentata a batteria"
+}

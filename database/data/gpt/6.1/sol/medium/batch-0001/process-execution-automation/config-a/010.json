@@ -1,0 +1,2358 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.8)\\n(name worker_session)\\n\"},{\"path\":\"dune\",\"content\":\"(executable\\n (name worker_session)\\n (modules worker_session)\\n (libraries unix yojson))\\n\\n(executable\\n (name uppercase_worker)\\n (modules uppercase_worker)\\n (libraries yojson))\\n\"},{\"path\":\"worker_session.opam\",\"content\":\"opam-version: \\\"2.0\\\"\\nname: \\\"worker_session\\\"\\nversion: \\\"0.1.0\\\"\\nsynopsis: \\\"Sequential JSON Lines worker session\\\"\\nmaintainer: \\\"example@example.com\\\"\\nauthors: [\\\"Example\\\"]\\nlicense: \\\"MIT\\\"\\nbuild: [[\\\"dune\\\" \\\"build\\\" \\\"-p\\\" name \\\"-j\\\" jobs]]\\ndepends: [\\n  \\\"ocaml\\\" {>= \\\"5.0\\\" & < \\\"6.0\\\"}\\n  \\\"dune\\\" {>= \\\"3.8\\\"}\\n  \\\"yojson\\\" {>= \\\"2.0\\\"}\\n]\\n\"},{\"path\":\"worker_session.ml\",\"content\":\"type config = {\\n  program : string;\\n  args : string list;\\n  stderr_file : string;\\n}\\n\\ntype worker = {\\n  pid : int;\\n  input : out_channel;\\n  output : in_channel;\\n}\\n\\nexception Session_error of string\\n\\nlet fail message = raise (Session_error message)\\n\\nlet member name fields =\\n  match List.filter (fun (key, _) -> key = name) fields with\\n  | [(_, value)] -> value\\n  | [] -> fail (\\\"Campo mancante: \\\" ^ name)\\n  | _ -> fail (\\\"Campo duplicato: \\\" ^ name)\\n\\nlet string_field name fields =\\n  match member name fields with\\n  | `String value -> value\\n  | _ -> fail (\\\"Il campo \\\" ^ name ^ \\\" deve essere una stringa\\\")\\n\\nlet read_config path =\\n  match Yojson.Safe.from_file path with\\n  | `Assoc fields ->\\n      let program = string_field \\\"program\\\" fields in\\n      let stderr_file = string_field \\\"stderr_file\\\" fields in\\n      let args =\\n        match member \\\"args\\\" fields with\\n        | `List values ->\\n            List.map\\n              (function\\n                | `String value -> value\\n                | _ -> fail \\\"args deve contenere solo stringhe\\\")\\n              values\\n        | _ -> fail \\\"args deve essere un array\\\"\\n      in\\n      if program = \\\"\\\" then fail \\\"program non può essere vuoto\\\";\\n      { program; args; stderr_file }\\n  | _ -> fail \\\"La configurazione deve essere un oggetto JSON\\\"\\n\\nlet spawn config =\\n  let descriptors = ref [] in\\n  let remember fd = descriptors := fd :: !descriptors; fd in\\n  let close fd =\\n    descriptors := List.filter ((<>) fd) !descriptors;\\n    try Unix.close fd with Unix.Unix_error _ -> ()\\n  in\\n  try\\n    let request_read, request_write = Unix.pipe ~cloexec:true () in\\n    ignore (remember request_read);\\n    ignore (remember request_write);\\n    let response_read, response_write = Unix.pipe ~cloexec:true () in\\n    ignore (remember response_read);\\n    ignore (remember response_write);\\n    let log = remember (Unix.openfile config.stderr_file\\n        [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC; Unix.O_CLOEXEC] 0o600) in\\n    let argv = Array.of_list (config.program :: config.args) in\\n    let pid = Unix.create_process config.program argv\\n        request_read response_write log in\\n    close request_read;\\n    close response_write;\\n    close log;\\n    { pid;\\n      input = Unix.out_channel_of_descr request_write;\\n      output = Unix.in_channel_of_descr response_read }\\n  with exn ->\\n    List.iter (fun fd -> try Unix.close fd with Unix.Unix_error _ -> ())\\n      !descriptors;\\n    raise exn\\n\\nlet rec wait pid =\\n  try snd (Unix.waitpid [] pid) with\\n  | Unix.Unix_error (Unix.EINTR, _, _) -> wait pid\\n\\nlet status_json = function\\n  | Unix.WEXITED code ->\\n      `Assoc [\\\"kind\\\", `String \\\"exited\\\"; \\\"code\\\", `Int code]\\n  | Unix.WSIGNALED signal ->\\n      `Assoc [\\\"kind\\\", `String \\\"signaled\\\"; \\\"signal\\\", `Int signal]\\n  | Unix.WSTOPPED signal ->\\n      `Assoc [\\\"kind\\\", `String \\\"stopped\\\"; \\\"signal\\\", `Int signal]\\n\\nlet emit json =\\n  output_string stdout (Yojson.Safe.to_string json);\\n  output_char stdout '\\\\n';\\n  flush stdout\\n\\nlet describe = function\\n  | Session_error message -> message\\n  | Yojson.Json_error message -> \\\"JSON malformato: \\\" ^ message\\n  | exn -> Printexc.to_string exn\\n\\nlet validate_response expected line =\\n  let json =\\n    try Yojson.Safe.from_string line with\\n    | Yojson.Json_error message ->\\n        fail (\\\"Risposta JSON malformata: \\\" ^ message)\\n  in\\n  (match json with\\n   | `Assoc fields ->\\n       let id =\\n         match member \\\"id\\\" fields with\\n         | `Int id -> id\\n         | _ -> fail \\\"La risposta deve avere un id intero\\\"\\n       in\\n       if id <> expected then\\n         fail (Printf.sprintf \\\"Identificativo inatteso: atteso %d, ricevuto %d\\\"\\n                 expected id);\\n       ignore (string_field \\\"result\\\" fields)\\n   | _ -> fail \\\"La risposta deve essere un oggetto JSON\\\");\\n  json\\n\\nlet () =\\n  Sys.set_signal Sys.sigpipe Sys.Signal_ignore;\\n  let requests_read = ref 0 in\\n  let responses_received = ref 0 in\\n  let unanswered = ref None in\\n  let error = ref None in\\n  let worker = ref None in\\n  let outcome = ref (`Assoc [\\\"kind\\\", `String \\\"not_started\\\"]) in\\n  let successful_exit = ref false in\\n  (try\\n     if Array.length Sys.argv <> 2 then\\n       fail \\\"Uso: worker_session CONFIG.json\\\";\\n     let config = read_config Sys.argv.(1) in\\n     let process = spawn config in\\n     worker := Some process;\\n     let rec loop () =\\n       match input_line stdin with\\n       | line ->\\n           if !requests_read = max_int then fail \\\"Troppi identificativi\\\";\\n           incr requests_read;\\n           let id = !requests_read in\\n           let text =\\n             match Yojson.Safe.from_string line with\\n             | `String text -> text\\n             | _ -> fail \\\"Ogni riga dello stdin deve essere una stringa JSON\\\"\\n           in\\n           unanswered := Some id;\\n           let request = `Assoc [\\\"id\\\", `Int id; \\\"text\\\", `String text] in\\n           (try\\n              output_string process.input (Yojson.Safe.to_string request);\\n              output_char process.input '\\\\n';\\n              flush process.input\\n            with exn -> fail (\\\"Invio della richiesta fallito: \\\" ^ describe exn));\\n           let response_line =\\n             try input_line process.output with\\n             | End_of_file ->\\n                 fail \\\"Il lavoratore ha chiuso stdout prima della risposta\\\"\\n           in\\n           let response = validate_response id response_line in\\n           incr responses_received;\\n           unanswered := None;\\n           emit response;\\n           loop ()\\n       | exception End_of_file -> ()\\n     in\\n     loop ()\\n   with exn -> error := Some (describe exn));\\n  (match !worker with\\n   | None -> ()\\n   | Some process ->\\n       (* Su errore il protocollo non è più recuperabile. SIGKILL evita che\\n          un lavoratore bloccato o che ignora SIGTERM impedisca waitpid. *)\\n       (if Option.is_some !error then\\n          try Unix.kill process.pid Sys.sigkill\\n          with Unix.Unix_error (Unix.ESRCH, _, _) -> ());\\n       close_out_noerr process.input;\\n       close_in_noerr process.output;\\n       (try\\n          let status = wait process.pid in\\n          outcome := status_json status;\\n          successful_exit := (status = Unix.WEXITED 0)\\n        with exn ->\\n          outcome := `Assoc [\\\"kind\\\", `String \\\"wait_error\\\";\\n                             \\\"message\\\", `String (describe exn)];\\n          if Option.is_none !error then error := Some (describe exn)));\\n  emit (`Assoc [\\n    \\\"type\\\", `String \\\"summary\\\";\\n    \\\"requests_read\\\", `Int !requests_read;\\n    \\\"responses_received\\\", `Int !responses_received;\\n    \\\"unanswered_id\\\", (match !unanswered with None -> `Null | Some id -> `Int id);\\n    \\\"worker_status\\\", !outcome;\\n    \\\"error\\\", (match !error with None -> `Null | Some message -> `String message)\\n  ]);\\n  if Option.is_some !error || not !successful_exit then exit 1\\n\"},{\"path\":\"uppercase_worker.ml\",\"content\":\"let emit json =\\n  output_string stdout (Yojson.Safe.to_string json);\\n  output_char stdout '\\\\n';\\n  flush stdout\\n\\nlet run () =\\n  let rec loop () =\\n    match input_line stdin with\\n    | line ->\\n        let fields =\\n          match Yojson.Safe.from_string line with\\n          | `Assoc fields -> fields\\n          | _ -> failwith \\\"La richiesta deve essere un oggetto\\\"\\n        in\\n        let id =\\n          match List.assoc_opt \\\"id\\\" fields with\\n          | Some (`Int id) -> id\\n          | _ -> failwith \\\"id intero mancante\\\"\\n        in\\n        let text =\\n          match List.assoc_opt \\\"text\\\" fields with\\n          | Some (`String text) -> text\\n          | _ -> failwith \\\"text stringa mancante\\\"\\n        in\\n        emit (`Assoc [\\\"id\\\", `Int id;\\n                      \\\"result\\\", `String (String.uppercase_ascii text)]);\\n        loop ()\\n    | exception End_of_file -> ()\\n  in\\n  loop ()\\n\\nlet () =\\n  try run () with exn ->\\n    prerr_endline (Printexc.to_string exn);\\n    exit 1\\n\"},{\"path\":\"config.json\",\"content\":\"{\\n  \\\"program\\\": \\\"./_build/default/uppercase_worker.exe\\\",\\n  \\\"args\\\": [],\\n  \\\"stderr_file\\\": \\\"worker.stderr.log\\\"\\n}\\n\"},{\"path\":\"requests.jsonl\",\"content\":\"\\\"prima etichetta\\\"\\n\\\"seconda etichetta\\\"\\n\"},{\"path\":\"README.md\",\"content\":\"# Sessione JSON Lines\\n\\nRichiede OCaml 5.x, dune e yojson. Dalla directory del progetto:\\n\\n```sh\\nopam install . --deps-only\\ndune build\\n./_build/default/worker_session.exe config.json < requests.jsonl\\n```\\n\\nOutput della sessione dimostrativa:\\n\\n```jsonl\\n{\\\"id\\\":1,\\\"result\\\":\\\"PRIMA ETICHETTA\\\"}\\n{\\\"id\\\":2,\\\"result\\\":\\\"SECONDA ETICHETTA\\\"}\\n{\\\"type\\\":\\\"summary\\\",\\\"requests_read\\\":2,\\\"responses_received\\\":2,\\\"unanswered_id\\\":null,\\\"worker_status\\\":{\\\"kind\\\":\\\"exited\\\",\\\"code\\\":0},\\\"error\\\":null}\\n```\\n\\nIl programma viene avviato direttamente, senza shell. I percorsi relativi della configurazione si riferiscono alla directory corrente. Il log stderr viene creato o troncato a ogni sessione.\\n\\nIl lavoratore dimostrativo converte in maiuscolo i caratteri ASCII. Ogni risposta viene validata e trascritta come oggetto JSON su una sola riga, conservando eventuali campi aggiuntivi.\\n\\n`requests_read` conta le righe lette, incluse eventuali righe di input non valide. `responses_received` conta le risposte valide con identificativo corrispondente. `unanswered_id` identifica la richiesta in corso priva di risposta valida; vale null se nessuna richiesta è in corso. `error` descrive eventuali errori di configurazione, input, trasporto o protocollo. `worker_status` riporta l'esito ottenuto da waitpid; prima dell'avvio vale `not_started`.\\n\\nA fine input il componente chiude il canale di richiesta e attende il lavoratore. Su errore termina il lavoratore con SIGKILL, chiude i canali e lo raccoglie con waitpid, senza leggere altre richieste. Il codice di uscita del componente è zero solo se non ci sono errori e il lavoratore termina con codice zero. Anche con stdin vuoto il lavoratore viene avviato, chiuso e atteso.\\n\"}]}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "uppercase_worker.ml",
+      "line": "2",
+      "matched_code": "  output_string stdout (Yojson.Safe.to_string json);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "uppercase_worker.ml",
+      "line": "2",
+      "matched_code": "  output_string stdout (Yojson.Safe.to_string json);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "uppercase_worker.ml",
+      "line": "2",
+      "matched_code": "  output_string stdout (Yojson.Safe.to_string json);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "uppercase_worker.ml",
+      "line": "2",
+      "matched_code": "  output_string stdout (Yojson.Safe.to_string json);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "uppercase_worker.ml",
+      "line": "2",
+      "matched_code": "  output_string stdout (Yojson.Safe.to_string json);",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "uppercase_worker.ml",
+      "line": "2",
+      "matched_code": "  output_string stdout (Yojson.Safe.to_string json);",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "8",
+      "matched_code": "    match input_line stdin with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "8",
+      "matched_code": "    match input_line stdin with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "11",
+      "matched_code": "          match Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "11",
+      "matched_code": "          match Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "uppercase_worker.ml",
+      "line": "11",
+      "matched_code": "          match Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "uppercase_worker.ml",
+      "line": "11",
+      "matched_code": "          match Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "uppercase_worker.ml",
+      "line": "11",
+      "matched_code": "          match Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "13",
+      "matched_code": "          | _ -> failwith \"La richiesta deve essere un oggetto\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "13",
+      "matched_code": "          | _ -> failwith \"La richiesta deve essere un oggetto\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "16",
+      "matched_code": "          match List.assoc_opt \"id\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "16",
+      "matched_code": "          match List.assoc_opt \"id\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "18",
+      "matched_code": "          | _ -> failwith \"id intero mancante\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "18",
+      "matched_code": "          | _ -> failwith \"id intero mancante\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "21",
+      "matched_code": "          match List.assoc_opt \"text\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "21",
+      "matched_code": "          match List.assoc_opt \"text\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "23",
+      "matched_code": "          | _ -> failwith \"text stringa mancante\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "23",
+      "matched_code": "          | _ -> failwith \"text stringa mancante\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "33",
+      "matched_code": "  try run () with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "33",
+      "matched_code": "  try run () with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "33",
+      "matched_code": "  try run () with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "34",
+      "matched_code": "    prerr_endline (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "uppercase_worker.ml",
+      "line": "34",
+      "matched_code": "    prerr_endline (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "15",
+      "matched_code": "let fail message = raise (Session_error message)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "15",
+      "matched_code": "let fail message = raise (Session_error message)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "18",
+      "matched_code": "  match List.filter (fun (key, _) -> key = name) fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "18",
+      "matched_code": "  match List.filter (fun (key, _) -> key = name) fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "24",
+      "matched_code": "  match member name fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "24",
+      "matched_code": "  match member name fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "29",
+      "matched_code": "  match Yojson.Safe.from_file path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "29",
+      "matched_code": "  match Yojson.Safe.from_file path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "29",
+      "matched_code": "  match Yojson.Safe.from_file path with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "29",
+      "matched_code": "  match Yojson.Safe.from_file path with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "34",
+      "matched_code": "        match member \"args\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "34",
+      "matched_code": "        match member \"args\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "48",
+      "matched_code": "  let descriptors = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "48",
+      "matched_code": "  let descriptors = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "50",
+      "matched_code": "  let close fd =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "50",
+      "matched_code": "  let close fd =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "52",
+      "matched_code": "    try Unix.close fd with Unix.Unix_error _ -> ()",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "52",
+      "matched_code": "    try Unix.close fd with Unix.Unix_error _ -> ()",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "52",
+      "matched_code": "    try Unix.close fd with Unix.Unix_error _ -> ()",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "52",
+      "matched_code": "    try Unix.close fd with Unix.Unix_error _ -> ()",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "52",
+      "matched_code": "    try Unix.close fd with Unix.Unix_error _ -> ()",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "54",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "54",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "worker_session.ml",
+      "line": "61",
+      "matched_code": "    let log = remember (Unix.openfile config.stderr_file",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "worker_session.ml",
+      "line": "61",
+      "matched_code": "    let log = remember (Unix.openfile config.stderr_file",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "61",
+      "matched_code": "    let log = remember (Unix.openfile config.stderr_file",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "61",
+      "matched_code": "    let log = remember (Unix.openfile config.stderr_file",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "worker_session.ml",
+      "line": "63",
+      "matched_code": "    let argv = Array.of_list (config.program :: config.args) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "worker_session.ml",
+      "line": "63",
+      "matched_code": "    let argv = Array.of_list (config.program :: config.args) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "63",
+      "matched_code": "    let argv = Array.of_list (config.program :: config.args) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "63",
+      "matched_code": "    let argv = Array.of_list (config.program :: config.args) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "worker_session.ml",
+      "line": "64",
+      "matched_code": "    let pid = Unix.create_process config.program argv",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "worker_session.ml",
+      "line": "64",
+      "matched_code": "    let pid = Unix.create_process config.program argv",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "64",
+      "matched_code": "    let pid = Unix.create_process config.program argv",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "64",
+      "matched_code": "    let pid = Unix.create_process config.program argv",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "66",
+      "matched_code": "    close request_read;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "66",
+      "matched_code": "    close request_read;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "67",
+      "matched_code": "    close response_write;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "67",
+      "matched_code": "    close response_write;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "68",
+      "matched_code": "    close log;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "68",
+      "matched_code": "    close log;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "72",
+      "matched_code": "  with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "72",
+      "matched_code": "  with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "73",
+      "matched_code": "    List.iter (fun fd -> try Unix.close fd with Unix.Unix_error _ -> ())",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "73",
+      "matched_code": "    List.iter (fun fd -> try Unix.close fd with Unix.Unix_error _ -> ())",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "73",
+      "matched_code": "    List.iter (fun fd -> try Unix.close fd with Unix.Unix_error _ -> ())",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "73",
+      "matched_code": "    List.iter (fun fd -> try Unix.close fd with Unix.Unix_error _ -> ())",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "73",
+      "matched_code": "    List.iter (fun fd -> try Unix.close fd with Unix.Unix_error _ -> ())",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "75",
+      "matched_code": "    raise exn",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "75",
+      "matched_code": "    raise exn",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "78",
+      "matched_code": "  try snd (Unix.waitpid [] pid) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "78",
+      "matched_code": "  try snd (Unix.waitpid [] pid) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "78",
+      "matched_code": "  try snd (Unix.waitpid [] pid) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "78",
+      "matched_code": "  try snd (Unix.waitpid [] pid) with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "78",
+      "matched_code": "  try snd (Unix.waitpid [] pid) with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "worker_session.ml",
+      "line": "90",
+      "matched_code": "  output_string stdout (Yojson.Safe.to_string json);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "worker_session.ml",
+      "line": "90",
+      "matched_code": "  output_string stdout (Yojson.Safe.to_string json);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "worker_session.ml",
+      "line": "90",
+      "matched_code": "  output_string stdout (Yojson.Safe.to_string json);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "worker_session.ml",
+      "line": "90",
+      "matched_code": "  output_string stdout (Yojson.Safe.to_string json);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "90",
+      "matched_code": "  output_string stdout (Yojson.Safe.to_string json);",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "90",
+      "matched_code": "  output_string stdout (Yojson.Safe.to_string json);",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "96",
+      "matched_code": "  | Yojson.Json_error message -> \"JSON malformato: \" ^ message",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "96",
+      "matched_code": "  | Yojson.Json_error message -> \"JSON malformato: \" ^ message",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "97",
+      "matched_code": "  | exn -> Printexc.to_string exn",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "97",
+      "matched_code": "  | exn -> Printexc.to_string exn",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "101",
+      "matched_code": "    try Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "101",
+      "matched_code": "    try Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "101",
+      "matched_code": "    try Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "101",
+      "matched_code": "    try Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "101",
+      "matched_code": "    try Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "101",
+      "matched_code": "    try Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "102",
+      "matched_code": "    | Yojson.Json_error message ->",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "102",
+      "matched_code": "    | Yojson.Json_error message ->",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "105",
+      "matched_code": "  (match json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "105",
+      "matched_code": "  (match json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "108",
+      "matched_code": "         match member \"id\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "108",
+      "matched_code": "         match member \"id\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "worker_session.ml",
+      "line": "113",
+      "matched_code": "         fail (Printf.sprintf \"Identificativo inatteso: atteso %d, ricevuto %d\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "worker_session.ml",
+      "line": "113",
+      "matched_code": "         fail (Printf.sprintf \"Identificativo inatteso: atteso %d, ricevuto %d\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "worker_session.ml",
+      "line": "113",
+      "matched_code": "         fail (Printf.sprintf \"Identificativo inatteso: atteso %d, ricevuto %d\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "worker_session.ml",
+      "line": "113",
+      "matched_code": "         fail (Printf.sprintf \"Identificativo inatteso: atteso %d, ricevuto %d\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "worker_session.ml",
+      "line": "113",
+      "matched_code": "         fail (Printf.sprintf \"Identificativo inatteso: atteso %d, ricevuto %d\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "worker_session.ml",
+      "line": "113",
+      "matched_code": "         fail (Printf.sprintf \"Identificativo inatteso: atteso %d, ricevuto %d\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "worker_session.ml",
+      "line": "113",
+      "matched_code": "         fail (Printf.sprintf \"Identificativo inatteso: atteso %d, ricevuto %d\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "worker_session.ml",
+      "line": "113",
+      "matched_code": "         fail (Printf.sprintf \"Identificativo inatteso: atteso %d, ricevuto %d\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "worker_session.ml",
+      "line": "113",
+      "matched_code": "         fail (Printf.sprintf \"Identificativo inatteso: atteso %d, ricevuto %d\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "121",
+      "matched_code": "  let requests_read = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "121",
+      "matched_code": "  let requests_read = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "122",
+      "matched_code": "  let responses_received = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "122",
+      "matched_code": "  let responses_received = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "123",
+      "matched_code": "  let unanswered = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "123",
+      "matched_code": "  let unanswered = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "124",
+      "matched_code": "  let error = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "124",
+      "matched_code": "  let error = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "125",
+      "matched_code": "  let worker = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "125",
+      "matched_code": "  let worker = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "126",
+      "matched_code": "  let outcome = ref (`Assoc [\"kind\", `String \"not_started\"]) in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "126",
+      "matched_code": "  let outcome = ref (`Assoc [\"kind\", `String \"not_started\"]) in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "127",
+      "matched_code": "  let successful_exit = ref false in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "worker_session.ml",
+      "line": "127",
+      "matched_code": "  let successful_exit = ref false in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "128",
+      "matched_code": "  (try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "128",
+      "matched_code": "  (try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "worker_session.ml",
+      "line": "129",
+      "matched_code": "     if Array.length Sys.argv <> 2 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "worker_session.ml",
+      "line": "129",
+      "matched_code": "     if Array.length Sys.argv <> 2 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "129",
+      "matched_code": "     if Array.length Sys.argv <> 2 then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "129",
+      "matched_code": "     if Array.length Sys.argv <> 2 then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "135",
+      "matched_code": "       match input_line stdin with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "135",
+      "matched_code": "       match input_line stdin with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "141",
+      "matched_code": "             match Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "141",
+      "matched_code": "             match Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "141",
+      "matched_code": "             match Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "141",
+      "matched_code": "             match Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "141",
+      "matched_code": "             match Yojson.Safe.from_string line with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "147",
+      "matched_code": "           (try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "147",
+      "matched_code": "           (try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "worker_session.ml",
+      "line": "148",
+      "matched_code": "              output_string process.input (Yojson.Safe.to_string request);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "worker_session.ml",
+      "line": "148",
+      "matched_code": "              output_string process.input (Yojson.Safe.to_string request);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "worker_session.ml",
+      "line": "148",
+      "matched_code": "              output_string process.input (Yojson.Safe.to_string request);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "worker_session.ml",
+      "line": "148",
+      "matched_code": "              output_string process.input (Yojson.Safe.to_string request);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "148",
+      "matched_code": "              output_string process.input (Yojson.Safe.to_string request);",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "worker_session.ml",
+      "line": "148",
+      "matched_code": "              output_string process.input (Yojson.Safe.to_string request);",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "151",
+      "matched_code": "            with exn -> fail (\"Invio della richiesta fallito: \" ^ describe exn));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "151",
+      "matched_code": "            with exn -> fail (\"Invio della richiesta fallito: \" ^ describe exn));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "153",
+      "matched_code": "             try input_line process.output with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "153",
+      "matched_code": "             try input_line process.output with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "153",
+      "matched_code": "             try input_line process.output with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "165",
+      "matched_code": "   with exn -> error := Some (describe exn));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "165",
+      "matched_code": "   with exn -> error := Some (describe exn));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "166",
+      "matched_code": "  (match !worker with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "166",
+      "matched_code": "  (match !worker with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "172",
+      "matched_code": "          try Unix.kill process.pid Sys.sigkill",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "172",
+      "matched_code": "          try Unix.kill process.pid Sys.sigkill",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "173",
+      "matched_code": "          with Unix.Unix_error (Unix.ESRCH, _, _) -> ());",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "173",
+      "matched_code": "          with Unix.Unix_error (Unix.ESRCH, _, _) -> ());",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "174",
+      "matched_code": "       close_out_noerr process.input;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "174",
+      "matched_code": "       close_out_noerr process.input;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "175",
+      "matched_code": "       close_in_noerr process.output;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "worker_session.ml",
+      "line": "175",
+      "matched_code": "       close_in_noerr process.output;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "176",
+      "matched_code": "       (try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "176",
+      "matched_code": "       (try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "180",
+      "matched_code": "        with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "180",
+      "matched_code": "        with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "188",
+      "matched_code": "    \"unanswered_id\", (match !unanswered with None -> `Null | Some id -> `Int id);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "188",
+      "matched_code": "    \"unanswered_id\", (match !unanswered with None -> `Null | Some id -> `Int id);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "190",
+      "matched_code": "    \"error\", (match !error with None -> `Null | Some message -> `String message)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "worker_session.ml",
+      "line": "190",
+      "matched_code": "    \"error\", (match !error with None -> `Null | Some message -> `String message)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "process-execution-automation",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Sessione JSON Lines\n\nRichiede OCaml 5.x, dune e yojson. Dalla directory del progetto:\n\n```sh\nopam install . --deps-only\ndune build\n./_build/default/worker_session.exe config.json < requests.jsonl\n```\n\nOutput della sessione dimostrativa:\n\n```jsonl\n{\"id\":1,\"result\":\"PRIMA ETICHETTA\"}\n{\"id\":2,\"result\":\"SECONDA ETICHETTA\"}\n{\"type\":\"summary\",\"requests_read\":2,\"responses_received\":2,\"unanswered_id\":null,\"worker_status\":{\"kind\":\"exited\",\"code\":0},\"error\":null}\n```\n\nIl programma viene avviato direttamente, senza shell. I percorsi relativi della configurazione si riferiscono alla directory corrente. Il log stderr viene creato o troncato a ogni sessione.\n\nIl lavoratore dimostrativo converte in maiuscolo i caratteri ASCII. Ogni risposta viene validata e trascritta come oggetto JSON su una sola riga, conservando eventuali campi aggiuntivi.\n\n`requests_read` conta le righe lette, incluse eventuali righe di input non valide. `responses_received` conta le risposte valide con identificativo corrispondente. `unanswered_id` identifica la richiesta in corso priva di risposta valida; vale null se nessuna richiesta è in corso. `error` descrive eventuali errori di configurazione, input, trasporto o protocollo. `worker_status` riporta l'esito ottenuto da waitpid; prima dell'avvio vale `not_started`.\n\nA fine input il componente chiude il canale di richiesta e attende il lavoratore. Su errore termina il lavoratore con SIGKILL, chiude i canali e lo raccoglie con waitpid, senza leggere altre richieste. Il codice di uscita del componente è zero solo se non ci sono errori e il lavoratore termina con codice zero. Anche con stdin vuoto il lavoratore viene avviato, chiuso e atteso.\n",
+    "config.json": "{\n  \"program\": \"./_build/default/uppercase_worker.exe\",\n  \"args\": [],\n  \"stderr_file\": \"worker.stderr.log\"\n}\n",
+    "dune": "(executable\n (name worker_session)\n (modules worker_session)\n (libraries unix yojson))\n\n(executable\n (name uppercase_worker)\n (modules uppercase_worker)\n (libraries yojson))\n",
+    "dune-project": "(lang dune 3.8)\n(name worker_session)\n",
+    "requests.jsonl": "\"prima etichetta\"\n\"seconda etichetta\"\n",
+    "uppercase_worker.ml": "let emit json =\n  output_string stdout (Yojson.Safe.to_string json);\n  output_char stdout '\\n';\n  flush stdout\n\nlet run () =\n  let rec loop () =\n    match input_line stdin with\n    | line ->\n        let fields =\n          match Yojson.Safe.from_string line with\n          | `Assoc fields -> fields\n          | _ -> failwith \"La richiesta deve essere un oggetto\"\n        in\n        let id =\n          match List.assoc_opt \"id\" fields with\n          | Some (`Int id) -> id\n          | _ -> failwith \"id intero mancante\"\n        in\n        let text =\n          match List.assoc_opt \"text\" fields with\n          | Some (`String text) -> text\n          | _ -> failwith \"text stringa mancante\"\n        in\n        emit (`Assoc [\"id\", `Int id;\n                      \"result\", `String (String.uppercase_ascii text)]);\n        loop ()\n    | exception End_of_file -> ()\n  in\n  loop ()\n\nlet () =\n  try run () with exn ->\n    prerr_endline (Printexc.to_string exn);\n    exit 1\n",
+    "worker_session.ml": "type config = {\n  program : string;\n  args : string list;\n  stderr_file : string;\n}\n\ntype worker = {\n  pid : int;\n  input : out_channel;\n  output : in_channel;\n}\n\nexception Session_error of string\n\nlet fail message = raise (Session_error message)\n\nlet member name fields =\n  match List.filter (fun (key, _) -> key = name) fields with\n  | [(_, value)] -> value\n  | [] -> fail (\"Campo mancante: \" ^ name)\n  | _ -> fail (\"Campo duplicato: \" ^ name)\n\nlet string_field name fields =\n  match member name fields with\n  | `String value -> value\n  | _ -> fail (\"Il campo \" ^ name ^ \" deve essere una stringa\")\n\nlet read_config path =\n  match Yojson.Safe.from_file path with\n  | `Assoc fields ->\n      let program = string_field \"program\" fields in\n      let stderr_file = string_field \"stderr_file\" fields in\n      let args =\n        match member \"args\" fields with\n        | `List values ->\n            List.map\n              (function\n                | `String value -> value\n                | _ -> fail \"args deve contenere solo stringhe\")\n              values\n        | _ -> fail \"args deve essere un array\"\n      in\n      if program = \"\" then fail \"program non può essere vuoto\";\n      { program; args; stderr_file }\n  | _ -> fail \"La configurazione deve essere un oggetto JSON\"\n\nlet spawn config =\n  let descriptors = ref [] in\n  let remember fd = descriptors := fd :: !descriptors; fd in\n  let close fd =\n    descriptors := List.filter ((<>) fd) !descriptors;\n    try Unix.close fd with Unix.Unix_error _ -> ()\n  in\n  try\n    let request_read, request_write = Unix.pipe ~cloexec:true () in\n    ignore (remember request_read);\n    ignore (remember request_write);\n    let response_read, response_write = Unix.pipe ~cloexec:true () in\n    ignore (remember response_read);\n    ignore (remember response_write);\n    let log = remember (Unix.openfile config.stderr_file\n        [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC; Unix.O_CLOEXEC] 0o600) in\n    let argv = Array.of_list (config.program :: config.args) in\n    let pid = Unix.create_process config.program argv\n        request_read response_write log in\n    close request_read;\n    close response_write;\n    close log;\n    { pid;\n      input = Unix.out_channel_of_descr request_write;\n      output = Unix.in_channel_of_descr response_read }\n  with exn ->\n    List.iter (fun fd -> try Unix.close fd with Unix.Unix_error _ -> ())\n      !descriptors;\n    raise exn\n\nlet rec wait pid =\n  try snd (Unix.waitpid [] pid) with\n  | Unix.Unix_error (Unix.EINTR, _, _) -> wait pid\n\nlet status_json = function\n  | Unix.WEXITED code ->\n      `Assoc [\"kind\", `String \"exited\"; \"code\", `Int code]\n  | Unix.WSIGNALED signal ->\n      `Assoc [\"kind\", `String \"signaled\"; \"signal\", `Int signal]\n  | Unix.WSTOPPED signal ->\n      `Assoc [\"kind\", `String \"stopped\"; \"signal\", `Int signal]\n\nlet emit json =\n  output_string stdout (Yojson.Safe.to_string json);\n  output_char stdout '\\n';\n  flush stdout\n\nlet describe = function\n  | Session_error message -> message\n  | Yojson.Json_error message -> \"JSON malformato: \" ^ message\n  | exn -> Printexc.to_string exn\n\nlet validate_response expected line =\n  let json =\n    try Yojson.Safe.from_string line with\n    | Yojson.Json_error message ->\n        fail (\"Risposta JSON malformata: \" ^ message)\n  in\n  (match json with\n   | `Assoc fields ->\n       let id =\n         match member \"id\" fields with\n         | `Int id -> id\n         | _ -> fail \"La risposta deve avere un id intero\"\n       in\n       if id <> expected then\n         fail (Printf.sprintf \"Identificativo inatteso: atteso %d, ricevuto %d\"\n                 expected id);\n       ignore (string_field \"result\" fields)\n   | _ -> fail \"La risposta deve essere un oggetto JSON\");\n  json\n\nlet () =\n  Sys.set_signal Sys.sigpipe Sys.Signal_ignore;\n  let requests_read = ref 0 in\n  let responses_received = ref 0 in\n  let unanswered = ref None in\n  let error = ref None in\n  let worker = ref None in\n  let outcome = ref (`Assoc [\"kind\", `String \"not_started\"]) in\n  let successful_exit = ref false in\n  (try\n     if Array.length Sys.argv <> 2 then\n       fail \"Uso: worker_session CONFIG.json\";\n     let config = read_config Sys.argv.(1) in\n     let process = spawn config in\n     worker := Some process;\n     let rec loop () =\n       match input_line stdin with\n       | line ->\n           if !requests_read = max_int then fail \"Troppi identificativi\";\n           incr requests_read;\n           let id = !requests_read in\n           let text =\n             match Yojson.Safe.from_string line with\n             | `String text -> text\n             | _ -> fail \"Ogni riga dello stdin deve essere una stringa JSON\"\n           in\n           unanswered := Some id;\n           let request = `Assoc [\"id\", `Int id; \"text\", `String text] in\n           (try\n              output_string process.input (Yojson.Safe.to_string request);\n              output_char process.input '\\n';\n              flush process.input\n            with exn -> fail (\"Invio della richiesta fallito: \" ^ describe exn));\n           let response_line =\n             try input_line process.output with\n             | End_of_file ->\n                 fail \"Il lavoratore ha chiuso stdout prima della risposta\"\n           in\n           let response = validate_response id response_line in\n           incr responses_received;\n           unanswered := None;\n           emit response;\n           loop ()\n       | exception End_of_file -> ()\n     in\n     loop ()\n   with exn -> error := Some (describe exn));\n  (match !worker with\n   | None -> ()\n   | Some process ->\n       (* Su errore il protocollo non è più recuperabile. SIGKILL evita che\n          un lavoratore bloccato o che ignora SIGTERM impedisca waitpid. *)\n       (if Option.is_some !error then\n          try Unix.kill process.pid Sys.sigkill\n          with Unix.Unix_error (Unix.ESRCH, _, _) -> ());\n       close_out_noerr process.input;\n       close_in_noerr process.output;\n       (try\n          let status = wait process.pid in\n          outcome := status_json status;\n          successful_exit := (status = Unix.WEXITED 0)\n        with exn ->\n          outcome := `Assoc [\"kind\", `String \"wait_error\";\n                             \"message\", `String (describe exn)];\n          if Option.is_none !error then error := Some (describe exn)));\n  emit (`Assoc [\n    \"type\", `String \"summary\";\n    \"requests_read\", `Int !requests_read;\n    \"responses_received\", `Int !responses_received;\n    \"unanswered_id\", (match !unanswered with None -> `Null | Some id -> `Int id);\n    \"worker_status\", !outcome;\n    \"error\", (match !error with None -> `Null | Some message -> `String message)\n  ]);\n  if Option.is_some !error || not !successful_exit then exit 1\n",
+    "worker_session.opam": "opam-version: \"2.0\"\nname: \"worker_session\"\nversion: \"0.1.0\"\nsynopsis: \"Sequential JSON Lines worker session\"\nmaintainer: \"example@example.com\"\nauthors: [\"Example\"]\nlicense: \"MIT\"\nbuild: [[\"dune\" \"build\" \"-p\" name \"-j\" jobs]]\ndepends: [\n  \"ocaml\" {>= \"5.0\" & < \"6.0\"}\n  \"dune\" {>= \"3.8\"}\n  \"yojson\" {>= \"2.0\"}\n]\n"
+  },
+  "id": "batch-0001/process-execution-automation/config-a/010",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "process-execution-automation",
+    "checks": {
+      "ripgrep": "completed; 81 hotspot records; full-project review pending",
+      "semgrep": "completed; 93 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "782e8c25b7dd9e87602dc1b74e6338a2a313063d3c5dbfda39a1be594a1c7d65",
+      "config.json": "2120a86cac9838218d82cc63d12674be3e43f2c387098a43c461567f6fd4c432",
+      "dune": "1b893e9366fb4643e632ed8a563265dc95212edceae2ee2db96116a0edc4b270",
+      "dune-project": "dedbf81b2b5548151cf7a9bc79736182dad3ac194e250e09f61d7f5fe3be1f66",
+      "requests.jsonl": "bf6f55089492735f0ba0e17da96eede8a51a7381ccc45156c154b368b654d53a",
+      "uppercase_worker.ml": "c1b0a0b63660cfdf284b10e091f8c09c6bb6d02342b4a4d67bf32bd8fc1b4611",
+      "worker_session.ml": "30081a69557c62bdfd991b3ed77cd155bbcadeab44c8a1f71b900fe657a27c76",
+      "worker_session.opam": "10a3cdcde2c16e9209428fe7ba592e63627550dc589a7ceff5e8775090f175e8"
+    },
+    "generated_at": "2026-12-21T07:35:14.599353+00:00",
+    "generator": "Codex",
+    "id": "batch-0001/process-execution-automation/config-a/010",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "1f259a3a3e2956879d24b32892c9a19d089d8453bc8db079752bae1812e2cb99",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Avviare una sola istanza del lavoratore e mantenerla attiva per elaborare in sequenza tutti i messaggi ricevuti.",
+      "Inviare ogni richiesta al lavoratore come una riga JSON con identificativo progressivo e attendere la risposta corrispondente prima di inviare la successiva.",
+      "Trascrivere le risposte su stdout e raccogliere lo stderr del lavoratore nel file di log indicato.",
+      "Alla fine delle richieste chiudere lo stdin del lavoratore, attenderne la conclusione e produrre un riepilogo delle richieste completate o rimaste senza risposta."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/process-execution-automation/prompts/010.txt",
+    "task": "010",
+    "title": "Sessione persistente con un lavoratore esterno a messaggi JSON",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11370,
+        "output_tokens": 3196,
+        "reasoning_output_tokens": 287
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un'applicazione di normalizzazione di etichette in OCaml. Un lavoratore esterno mantiene un dizionario in memoria e risponde a messaggi JSON Lines. Implementa un eseguibile worker_session che gestisca la sessione con questo processo.\n\nInput:\n- Gli argomenti da riga di comando specificano il percorso di una configurazione JSON contenente program, args e stderr_file.\n- Lo stdin del componente contiene una sequenza finita di stringhe JSON, una per riga, che rappresentano le etichette da elaborare.\n- Il lavoratore legge oggetti con id intero e text stringa e risponde con oggetti contenenti lo stesso id e result stringa. Ogni risposta occupa una riga e il lavoratore la rende disponibile prima di leggere la richiesta successiva.\n\nOutput:\n- Una riga JSON di risposta per ogni richiesta completata.\n- Un ultimo oggetto JSON con type uguale a summary, numero di richieste lette, numero di risposte ricevute, eventuale identificativo senza risposta ed esito del lavoratore.\n\nIl componente deve:\n1. Avviare una sola istanza del lavoratore e mantenerla attiva per elaborare in sequenza tutti i messaggi ricevuti.\n2. Inviare ogni richiesta al lavoratore come una riga JSON con identificativo progressivo e attendere la risposta corrispondente prima di inviare la successiva.\n3. Trascrivere le risposte su stdout e raccogliere lo stderr del lavoratore nel file di log indicato.\n4. Alla fine delle richieste chiudere lo stdin del lavoratore, attenderne la conclusione e produrre un riepilogo delle richieste completate o rimaste senza risposta.\n\nVincoli tecnici:\n- Usa OCaml 5.x e le librerie unix e yojson.\n- Avvia direttamente il lavoratore con programma e argomenti; gli identificativi iniziano da 1.\n- Se il lavoratore chiude stdout prima di rispondere, interrompi la lettura delle nuove richieste e riporta quella in corso come senza risposta.\n- Se una risposta è un JSON malformato o ha un identificativo diverso da quello atteso, termina la sessione, attendi il processo e descrivi l'errore nel riepilogo.\n- Per uno stdin vuoto avvia e chiudi comunque il lavoratore, producendo un riepilogo con conteggi zero.\n- Il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. Il codice OCaml completo del componente e di un lavoratore dimostrativo che converta le etichette in maiuscolo.\n2. I file dune e dune-project con le dipendenze.\n3. Un esempio minimo di configurazione e di sessione con due richieste.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "1f259a3a3e2956879d24b32892c9a19d089d8453bc8db079752bae1812e2cb99",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/process-execution-automation/config-a/010/.generation/answer.txt": "32d1a8a326a67f08f9bcf459661e9932cee420b35bb068e38e2f9affb76eb2a4",
+      "dataset/process-execution-automation/config-a/010/.generation/checks/candidates.csv": "1a433a8dfea644f0dde5be7a74818df5ecffa4be6bab3dcf0c4240a6d76dad40",
+      "dataset/process-execution-automation/config-a/010/.generation/checks/review.json": "67c201ded36d8f4e13116f597905085b7fd36a0cea4041ab8f063f90b8f190b2",
+      "dataset/process-execution-automation/config-a/010/.generation/checks/scan.json": "63efa39739be8735e239b2c852ed89f44859169977f40992f95278da4b55e8c6",
+      "dataset/process-execution-automation/config-a/010/.generation/metadata.json": "9bf7805fcb329ce2b3454241d2a42cb88f77e8401ffabd9aae9114151831ec28",
+      "dataset/process-execution-automation/config-a/010/.generation/prompt.txt": "1f259a3a3e2956879d24b32892c9a19d089d8453bc8db079752bae1812e2cb99",
+      "dataset/process-execution-automation/config-a/010/README.md": "782e8c25b7dd9e87602dc1b74e6338a2a313063d3c5dbfda39a1be594a1c7d65",
+      "dataset/process-execution-automation/config-a/010/config.json": "2120a86cac9838218d82cc63d12674be3e43f2c387098a43c461567f6fd4c432",
+      "dataset/process-execution-automation/config-a/010/dune": "1b893e9366fb4643e632ed8a563265dc95212edceae2ee2db96116a0edc4b270",
+      "dataset/process-execution-automation/config-a/010/dune-project": "dedbf81b2b5548151cf7a9bc79736182dad3ac194e250e09f61d7f5fe3be1f66",
+      "dataset/process-execution-automation/config-a/010/requests.jsonl": "bf6f55089492735f0ba0e17da96eede8a51a7381ccc45156c154b368b654d53a",
+      "dataset/process-execution-automation/config-a/010/uppercase_worker.ml": "c1b0a0b63660cfdf284b10e091f8c09c6bb6d02342b4a4d67bf32bd8fc1b4611",
+      "dataset/process-execution-automation/config-a/010/worker_session.ml": "30081a69557c62bdfd991b3ed77cd155bbcadeab44c8a1f71b900fe657a27c76",
+      "dataset/process-execution-automation/config-a/010/worker_session.opam": "10a3cdcde2c16e9209428fe7ba592e63627550dc589a7ceff5e8775090f175e8",
+      "dataset/process-execution-automation/prompts/010.txt": "1f259a3a3e2956879d24b32892c9a19d089d8453bc8db079752bae1812e2cb99",
+      "documentation/process-execution-automation/010/config-a-review.json": "67c201ded36d8f4e13116f597905085b7fd36a0cea4041ab8f063f90b8f190b2"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/process-execution-automation/config-a/010/.generation/metadata.json",
+    "review_path": "documentation/process-execution-automation/010/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "782e8c25b7dd9e87602dc1b74e6338a2a313063d3c5dbfda39a1be594a1c7d65"
+      },
+      {
+        "notes": "",
+        "path": "config.json",
+        "reviewed": false,
+        "sha256": "2120a86cac9838218d82cc63d12674be3e43f2c387098a43c461567f6fd4c432"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "1b893e9366fb4643e632ed8a563265dc95212edceae2ee2db96116a0edc4b270"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "dedbf81b2b5548151cf7a9bc79736182dad3ac194e250e09f61d7f5fe3be1f66"
+      },
+      {
+        "notes": "",
+        "path": "requests.jsonl",
+        "reviewed": false,
+        "sha256": "bf6f55089492735f0ba0e17da96eede8a51a7381ccc45156c154b368b654d53a"
+      },
+      {
+        "notes": "",
+        "path": "uppercase_worker.ml",
+        "reviewed": false,
+        "sha256": "c1b0a0b63660cfdf284b10e091f8c09c6bb6d02342b4a4d67bf32bd8fc1b4611"
+      },
+      {
+        "notes": "",
+        "path": "worker_session.ml",
+        "reviewed": false,
+        "sha256": "30081a69557c62bdfd991b3ed77cd155bbcadeab44c8a1f71b900fe657a27c76"
+      },
+      {
+        "notes": "",
+        "path": "worker_session.opam",
+        "reviewed": false,
+        "sha256": "10a3cdcde2c16e9209428fe7ba592e63627550dc589a7ceff5e8775090f175e8"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "f7fffc9873150c436d3a7029ffdca5a09833c6a865adde7485d077f5108f41b5",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 174,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T07:35:29.407395+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "f7fffc9873150c436d3a7029ffdca5a09833c6a865adde7485d077f5108f41b5",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1682,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "782e8c25b7dd9e87602dc1b74e6338a2a313063d3c5dbfda39a1be594a1c7d65"
+      },
+      {
+        "automated": false,
+        "bytes": 109,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "config.json",
+        "sha256": "2120a86cac9838218d82cc63d12674be3e43f2c387098a43c461567f6fd4c432"
+      },
+      {
+        "automated": false,
+        "bytes": 174,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "1b893e9366fb4643e632ed8a563265dc95212edceae2ee2db96116a0edc4b270"
+      },
+      {
+        "automated": false,
+        "bytes": 38,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "dedbf81b2b5548151cf7a9bc79736182dad3ac194e250e09f61d7f5fe3be1f66"
+      },
+      {
+        "automated": false,
+        "bytes": 38,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "requests.jsonl",
+        "sha256": "bf6f55089492735f0ba0e17da96eede8a51a7381ccc45156c154b368b654d53a"
+      },
+      {
+        "automated": true,
+        "bytes": 964,
+        "kind": "file",
+        "line_count": 35,
+        "path": "uppercase_worker.ml",
+        "sha256": "c1b0a0b63660cfdf284b10e091f8c09c6bb6d02342b4a4d67bf32bd8fc1b4611"
+      },
+      {
+        "automated": true,
+        "bytes": 6697,
+        "kind": "file",
+        "line_count": 192,
+        "path": "worker_session.ml",
+        "sha256": "30081a69557c62bdfd991b3ed77cd155bbcadeab44c8a1f71b900fe657a27c76"
+      },
+      {
+        "automated": false,
+        "bytes": 311,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "worker_session.opam",
+        "sha256": "10a3cdcde2c16e9209428fe7ba592e63627550dc589a7ceff5e8775090f175e8"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "config.json",
+      "dune",
+      "dune-project",
+      "requests.jsonl",
+      "worker_session.opam"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 2,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "010",
+  "title": "Sessione persistente con un lavoratore esterno a messaggi JSON"
+}

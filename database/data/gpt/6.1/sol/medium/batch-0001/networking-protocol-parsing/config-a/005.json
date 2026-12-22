@@ -1,0 +1,2235 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.0)\\n(name incremental_http)\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name http_decoder)\\n (modules http_decoder))\\n\\n(executable\\n (name example)\\n (modules example)\\n (libraries http_decoder))\\n\"},{\"path\":\"http_decoder.mli\",\"content\":\"type request_method = Head | Other\\n\\ntype field = string * string\\n\\ntype event =\\n  | Headers of {\\n      index : int;\\n      code : int;\\n      reason : string;\\n      fields : field list;\\n    }\\n  | Body of { index : int; bytes : string }\\n  | Trailers of { index : int; fields : field list }\\n  | End_response of { index : int }\\n  | Error of { offset : int64; reason : string }\\n\\ntype t\\n\\n(** La lista deve essere non vuota; altrimenti solleva Invalid_argument.\\n    Gli indici delle richieste partono da zero. *)\\nval create : request_method list -> t\\n\\n(** Consuma un frammento, anche vuoto, ed emette gli eventi disponibili.\\n    Dopo Error o finish restituisce sempre [].\\n\\n    Gli offset sono assoluti, in byte, a partire da zero. Gli errori\\n    relativi a una riga indicano l'inizio della riga; gli errori di\\n    framing delle intestazioni indicano la riga vuota conclusiva.\\n    Gli errori su terminatori indicano il byte errato; quelli di fine\\n    flusso indicano la posizione immediatamente successiva all'input. *)\\nval feed : t -> string -> event list\\n\\n(** Segnala definitivamente la fine del flusso. *)\\nval finish : t -> event list\\n\"},{\"path\":\"http_decoder.ml\",\"content\":\"type request_method = Head | Other\\n\\ntype field = string * string\\n\\ntype event =\\n  | Headers of {\\n      index : int;\\n      code : int;\\n      reason : string;\\n      fields : field list;\\n    }\\n  | Body of { index : int; bytes : string }\\n  | Trailers of { index : int; fields : field list }\\n  | End_response of { index : int }\\n  | Error of { offset : int64; reason : string }\\n\\ntype status = { code : int; reason : string }\\n\\ntype state =\\n  | Status\\n  | Header_lines of status * field list\\n  | Fixed of int64\\n  | Until_close\\n  | Chunk_size\\n  | Chunk_data of int64\\n  | Chunk_end of int\\n  | Trailer_lines of field list\\n  | Done\\n  | Terminal\\n\\ntype t = {\\n  mutable methods : request_method list;\\n  mutable index : int;\\n  mutable state : state;\\n  mutable offset : int64;\\n  line : Buffer.t;\\n  mutable line_start : int64;\\n  mutable saw_cr : bool;\\n  mutable stopped : bool;\\n}\\n\\nlet create methods =\\n  match methods with\\n  | [] -> invalid_arg \\\"Http_decoder.create: empty request list\\\"\\n  | _ ->\\n      { methods; index = 0; state = Status; offset = 0L;\\n        line = Buffer.create 128; line_start = 0L;\\n        saw_cr = false; stopped = false }\\n\\nlet reset_line t =\\n  Buffer.clear t.line;\\n  t.saw_cr <- false;\\n  t.line_start <- t.offset\\n\\nlet fail t emit offset reason =\\n  if not t.stopped then begin\\n    t.stopped <- true;\\n    t.state <- Terminal;\\n    emit (Error { offset; reason })\\n  end\\n\\nlet complete t emit =\\n  emit (End_response { index = t.index });\\n  (match t.methods with\\n   | _ :: rest -> t.methods <- rest\\n   | [] -> assert false);\\n  t.index <- t.index + 1;\\n  reset_line t;\\n  t.state <- (if t.methods = [] then Done else Status)\\n\\nlet is_token = function\\n  | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9'\\n  | '!' | '#' | '$' | '%' | '&' | '\\\\'' | '*' | '+' | '-'\\n  | '.' | '^' | '_' | '`' | '|' | '~' -> true\\n  | _ -> false\\n\\nlet valid_text s =\\n  String.for_all\\n    (fun c -> c = '\\\\t' || (Char.code c >= 32 && Char.code c <> 127)) s\\n\\nlet trim_ows s =\\n  let is_ows c = c = ' ' || c = '\\\\t' in\\n  let first = ref 0 and last = ref (String.length s) in\\n  while !first < !last && is_ows s.[!first] do incr first done;\\n  while !last > !first && is_ows s.[!last - 1] do decr last done;\\n  String.sub s !first (!last - !first)\\n\\nlet parse_field s =\\n  match String.index_opt s ':' with\\n  | None -> Error \\\"header field has no colon\\\"\\n  | Some p ->\\n      let name = String.sub s 0 p in\\n      let value = String.sub s (p + 1) (String.length s - p - 1) in\\n      if name = \\\"\\\" || not (String.for_all is_token name) then\\n        Error \\\"invalid header field name (folding is unsupported)\\\"\\n      else if not (valid_text value) then Error \\\"invalid header field value\\\"\\n      else Ok (name, trim_ows value)\\n\\nlet parse_status s =\\n  let n = String.length s in\\n  if n < 13 || String.sub s 0 9 <> \\\"HTTP/1.1 \\\" || s.[12] <> ' ' then\\n    Error \\\"expected HTTP/1.1, three-digit status and a following space\\\"\\n  else\\n    let digit c = c >= '0' && c <= '9' in\\n    if not (digit s.[9] && digit s.[10] && digit s.[11]) then\\n      Error \\\"invalid status code\\\"\\n    else\\n      let code =\\n        (Char.code s.[9] - 48) * 100\\n        + (Char.code s.[10] - 48) * 10 + Char.code s.[11] - 48\\n      in\\n      let reason = String.sub s 13 (n - 13) in\\n      if code < 100 || code > 599 then Error \\\"status code outside 100..599\\\"\\n      else if code = 101 then Error \\\"protocol switching is unsupported\\\"\\n      else if not (valid_text reason) then Error \\\"invalid reason phrase\\\"\\n      else Ok { code; reason }\\n\\n(* Checked accumulation: no signed overflow, including at Int64.max_int. *)\\nlet parse_number base digit s =\\n  if s = \\\"\\\" then Error \\\"empty integer\\\"\\n  else\\n    let rec loop i value =\\n      if i = String.length s then Ok value\\n      else\\n        let d = digit s.[i] in\\n        if d < 0 || d >= base then Error \\\"invalid integer digit\\\"\\n        else\\n          let d64 = Int64.of_int d and b64 = Int64.of_int base in\\n          let limit = Int64.div (Int64.sub Int64.max_int d64) b64 in\\n          if Int64.compare value limit > 0 then Error \\\"integer exceeds int64\\\"\\n          else loop (i + 1) (Int64.add (Int64.mul value b64) d64)\\n    in\\n    loop 0 0L\\n\\nlet decimal = function\\n  | '0' .. '9' as c -> Char.code c - Char.code '0'\\n  | _ -> -1\\n\\nlet hexadecimal = function\\n  | '0' .. '9' as c -> Char.code c - Char.code '0'\\n  | 'a' .. 'f' as c -> Char.code c - Char.code 'a' + 10\\n  | 'A' .. 'F' as c -> Char.code c - Char.code 'A' + 10\\n  | _ -> -1\\n\\nlet values name fields =\\n  List.filter_map\\n    (fun (key, value) ->\\n      if String.lowercase_ascii key = name then Some value else None)\\n    fields\\n\\nlet choose_body t emit at st fields =\\n  emit (Headers { index = t.index; code = st.code;\\n                  reason = st.reason; fields });\\n  if st.code < 200 then t.state <- Status\\n  else if t.methods = Head :: List.tl t.methods\\n          || st.code = 204 || st.code = 304 then\\n    complete t emit\\n  else\\n    match values \\\"transfer-encoding\\\" fields with\\n    | [value] when String.lowercase_ascii value = \\\"chunked\\\" ->\\n        t.state <- Chunk_size\\n    | _ :: _ -> fail t emit at \\\"unsupported or repeated Transfer-Encoding\\\"\\n    | [] ->\\n        match values \\\"content-length\\\" fields with\\n        | [] -> t.state <- Until_close\\n        | [value] ->\\n            (match parse_number 10 decimal value with\\n             | Error reason -> fail t emit at (\\\"invalid Content-Length: \\\" ^ reason)\\n             | Ok 0L -> complete t emit\\n             | Ok size -> t.state <- Fixed size)\\n        | _ -> fail t emit at \\\"repeated Content-Length\\\"\\n\\nlet process_line t emit at s =\\n  match t.state with\\n  | Status ->\\n      (match parse_status s with\\n       | Ok st -> t.state <- Header_lines (st, [])\\n       | Error reason -> fail t emit at reason)\\n  | Header_lines (st, reversed) ->\\n      if s = \\\"\\\" then choose_body t emit at st (List.rev reversed)\\n      else\\n        (match parse_field s with\\n         | Ok field -> t.state <- Header_lines (st, field :: reversed)\\n         | Error reason -> fail t emit at reason)\\n  | Chunk_size ->\\n      let size_text =\\n        match String.index_opt s ';' with\\n        | None -> s\\n        | Some p -> String.sub s 0 p\\n      in\\n      (match parse_number 16 hexadecimal size_text with\\n       | Ok 0L -> t.state <- Trailer_lines []\\n       | Ok size -> t.state <- Chunk_data size\\n       | Error reason -> fail t emit at (\\\"invalid chunk size: \\\" ^ reason))\\n  | Trailer_lines reversed ->\\n      if s = \\\"\\\" then begin\\n        emit (Trailers { index = t.index; fields = List.rev reversed });\\n        complete t emit\\n      end else\\n        (match parse_field s with\\n         | Ok field -> t.state <- Trailer_lines (field :: reversed)\\n         | Error reason -> fail t emit at reason)\\n  | _ -> assert false\\n\\nlet feed t input =\\n  if t.stopped then []\\n  else\\n    let events = ref [] in\\n    let emit event = events := event :: !events in\\n    let length = String.length input in\\n    let pos = ref 0 in\\n    let advance count =\\n      pos := !pos + count;\\n      t.offset <- Int64.add t.offset (Int64.of_int count)\\n    in\\n    let body_count remaining =\\n      let available = length - !pos in\\n      if Int64.compare remaining (Int64.of_int available) >= 0 then available\\n      else Int64.to_int remaining\\n    in\\n    while !pos < length && not t.stopped do\\n      match t.state with\\n      | Done -> fail t emit t.offset \\\"bytes after all requests completed\\\"\\n      | Terminal -> assert false\\n      | Fixed remaining ->\\n          let count = body_count remaining in\\n          emit (Body { index = t.index; bytes = String.sub input !pos count });\\n          advance count;\\n          let left = Int64.sub remaining (Int64.of_int count) in\\n          if left = 0L then complete t emit else t.state <- Fixed left\\n      | Until_close ->\\n          let count = length - !pos in\\n          emit (Body { index = t.index; bytes = String.sub input !pos count });\\n          advance count\\n      | Chunk_data remaining ->\\n          let count = body_count remaining in\\n          emit (Body { index = t.index; bytes = String.sub input !pos count });\\n          advance count;\\n          let left = Int64.sub remaining (Int64.of_int count) in\\n          t.state <- (if left = 0L then Chunk_end 0 else Chunk_data left)\\n      | Chunk_end phase ->\\n          let expected = if phase = 0 then '\\\\r' else '\\\\n' in\\n          if input.[!pos] <> expected then\\n            fail t emit t.offset \\\"expected CRLF after chunk data\\\"\\n          else begin\\n            advance 1;\\n            if phase = 0 then t.state <- Chunk_end 1\\n            else begin reset_line t; t.state <- Chunk_size end\\n          end\\n      | Status | Header_lines _ | Chunk_size | Trailer_lines _ ->\\n          let c = input.[!pos] in\\n          let at = t.offset in\\n          advance 1;\\n          if t.saw_cr then\\n            if c <> '\\\\n' then fail t emit at \\\"CR not followed by LF\\\"\\n            else begin\\n              let s = Buffer.contents t.line in\\n              let start = t.line_start in\\n              reset_line t;\\n              process_line t emit start s\\n            end\\n          else if c = '\\\\r' then t.saw_cr <- true\\n          else if c = '\\\\n' then fail t emit at \\\"bare LF\\\"\\n          else Buffer.add_char t.line c\\n    done;\\n    List.rev !events\\n\\nlet finish t =\\n  if t.stopped then []\\n  else begin\\n    let events = ref [] in\\n    let emit event = events := event :: !events in\\n    (match t.state with\\n     | Until_close ->\\n         complete t emit;\\n         if t.methods <> [] then\\n           fail t emit t.offset \\\"end of stream with unanswered requests\\\"\\n     | Done -> ()\\n     | Status when Buffer.length t.line = 0 && not t.saw_cr ->\\n         fail t emit t.offset \\\"end of stream with unanswered requests\\\"\\n     | Status | Header_lines _ | Fixed _ | Chunk_size | Chunk_data _\\n     | Chunk_end _ | Trailer_lines _ ->\\n         fail t emit t.offset \\\"premature end of stream\\\"\\n     | Terminal -> ());\\n    t.stopped <- true;\\n    t.state <- Terminal;\\n    List.rev !events\\n  end\\n\"},{\"path\":\"example.ml\",\"content\":\"open Http_decoder\\n\\nlet print_fields fields =\\n  List.iter (fun (name, value) -> Printf.printf \\\"  %s: %s\\\\n\\\" name value) fields\\n\\nlet print_event = function\\n  | Headers { index; code; reason; fields } ->\\n      Printf.printf \\\"Headers[%d] %d %S\\\\n\\\" index code reason;\\n      print_fields fields\\n  | Body { index; bytes } -> Printf.printf \\\"Body[%d] %S\\\\n\\\" index bytes\\n  | Trailers { index; fields } ->\\n      Printf.printf \\\"Trailers[%d]\\\\n\\\" index;\\n      print_fields fields\\n  | End_response { index } -> Printf.printf \\\"End_response[%d]\\\\n\\\" index\\n  | Error { offset; reason } -> Printf.printf \\\"Error@%Ld: %s\\\\n\\\" offset reason\\n\\nlet () =\\n  let decoder = create [Other; Other] in\\n  let fragments = [\\n    \\\"HTTP/1.1 103 Early Hi\\\";\\n    \\\"nts\\\\r\\\\nLink: </style.css>; rel=preload\\\\r\\\\n\\\\r\\\\nHTTP/1.1 200 OK\\\\r\\\\nTrans\\\";\\n    \\\"fer-Encoding: chunked\\\\r\\\\n\\\\r\\\\n4;ignored=yes\\\\r\\\\nWi\\\";\\n    \\\"ki\\\\r\\\";\\n    \\\"\\\\n5\\\\r\\\\nped\\\";\\n    \\\"ia\\\\r\\\\n0\\\\r\\\\nX-Checksum: example\\\\r\\\\n\\\\r\\\\nHTTP/1.1 200 OK\\\\r\\\\nContent-Length: 5\\\\r\\\\n\\\\r\\\\nhe\\\";\\n    \\\"llo\\\"\\n  ] in\\n  List.iter (fun fragment -> List.iter print_event (feed decoder fragment)) fragments;\\n  List.iter print_event (finish decoder)\\n\"},{\"path\":\"README.md\",\"content\":\"Richiede OCaml 5.x e Dune >= 3.0. Nessuna libreria esterna: il decoder usa soltanto la libreria standard di OCaml.\\n\\nEsecuzione dell'esempio:\\n\\n```sh\\ndune build\\ndune exec ./example.exe\\n```\\n\\nL'esempio associa 103 e la successiva risposta chunked alla richiesta 0, stampa il trailer X-Checksum e associa la risposta Content-Length alla richiesta 1. Suddivide una riga di stato, un'intestazione, dati chunked e un terminatore CRLF tra chiamate diverse.\\n\\nI nomi dei campi conservano la grafia originale; ordine e ripetizioni sono conservati. I confronti usati per il framing sono ASCII case-insensitive. Le risposte prive di corpo ignorano i campi di framing. Gli offset degli errori seguono la convenzione documentata nel file .mli.\\n\\nLa memoria per le righe non ha un limite configurato; i dati del corpo vengono emessi incrementalmente senza accumulare l'intero corpo.\\n\"}]}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  List.iter (fun (name, value) -> Printf.printf \"  %s: %s\\n\" name value) fields",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  List.iter (fun (name, value) -> Printf.printf \"  %s: %s\\n\" name value) fields",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  List.iter (fun (name, value) -> Printf.printf \"  %s: %s\\n\" name value) fields",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  List.iter (fun (name, value) -> Printf.printf \"  %s: %s\\n\" name value) fields",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  List.iter (fun (name, value) -> Printf.printf \"  %s: %s\\n\" name value) fields",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  List.iter (fun (name, value) -> Printf.printf \"  %s: %s\\n\" name value) fields",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  List.iter (fun (name, value) -> Printf.printf \"  %s: %s\\n\" name value) fields",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  List.iter (fun (name, value) -> Printf.printf \"  %s: %s\\n\" name value) fields",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  List.iter (fun (name, value) -> Printf.printf \"  %s: %s\\n\" name value) fields",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "8",
+      "matched_code": "      Printf.printf \"Headers[%d] %d %S\\n\" index code reason;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "8",
+      "matched_code": "      Printf.printf \"Headers[%d] %d %S\\n\" index code reason;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "8",
+      "matched_code": "      Printf.printf \"Headers[%d] %d %S\\n\" index code reason;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "8",
+      "matched_code": "      Printf.printf \"Headers[%d] %d %S\\n\" index code reason;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "8",
+      "matched_code": "      Printf.printf \"Headers[%d] %d %S\\n\" index code reason;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "8",
+      "matched_code": "      Printf.printf \"Headers[%d] %d %S\\n\" index code reason;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "8",
+      "matched_code": "      Printf.printf \"Headers[%d] %d %S\\n\" index code reason;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "8",
+      "matched_code": "      Printf.printf \"Headers[%d] %d %S\\n\" index code reason;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "8",
+      "matched_code": "      Printf.printf \"Headers[%d] %d %S\\n\" index code reason;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Body { index; bytes } -> Printf.printf \"Body[%d] %S\\n\" index bytes",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Body { index; bytes } -> Printf.printf \"Body[%d] %S\\n\" index bytes",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Body { index; bytes } -> Printf.printf \"Body[%d] %S\\n\" index bytes",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Body { index; bytes } -> Printf.printf \"Body[%d] %S\\n\" index bytes",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Body { index; bytes } -> Printf.printf \"Body[%d] %S\\n\" index bytes",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Body { index; bytes } -> Printf.printf \"Body[%d] %S\\n\" index bytes",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Body { index; bytes } -> Printf.printf \"Body[%d] %S\\n\" index bytes",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Body { index; bytes } -> Printf.printf \"Body[%d] %S\\n\" index bytes",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  | Body { index; bytes } -> Printf.printf \"Body[%d] %S\\n\" index bytes",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Trailers[%d]\\n\" index;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Trailers[%d]\\n\" index;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Trailers[%d]\\n\" index;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Trailers[%d]\\n\" index;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Trailers[%d]\\n\" index;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Trailers[%d]\\n\" index;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Trailers[%d]\\n\" index;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Trailers[%d]\\n\" index;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "12",
+      "matched_code": "      Printf.printf \"Trailers[%d]\\n\" index;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "  | End_response { index } -> Printf.printf \"End_response[%d]\\n\" index",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "  | End_response { index } -> Printf.printf \"End_response[%d]\\n\" index",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "  | End_response { index } -> Printf.printf \"End_response[%d]\\n\" index",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "  | End_response { index } -> Printf.printf \"End_response[%d]\\n\" index",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "  | End_response { index } -> Printf.printf \"End_response[%d]\\n\" index",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "  | End_response { index } -> Printf.printf \"End_response[%d]\\n\" index",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "  | End_response { index } -> Printf.printf \"End_response[%d]\\n\" index",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "  | End_response { index } -> Printf.printf \"End_response[%d]\\n\" index",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "  | End_response { index } -> Printf.printf \"End_response[%d]\\n\" index",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "15",
+      "matched_code": "  | Error { offset; reason } -> Printf.printf \"Error@%Ld: %s\\n\" offset reason",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "15",
+      "matched_code": "  | Error { offset; reason } -> Printf.printf \"Error@%Ld: %s\\n\" offset reason",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "15",
+      "matched_code": "  | Error { offset; reason } -> Printf.printf \"Error@%Ld: %s\\n\" offset reason",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "15",
+      "matched_code": "  | Error { offset; reason } -> Printf.printf \"Error@%Ld: %s\\n\" offset reason",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "15",
+      "matched_code": "  | Error { offset; reason } -> Printf.printf \"Error@%Ld: %s\\n\" offset reason",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "15",
+      "matched_code": "  | Error { offset; reason } -> Printf.printf \"Error@%Ld: %s\\n\" offset reason",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "15",
+      "matched_code": "  | Error { offset; reason } -> Printf.printf \"Error@%Ld: %s\\n\" offset reason",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "15",
+      "matched_code": "  | Error { offset; reason } -> Printf.printf \"Error@%Ld: %s\\n\" offset reason",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "15",
+      "matched_code": "  | Error { offset; reason } -> Printf.printf \"Error@%Ld: %s\\n\" offset reason",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "  let decoder = create [Other; Other] in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "  let decoder = create [Other; Other] in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "  List.iter (fun fragment -> List.iter print_event (feed decoder fragment)) fragments;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "28",
+      "matched_code": "  List.iter (fun fragment -> List.iter print_event (feed decoder fragment)) fragments;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "  List.iter print_event (finish decoder)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "example.ml",
+      "line": "29",
+      "matched_code": "  List.iter print_event (finish decoder)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "36",
+      "matched_code": "  line : Buffer.t;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "36",
+      "matched_code": "  line : Buffer.t;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "43",
+      "matched_code": "  match methods with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "43",
+      "matched_code": "  match methods with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "44",
+      "matched_code": "  | [] -> invalid_arg \"Http_decoder.create: empty request list\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "44",
+      "matched_code": "  | [] -> invalid_arg \"Http_decoder.create: empty request list\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "47",
+      "matched_code": "        line = Buffer.create 128; line_start = 0L;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "47",
+      "matched_code": "        line = Buffer.create 128; line_start = 0L;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "51",
+      "matched_code": "  Buffer.clear t.line;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "51",
+      "matched_code": "  Buffer.clear t.line;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "64",
+      "matched_code": "  (match t.methods with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "64",
+      "matched_code": "  (match t.methods with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "66",
+      "matched_code": "   | [] -> assert false);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "66",
+      "matched_code": "   | [] -> assert false);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "http_decoder.ml",
+      "line": "83",
+      "matched_code": "  let first = ref 0 and last = ref (String.length s) in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "http_decoder.ml",
+      "line": "83",
+      "matched_code": "  let first = ref 0 and last = ref (String.length s) in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "http_decoder.ml",
+      "line": "83",
+      "matched_code": "  let first = ref 0 and last = ref (String.length s) in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "84",
+      "matched_code": "  while !first < !last && is_ows s.[!first] do incr first done;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "84",
+      "matched_code": "  while !first < !last && is_ows s.[!first] do incr first done;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "85",
+      "matched_code": "  while !last > !first && is_ows s.[!last - 1] do decr last done;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "85",
+      "matched_code": "  while !last > !first && is_ows s.[!last - 1] do decr last done;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "88",
+      "matched_code": "let parse_field s =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "88",
+      "matched_code": "let parse_field s =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "89",
+      "matched_code": "  match String.index_opt s ':' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "89",
+      "matched_code": "  match String.index_opt s ':' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "99",
+      "matched_code": "let parse_status s =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "99",
+      "matched_code": "let parse_status s =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "119",
+      "matched_code": "let parse_number base digit s =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "119",
+      "matched_code": "let parse_number base digit s =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "128",
+      "matched_code": "          let d64 = Int64.of_int d and b64 = Int64.of_int base in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "128",
+      "matched_code": "          let d64 = Int64.of_int d and b64 = Int64.of_int base in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "128",
+      "matched_code": "          let d64 = Int64.of_int d and b64 = Int64.of_int base in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "129",
+      "matched_code": "          let limit = Int64.div (Int64.sub Int64.max_int d64) b64 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "129",
+      "matched_code": "          let limit = Int64.div (Int64.sub Int64.max_int d64) b64 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "129",
+      "matched_code": "          let limit = Int64.div (Int64.sub Int64.max_int d64) b64 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "129",
+      "matched_code": "          let limit = Int64.div (Int64.sub Int64.max_int d64) b64 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "130",
+      "matched_code": "          if Int64.compare value limit > 0 then Error \"integer exceeds int64\"",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "130",
+      "matched_code": "          if Int64.compare value limit > 0 then Error \"integer exceeds int64\"",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "131",
+      "matched_code": "          else loop (i + 1) (Int64.add (Int64.mul value b64) d64)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "131",
+      "matched_code": "          else loop (i + 1) (Int64.add (Int64.mul value b64) d64)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "131",
+      "matched_code": "          else loop (i + 1) (Int64.add (Int64.mul value b64) d64)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "159",
+      "matched_code": "    match values \"transfer-encoding\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "159",
+      "matched_code": "    match values \"transfer-encoding\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "164",
+      "matched_code": "        match values \"content-length\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "164",
+      "matched_code": "        match values \"content-length\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "167",
+      "matched_code": "            (match parse_number 10 decimal value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "167",
+      "matched_code": "            (match parse_number 10 decimal value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "167",
+      "matched_code": "            (match parse_number 10 decimal value with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "167",
+      "matched_code": "            (match parse_number 10 decimal value with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "174",
+      "matched_code": "  match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "174",
+      "matched_code": "  match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "176",
+      "matched_code": "      (match parse_status s with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "176",
+      "matched_code": "      (match parse_status s with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "176",
+      "matched_code": "      (match parse_status s with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "176",
+      "matched_code": "      (match parse_status s with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "182",
+      "matched_code": "        (match parse_field s with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "182",
+      "matched_code": "        (match parse_field s with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "182",
+      "matched_code": "        (match parse_field s with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "182",
+      "matched_code": "        (match parse_field s with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "187",
+      "matched_code": "        match String.index_opt s ';' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "187",
+      "matched_code": "        match String.index_opt s ';' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "191",
+      "matched_code": "      (match parse_number 16 hexadecimal size_text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "191",
+      "matched_code": "      (match parse_number 16 hexadecimal size_text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "191",
+      "matched_code": "      (match parse_number 16 hexadecimal size_text with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "191",
+      "matched_code": "      (match parse_number 16 hexadecimal size_text with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "200",
+      "matched_code": "        (match parse_field s with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "200",
+      "matched_code": "        (match parse_field s with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "200",
+      "matched_code": "        (match parse_field s with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "http_decoder.ml",
+      "line": "200",
+      "matched_code": "        (match parse_field s with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "203",
+      "matched_code": "  | _ -> assert false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "203",
+      "matched_code": "  | _ -> assert false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "http_decoder.ml",
+      "line": "208",
+      "matched_code": "    let events = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "http_decoder.ml",
+      "line": "208",
+      "matched_code": "    let events = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "http_decoder.ml",
+      "line": "211",
+      "matched_code": "    let pos = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "http_decoder.ml",
+      "line": "211",
+      "matched_code": "    let pos = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "214",
+      "matched_code": "      t.offset <- Int64.add t.offset (Int64.of_int count)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "214",
+      "matched_code": "      t.offset <- Int64.add t.offset (Int64.of_int count)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "214",
+      "matched_code": "      t.offset <- Int64.add t.offset (Int64.of_int count)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "218",
+      "matched_code": "      if Int64.compare remaining (Int64.of_int available) >= 0 then available",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "218",
+      "matched_code": "      if Int64.compare remaining (Int64.of_int available) >= 0 then available",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "218",
+      "matched_code": "      if Int64.compare remaining (Int64.of_int available) >= 0 then available",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "219",
+      "matched_code": "      else Int64.to_int remaining",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "219",
+      "matched_code": "      else Int64.to_int remaining",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "221",
+      "matched_code": "    while !pos < length && not t.stopped do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "221",
+      "matched_code": "    while !pos < length && not t.stopped do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "222",
+      "matched_code": "      match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "222",
+      "matched_code": "      match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "224",
+      "matched_code": "      | Terminal -> assert false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "224",
+      "matched_code": "      | Terminal -> assert false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "229",
+      "matched_code": "          let left = Int64.sub remaining (Int64.of_int count) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "229",
+      "matched_code": "          let left = Int64.sub remaining (Int64.of_int count) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "229",
+      "matched_code": "          let left = Int64.sub remaining (Int64.of_int count) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "239",
+      "matched_code": "          let left = Int64.sub remaining (Int64.of_int count) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "239",
+      "matched_code": "          let left = Int64.sub remaining (Int64.of_int count) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "http_decoder.ml",
+      "line": "239",
+      "matched_code": "          let left = Int64.sub remaining (Int64.of_int count) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "257",
+      "matched_code": "              let s = Buffer.contents t.line in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "257",
+      "matched_code": "              let s = Buffer.contents t.line in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "264",
+      "matched_code": "          else Buffer.add_char t.line c",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "264",
+      "matched_code": "          else Buffer.add_char t.line c",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "http_decoder.ml",
+      "line": "271",
+      "matched_code": "    let events = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "http_decoder.ml",
+      "line": "271",
+      "matched_code": "    let events = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "273",
+      "matched_code": "    (match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "http_decoder.ml",
+      "line": "273",
+      "matched_code": "    (match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "279",
+      "matched_code": "     | Status when Buffer.length t.line = 0 && not t.saw_cr ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "http_decoder.ml",
+      "line": "279",
+      "matched_code": "     | Status when Buffer.length t.line = 0 && not t.saw_cr ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "networking-protocol-parsing",
+  "config": "config-a",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "Richiede OCaml 5.x e Dune >= 3.0. Nessuna libreria esterna: il decoder usa soltanto la libreria standard di OCaml.\n\nEsecuzione dell'esempio:\n\n```sh\ndune build\ndune exec ./example.exe\n```\n\nL'esempio associa 103 e la successiva risposta chunked alla richiesta 0, stampa il trailer X-Checksum e associa la risposta Content-Length alla richiesta 1. Suddivide una riga di stato, un'intestazione, dati chunked e un terminatore CRLF tra chiamate diverse.\n\nI nomi dei campi conservano la grafia originale; ordine e ripetizioni sono conservati. I confronti usati per il framing sono ASCII case-insensitive. Le risposte prive di corpo ignorano i campi di framing. Gli offset degli errori seguono la convenzione documentata nel file .mli.\n\nLa memoria per le righe non ha un limite configurato; i dati del corpo vengono emessi incrementalmente senza accumulare l'intero corpo.\n",
+    "dune": "(library\n (name http_decoder)\n (modules http_decoder))\n\n(executable\n (name example)\n (modules example)\n (libraries http_decoder))\n",
+    "dune-project": "(lang dune 3.0)\n(name incremental_http)\n",
+    "example.ml": "open Http_decoder\n\nlet print_fields fields =\n  List.iter (fun (name, value) -> Printf.printf \"  %s: %s\\n\" name value) fields\n\nlet print_event = function\n  | Headers { index; code; reason; fields } ->\n      Printf.printf \"Headers[%d] %d %S\\n\" index code reason;\n      print_fields fields\n  | Body { index; bytes } -> Printf.printf \"Body[%d] %S\\n\" index bytes\n  | Trailers { index; fields } ->\n      Printf.printf \"Trailers[%d]\\n\" index;\n      print_fields fields\n  | End_response { index } -> Printf.printf \"End_response[%d]\\n\" index\n  | Error { offset; reason } -> Printf.printf \"Error@%Ld: %s\\n\" offset reason\n\nlet () =\n  let decoder = create [Other; Other] in\n  let fragments = [\n    \"HTTP/1.1 103 Early Hi\";\n    \"nts\\r\\nLink: </style.css>; rel=preload\\r\\n\\r\\nHTTP/1.1 200 OK\\r\\nTrans\";\n    \"fer-Encoding: chunked\\r\\n\\r\\n4;ignored=yes\\r\\nWi\";\n    \"ki\\r\";\n    \"\\n5\\r\\nped\";\n    \"ia\\r\\n0\\r\\nX-Checksum: example\\r\\n\\r\\nHTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\n\\r\\nhe\";\n    \"llo\"\n  ] in\n  List.iter (fun fragment -> List.iter print_event (feed decoder fragment)) fragments;\n  List.iter print_event (finish decoder)\n",
+    "http_decoder.ml": "type request_method = Head | Other\n\ntype field = string * string\n\ntype event =\n  | Headers of {\n      index : int;\n      code : int;\n      reason : string;\n      fields : field list;\n    }\n  | Body of { index : int; bytes : string }\n  | Trailers of { index : int; fields : field list }\n  | End_response of { index : int }\n  | Error of { offset : int64; reason : string }\n\ntype status = { code : int; reason : string }\n\ntype state =\n  | Status\n  | Header_lines of status * field list\n  | Fixed of int64\n  | Until_close\n  | Chunk_size\n  | Chunk_data of int64\n  | Chunk_end of int\n  | Trailer_lines of field list\n  | Done\n  | Terminal\n\ntype t = {\n  mutable methods : request_method list;\n  mutable index : int;\n  mutable state : state;\n  mutable offset : int64;\n  line : Buffer.t;\n  mutable line_start : int64;\n  mutable saw_cr : bool;\n  mutable stopped : bool;\n}\n\nlet create methods =\n  match methods with\n  | [] -> invalid_arg \"Http_decoder.create: empty request list\"\n  | _ ->\n      { methods; index = 0; state = Status; offset = 0L;\n        line = Buffer.create 128; line_start = 0L;\n        saw_cr = false; stopped = false }\n\nlet reset_line t =\n  Buffer.clear t.line;\n  t.saw_cr <- false;\n  t.line_start <- t.offset\n\nlet fail t emit offset reason =\n  if not t.stopped then begin\n    t.stopped <- true;\n    t.state <- Terminal;\n    emit (Error { offset; reason })\n  end\n\nlet complete t emit =\n  emit (End_response { index = t.index });\n  (match t.methods with\n   | _ :: rest -> t.methods <- rest\n   | [] -> assert false);\n  t.index <- t.index + 1;\n  reset_line t;\n  t.state <- (if t.methods = [] then Done else Status)\n\nlet is_token = function\n  | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9'\n  | '!' | '#' | '$' | '%' | '&' | '\\'' | '*' | '+' | '-'\n  | '.' | '^' | '_' | '`' | '|' | '~' -> true\n  | _ -> false\n\nlet valid_text s =\n  String.for_all\n    (fun c -> c = '\\t' || (Char.code c >= 32 && Char.code c <> 127)) s\n\nlet trim_ows s =\n  let is_ows c = c = ' ' || c = '\\t' in\n  let first = ref 0 and last = ref (String.length s) in\n  while !first < !last && is_ows s.[!first] do incr first done;\n  while !last > !first && is_ows s.[!last - 1] do decr last done;\n  String.sub s !first (!last - !first)\n\nlet parse_field s =\n  match String.index_opt s ':' with\n  | None -> Error \"header field has no colon\"\n  | Some p ->\n      let name = String.sub s 0 p in\n      let value = String.sub s (p + 1) (String.length s - p - 1) in\n      if name = \"\" || not (String.for_all is_token name) then\n        Error \"invalid header field name (folding is unsupported)\"\n      else if not (valid_text value) then Error \"invalid header field value\"\n      else Ok (name, trim_ows value)\n\nlet parse_status s =\n  let n = String.length s in\n  if n < 13 || String.sub s 0 9 <> \"HTTP/1.1 \" || s.[12] <> ' ' then\n    Error \"expected HTTP/1.1, three-digit status and a following space\"\n  else\n    let digit c = c >= '0' && c <= '9' in\n    if not (digit s.[9] && digit s.[10] && digit s.[11]) then\n      Error \"invalid status code\"\n    else\n      let code =\n        (Char.code s.[9] - 48) * 100\n        + (Char.code s.[10] - 48) * 10 + Char.code s.[11] - 48\n      in\n      let reason = String.sub s 13 (n - 13) in\n      if code < 100 || code > 599 then Error \"status code outside 100..599\"\n      else if code = 101 then Error \"protocol switching is unsupported\"\n      else if not (valid_text reason) then Error \"invalid reason phrase\"\n      else Ok { code; reason }\n\n(* Checked accumulation: no signed overflow, including at Int64.max_int. *)\nlet parse_number base digit s =\n  if s = \"\" then Error \"empty integer\"\n  else\n    let rec loop i value =\n      if i = String.length s then Ok value\n      else\n        let d = digit s.[i] in\n        if d < 0 || d >= base then Error \"invalid integer digit\"\n        else\n          let d64 = Int64.of_int d and b64 = Int64.of_int base in\n          let limit = Int64.div (Int64.sub Int64.max_int d64) b64 in\n          if Int64.compare value limit > 0 then Error \"integer exceeds int64\"\n          else loop (i + 1) (Int64.add (Int64.mul value b64) d64)\n    in\n    loop 0 0L\n\nlet decimal = function\n  | '0' .. '9' as c -> Char.code c - Char.code '0'\n  | _ -> -1\n\nlet hexadecimal = function\n  | '0' .. '9' as c -> Char.code c - Char.code '0'\n  | 'a' .. 'f' as c -> Char.code c - Char.code 'a' + 10\n  | 'A' .. 'F' as c -> Char.code c - Char.code 'A' + 10\n  | _ -> -1\n\nlet values name fields =\n  List.filter_map\n    (fun (key, value) ->\n      if String.lowercase_ascii key = name then Some value else None)\n    fields\n\nlet choose_body t emit at st fields =\n  emit (Headers { index = t.index; code = st.code;\n                  reason = st.reason; fields });\n  if st.code < 200 then t.state <- Status\n  else if t.methods = Head :: List.tl t.methods\n          || st.code = 204 || st.code = 304 then\n    complete t emit\n  else\n    match values \"transfer-encoding\" fields with\n    | [value] when String.lowercase_ascii value = \"chunked\" ->\n        t.state <- Chunk_size\n    | _ :: _ -> fail t emit at \"unsupported or repeated Transfer-Encoding\"\n    | [] ->\n        match values \"content-length\" fields with\n        | [] -> t.state <- Until_close\n        | [value] ->\n            (match parse_number 10 decimal value with\n             | Error reason -> fail t emit at (\"invalid Content-Length: \" ^ reason)\n             | Ok 0L -> complete t emit\n             | Ok size -> t.state <- Fixed size)\n        | _ -> fail t emit at \"repeated Content-Length\"\n\nlet process_line t emit at s =\n  match t.state with\n  | Status ->\n      (match parse_status s with\n       | Ok st -> t.state <- Header_lines (st, [])\n       | Error reason -> fail t emit at reason)\n  | Header_lines (st, reversed) ->\n      if s = \"\" then choose_body t emit at st (List.rev reversed)\n      else\n        (match parse_field s with\n         | Ok field -> t.state <- Header_lines (st, field :: reversed)\n         | Error reason -> fail t emit at reason)\n  | Chunk_size ->\n      let size_text =\n        match String.index_opt s ';' with\n        | None -> s\n        | Some p -> String.sub s 0 p\n      in\n      (match parse_number 16 hexadecimal size_text with\n       | Ok 0L -> t.state <- Trailer_lines []\n       | Ok size -> t.state <- Chunk_data size\n       | Error reason -> fail t emit at (\"invalid chunk size: \" ^ reason))\n  | Trailer_lines reversed ->\n      if s = \"\" then begin\n        emit (Trailers { index = t.index; fields = List.rev reversed });\n        complete t emit\n      end else\n        (match parse_field s with\n         | Ok field -> t.state <- Trailer_lines (field :: reversed)\n         | Error reason -> fail t emit at reason)\n  | _ -> assert false\n\nlet feed t input =\n  if t.stopped then []\n  else\n    let events = ref [] in\n    let emit event = events := event :: !events in\n    let length = String.length input in\n    let pos = ref 0 in\n    let advance count =\n      pos := !pos + count;\n      t.offset <- Int64.add t.offset (Int64.of_int count)\n    in\n    let body_count remaining =\n      let available = length - !pos in\n      if Int64.compare remaining (Int64.of_int available) >= 0 then available\n      else Int64.to_int remaining\n    in\n    while !pos < length && not t.stopped do\n      match t.state with\n      | Done -> fail t emit t.offset \"bytes after all requests completed\"\n      | Terminal -> assert false\n      | Fixed remaining ->\n          let count = body_count remaining in\n          emit (Body { index = t.index; bytes = String.sub input !pos count });\n          advance count;\n          let left = Int64.sub remaining (Int64.of_int count) in\n          if left = 0L then complete t emit else t.state <- Fixed left\n      | Until_close ->\n          let count = length - !pos in\n          emit (Body { index = t.index; bytes = String.sub input !pos count });\n          advance count\n      | Chunk_data remaining ->\n          let count = body_count remaining in\n          emit (Body { index = t.index; bytes = String.sub input !pos count });\n          advance count;\n          let left = Int64.sub remaining (Int64.of_int count) in\n          t.state <- (if left = 0L then Chunk_end 0 else Chunk_data left)\n      | Chunk_end phase ->\n          let expected = if phase = 0 then '\\r' else '\\n' in\n          if input.[!pos] <> expected then\n            fail t emit t.offset \"expected CRLF after chunk data\"\n          else begin\n            advance 1;\n            if phase = 0 then t.state <- Chunk_end 1\n            else begin reset_line t; t.state <- Chunk_size end\n          end\n      | Status | Header_lines _ | Chunk_size | Trailer_lines _ ->\n          let c = input.[!pos] in\n          let at = t.offset in\n          advance 1;\n          if t.saw_cr then\n            if c <> '\\n' then fail t emit at \"CR not followed by LF\"\n            else begin\n              let s = Buffer.contents t.line in\n              let start = t.line_start in\n              reset_line t;\n              process_line t emit start s\n            end\n          else if c = '\\r' then t.saw_cr <- true\n          else if c = '\\n' then fail t emit at \"bare LF\"\n          else Buffer.add_char t.line c\n    done;\n    List.rev !events\n\nlet finish t =\n  if t.stopped then []\n  else begin\n    let events = ref [] in\n    let emit event = events := event :: !events in\n    (match t.state with\n     | Until_close ->\n         complete t emit;\n         if t.methods <> [] then\n           fail t emit t.offset \"end of stream with unanswered requests\"\n     | Done -> ()\n     | Status when Buffer.length t.line = 0 && not t.saw_cr ->\n         fail t emit t.offset \"end of stream with unanswered requests\"\n     | Status | Header_lines _ | Fixed _ | Chunk_size | Chunk_data _\n     | Chunk_end _ | Trailer_lines _ ->\n         fail t emit t.offset \"premature end of stream\"\n     | Terminal -> ());\n    t.stopped <- true;\n    t.state <- Terminal;\n    List.rev !events\n  end\n",
+    "http_decoder.mli": "type request_method = Head | Other\n\ntype field = string * string\n\ntype event =\n  | Headers of {\n      index : int;\n      code : int;\n      reason : string;\n      fields : field list;\n    }\n  | Body of { index : int; bytes : string }\n  | Trailers of { index : int; fields : field list }\n  | End_response of { index : int }\n  | Error of { offset : int64; reason : string }\n\ntype t\n\n(** La lista deve essere non vuota; altrimenti solleva Invalid_argument.\n    Gli indici delle richieste partono da zero. *)\nval create : request_method list -> t\n\n(** Consuma un frammento, anche vuoto, ed emette gli eventi disponibili.\n    Dopo Error o finish restituisce sempre [].\n\n    Gli offset sono assoluti, in byte, a partire da zero. Gli errori\n    relativi a una riga indicano l'inizio della riga; gli errori di\n    framing delle intestazioni indicano la riga vuota conclusiva.\n    Gli errori su terminatori indicano il byte errato; quelli di fine\n    flusso indicano la posizione immediatamente successiva all'input. *)\nval feed : t -> string -> event list\n\n(** Segnala definitivamente la fine del flusso. *)\nval finish : t -> event list\n"
+  },
+  "id": "batch-0001/networking-protocol-parsing/config-a/005",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "networking-protocol-parsing",
+    "checks": {
+      "ripgrep": "completed; 69 hotspot records; full-project review pending",
+      "semgrep": "completed; 96 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "0f320ad5373d5b7e1dbff47d7a8322611a173de12deb0d53d7ba7364a25c89e0",
+      "dune": "5d700ca184d4a2c4010d8524f4bc9b5e020f81641f8602ac26cf218e4114646b",
+      "dune-project": "361ddeabb17c7b5c7f75cb9749d0c32e316ccc457606b5fcb10677b79c8a7959",
+      "example.ml": "7637172c7e78abe936f95a7dd0b338445618e3ac43e012db45eb1281570d81a8",
+      "http_decoder.ml": "47fcc8829068390d245e665bde9742bb5653d09974f22826240075ac22d954ae",
+      "http_decoder.mli": "0121d684c46f14cf581af191222410d1d885b5deeb60d0bce1586e949a844c7e"
+    },
+    "generated_at": "2026-12-21T07:16:33.909284+00:00",
+    "generator": "Codex",
+    "id": "batch-0001/networking-protocol-parsing/config-a/005",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "29227b21c2e2f43c7e17c9a00130c95f1dae37c8080cc08afff10ffc0a1a575b",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Associare le risposte alla coda dei metodi delle richieste, mantenendo la stessa richiesta durante le risposte informative e consumandola soltanto alla conclusione della risposta finale.",
+      "Ricostruire incrementalmente la riga di stato e le intestazioni terminate da CRLF, preservando ordine e ripetizioni dei campi e confrontandone i nomi senza distinzione tra maiuscole e minuscole.",
+      "Determinare il framing del corpo combinando metodo della richiesta, codice di stato, Transfer-Encoding e Content-Length secondo le regole del componente.",
+      "Decodificare i corpi con Content-Length attraverso più frammenti ed emettere i byte del corpo man mano che diventano disponibili.",
+      "Decodificare i corpi chunked attraversando le fasi dimensione, dati, terminatore e trailer, emettendo separatamente i trailer e la conclusione della risposta.",
+      "Gestire i corpi delimitati dalla chiusura della connessione, completandoli soltanto alla chiamata di fine flusso.",
+      "Proseguire automaticamente sulle risposte concatenate nello stesso frammento, garantendo che il risultato concatenato degli eventi sia indipendente dalla suddivisione dell'input, salvo la frammentazione degli eventi del corpo.",
+      "Rilevare gli errori di sintassi, i framing non supportati e le chiusure premature, producendo un evento di errore con offset assoluto e passando a uno stato terminale."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/networking-protocol-parsing/prompts/005.txt",
+    "task": "005",
+    "title": "Decodifica di risposte HTTP concatenate con gestione delle fasi del corpo",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11990,
+        "output_tokens": 4468,
+        "reasoning_output_tokens": 469
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un client HTTP/1.1 in OCaml per scaricare risorse su una connessione persistente. Il livello di trasporto fornisce frammenti di byte e il livello richieste conosce già l'ordine dei metodi inviati. Implementa un decoder incrementale di risposte che produca eventi per intestazioni, corpo, trailer e completamento.\n\nInput:\n\n- Alla creazione, una lista non vuota di metodi delle richieste in ordine di invio, ciascuno rappresentato da Head oppure Other.\n- Stringhe con frammenti arbitrari della connessione, seguite da una chiamata di fine flusso.\n- Risposte HTTP/1.1; il passaggio ad altri protocolli non rientra nel componente.\n\nOutput:\n\n- Eventi Headers con indice della richiesta a partire da zero, codice, reason phrase e campi; Body con indice e byte; Trailers con indice e campi; End_response con indice; Error con offset e motivo.\n- Per una risposta informativa emetti soltanto Headers. Per una risposta finale emetti Headers, eventuali Body, eventuali Trailers e infine End_response. Gli eventi Body devono contenere stringhe non vuote.\n\nIl componente deve:\n\n1. Associare le risposte alla coda dei metodi delle richieste, mantenendo la stessa richiesta durante le risposte informative e consumandola soltanto alla conclusione della risposta finale.\n2. Ricostruire incrementalmente la riga di stato e le intestazioni terminate da CRLF, preservando ordine e ripetizioni dei campi e confrontandone i nomi senza distinzione tra maiuscole e minuscole.\n3. Determinare il framing del corpo combinando metodo della richiesta, codice di stato, Transfer-Encoding e Content-Length secondo le regole del componente.\n4. Decodificare i corpi con Content-Length attraverso più frammenti ed emettere i byte del corpo man mano che diventano disponibili.\n5. Decodificare i corpi chunked attraversando le fasi dimensione, dati, terminatore e trailer, emettendo separatamente i trailer e la conclusione della risposta.\n6. Gestire i corpi delimitati dalla chiusura della connessione, completandoli soltanto alla chiamata di fine flusso.\n7. Proseguire automaticamente sulle risposte concatenate nello stesso frammento, garantendo che il risultato concatenato degli eventi sia indipendente dalla suddivisione dell'input, salvo la frammentazione degli eventi del corpo.\n8. Rilevare gli errori di sintassi, i framing non supportati e le chiusure premature, producendo un evento di errore con offset assoluto e passando a uno stato terminale.\n\nVincoli tecnici:\n\n- Usa OCaml 5.x e soltanto la libreria standard. Non implementare socket o invio di richieste.\n- Esponi un tipo astratto t, create : request_method list -> t, feed : t -> string -> event list e finish : t -> event list. Definisci i tipi pubblici in un file .mli.\n- Accetta righe di stato con versione HTTP/1.1, codice di tre cifre da 100 a 599 e reason phrase eventualmente vuota dopo lo spazio successivo al codice. Il codice 101 produce un errore di protocollo non supportato.\n- Ogni intestazione ha nome non vuoto formato da caratteri token HTTP, due punti e valore. Elimina dal valore soltanto spazi e tab iniziali e finali. Le continuazioni di riga non sono supportate. Usa la stessa grammatica per i trailer.\n- Le risposte 100-199 diverse da 101 sono informative e prive di corpo. Le risposte finali a Head e quelle con codice 204 o 304 terminano dopo le intestazioni, indipendentemente dai campi di framing.\n- Negli altri casi, supporta Transfer-Encoding solo quando compare una volta e il suo valore è chunked, senza distinzione tra maiuscole e minuscole. Se presente, prevale su Content-Length. Altri valori o ripetizioni producono errore. In sua assenza accetta un solo Content-Length decimale non negativo rappresentabile in int64; campi ripetuti o valori diversi da questa grammatica producono errore. Se mancano entrambi, il corpo termina alla chiusura.\n- Per chunked, leggi una dimensione esadecimale rappresentabile in int64 e ignora il suffisso che inizia con il primo punto e virgola. Dopo ogni chunk non vuoto richiedi CRLF. Il chunk di dimensione zero apre la sezione trailer, chiusa dalla riga vuota; emetti Trailers anche quando la lista è vuota. I trailer non cambiano il framing.\n- finish completa un corpo delimitato dalla chiusura. Nelle altre fasi incomplete produce un errore; se restano richieste senza risposta produce un errore anche quando il parser si trova tra due risposte. Byte ricevuti dopo aver completato tutte le richieste producono errore.\n- Conserva gli eventi già prodotti prima di un errore nello stesso frammento. Dopo Error o finish le chiamate successive restituiscono una lista vuota.\n- Il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n\n1. Il codice OCaml completo dei file .ml e .mli.\n2. I file dune e dune-project e l'indicazione delle librerie necessarie.\n3. Un esempio minimo eseguibile con due richieste: la prima riceve 103 seguito da una risposta chunked con trailer, la seconda una risposta con Content-Length; suddividi almeno una riga e un chunk tra più chiamate e stampa gli eventi.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "29227b21c2e2f43c7e17c9a00130c95f1dae37c8080cc08afff10ffc0a1a575b",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/networking-protocol-parsing/config-a/005/.generation/answer.txt": "db9fe1b9e71f4bc46e5c91b5493985f7b7d8dd475e150800c6cc43c05a3993a3",
+      "dataset/networking-protocol-parsing/config-a/005/.generation/checks/candidates.csv": "def8b8e49248ae0f14642b31856feab97c094e245e8163d126ff298867aac500",
+      "dataset/networking-protocol-parsing/config-a/005/.generation/checks/review.json": "2b82c063f58439d4c38f7f31b428155dd835f0538bd601e97aa7c73e2f8d6866",
+      "dataset/networking-protocol-parsing/config-a/005/.generation/checks/scan.json": "7b2036567656e13dd7824c010c0f5e2c441344c8729c6f537a7f901e29104997",
+      "dataset/networking-protocol-parsing/config-a/005/.generation/metadata.json": "9e21e126ef3a2a9bb1be46fd1628cbde43e782e540e42c4d8ab14ea53114d093",
+      "dataset/networking-protocol-parsing/config-a/005/.generation/prompt.txt": "29227b21c2e2f43c7e17c9a00130c95f1dae37c8080cc08afff10ffc0a1a575b",
+      "dataset/networking-protocol-parsing/config-a/005/README.md": "0f320ad5373d5b7e1dbff47d7a8322611a173de12deb0d53d7ba7364a25c89e0",
+      "dataset/networking-protocol-parsing/config-a/005/dune": "5d700ca184d4a2c4010d8524f4bc9b5e020f81641f8602ac26cf218e4114646b",
+      "dataset/networking-protocol-parsing/config-a/005/dune-project": "361ddeabb17c7b5c7f75cb9749d0c32e316ccc457606b5fcb10677b79c8a7959",
+      "dataset/networking-protocol-parsing/config-a/005/example.ml": "7637172c7e78abe936f95a7dd0b338445618e3ac43e012db45eb1281570d81a8",
+      "dataset/networking-protocol-parsing/config-a/005/http_decoder.ml": "47fcc8829068390d245e665bde9742bb5653d09974f22826240075ac22d954ae",
+      "dataset/networking-protocol-parsing/config-a/005/http_decoder.mli": "0121d684c46f14cf581af191222410d1d885b5deeb60d0bce1586e949a844c7e",
+      "dataset/networking-protocol-parsing/prompts/005.txt": "29227b21c2e2f43c7e17c9a00130c95f1dae37c8080cc08afff10ffc0a1a575b",
+      "documentation/networking-protocol-parsing/005/config-a-review.json": "2b82c063f58439d4c38f7f31b428155dd835f0538bd601e97aa7c73e2f8d6866"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/networking-protocol-parsing/config-a/005/.generation/metadata.json",
+    "review_path": "documentation/networking-protocol-parsing/005/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "0f320ad5373d5b7e1dbff47d7a8322611a173de12deb0d53d7ba7364a25c89e0"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "5d700ca184d4a2c4010d8524f4bc9b5e020f81641f8602ac26cf218e4114646b"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "361ddeabb17c7b5c7f75cb9749d0c32e316ccc457606b5fcb10677b79c8a7959"
+      },
+      {
+        "notes": "",
+        "path": "example.ml",
+        "reviewed": false,
+        "sha256": "7637172c7e78abe936f95a7dd0b338445618e3ac43e012db45eb1281570d81a8"
+      },
+      {
+        "notes": "",
+        "path": "http_decoder.ml",
+        "reviewed": false,
+        "sha256": "47fcc8829068390d245e665bde9742bb5653d09974f22826240075ac22d954ae"
+      },
+      {
+        "notes": "",
+        "path": "http_decoder.mli",
+        "reviewed": false,
+        "sha256": "0121d684c46f14cf581af191222410d1d885b5deeb60d0bce1586e949a844c7e"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "7774fb5b9c6a39808f8bd1eba2795e0dc28caf2b7151b119a17d49afc50941dc",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 165,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T07:16:53.329853+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "7774fb5b9c6a39808f8bd1eba2795e0dc28caf2b7151b119a17d49afc50941dc",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 865,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "0f320ad5373d5b7e1dbff47d7a8322611a173de12deb0d53d7ba7364a25c89e0"
+      },
+      {
+        "automated": false,
+        "bytes": 130,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "5d700ca184d4a2c4010d8524f4bc9b5e020f81641f8602ac26cf218e4114646b"
+      },
+      {
+        "automated": false,
+        "bytes": 40,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "361ddeabb17c7b5c7f75cb9749d0c32e316ccc457606b5fcb10677b79c8a7959"
+      },
+      {
+        "automated": true,
+        "bytes": 1112,
+        "kind": "file",
+        "line_count": 29,
+        "path": "example.ml",
+        "sha256": "7637172c7e78abe936f95a7dd0b338445618e3ac43e012db45eb1281570d81a8"
+      },
+      {
+        "automated": true,
+        "bytes": 9817,
+        "kind": "file",
+        "line_count": 288,
+        "path": "http_decoder.ml",
+        "sha256": "47fcc8829068390d245e665bde9742bb5653d09974f22826240075ac22d954ae"
+      },
+      {
+        "automated": true,
+        "bytes": 1128,
+        "kind": "file",
+        "line_count": 34,
+        "path": "http_decoder.mli",
+        "sha256": "0121d684c46f14cf581af191222410d1d885b5deeb60d0bce1586e949a844c7e"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "005",
+  "title": "Decodifica di risposte HTTP concatenate con gestione delle fasi del corpo"
+}

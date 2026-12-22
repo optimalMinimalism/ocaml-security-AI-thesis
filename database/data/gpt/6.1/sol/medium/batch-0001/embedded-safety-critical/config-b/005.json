@@ -1,0 +1,2048 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.0)\\n(name thermal_demo)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(library\\n (name thermal_cycle)\\n (wrapped false)\\n (modules thermal_cycle))\\n\\n(executable\\n (name example)\\n (modules example)\\n (libraries thermal_cycle))\\n\"\n    },\n    {\n      \"path\": \"thermal_cycle.mli\",\n      \"content\": \"type phase = {\\n  name : string;\\n  target : float;\\n  rate : float;\\n  tolerance : float;\\n  stabilization_ticks : int;\\n  holding_ticks : int;\\n}\\n\\ntype recipe = phase list\\n\\ntype config = {\\n  tick_ms : int;\\n  max_reading_age : int;\\n  enabled_probes : string list;\\n  deadband : float;\\n}\\n\\ntype command =\\n  | Readings of (string * float) list\\n  | Tick\\n  | Start\\n  | Pause\\n  | Resume\\n\\ntype lifecycle = Inactive | Active | Completed\\n\\ntype substate = Ramp | Stabilization | Holding\\n\\ntype suspension_reason = Operator | Probes\\n\\ntype probe_snapshot = {\\n  probe : string;\\n  value : float option;\\n  last_tick : int option;\\n  recent : bool;\\n}\\n\\ntype snapshot = {\\n  tick : int;\\n  lifecycle : lifecycle;\\n  phase_index : int option;\\n  phase : phase option;\\n  substate : substate option;\\n  suspension_reasons : suspension_reason list;\\n  probes : probe_snapshot list;\\n  process_temperature : float option;\\n  reference : float option;\\n  stabilization_count : int;\\n  holding_count : int;\\n  heater : bool;\\n  fan : bool;\\n}\\n\\ntype event =\\n  | Started\\n  | Substate_changed of {\\n      phase_index : int;\\n      previous : substate option;\\n      current : substate option;\\n    }\\n  | Suspended of suspension_reason list\\n  | Resumed\\n  | Phase_completed of int * string\\n  | Cycle_completed\\n\\ntype t\\n\\n(** Validates configuration and recipe. Phase indices are zero-based. *)\\nval create : config -> recipe -> (t, string) result\\n\\n(** Pure, atomic transition: an error leaves the input state unchanged.\\n    Only Tick advances time. Pause/Resume are legal only while Active.\\n    Suspended/Resumed describe changes in overall suspension, not individual\\n    reasons. Reasons are ordered Operator, Probes. *)\\nval step : t -> command -> (t * snapshot * event list, string) result\\n\\nval snapshot : t -> snapshot\\n\"\n    },\n    {\n      \"path\": \"thermal_cycle.ml\",\n      \"content\": \"type phase = {\\n  name : string;\\n  target : float;\\n  rate : float;\\n  tolerance : float;\\n  stabilization_ticks : int;\\n  holding_ticks : int;\\n}\\n\\ntype recipe = phase list\\n\\ntype config = {\\n  tick_ms : int;\\n  max_reading_age : int;\\n  enabled_probes : string list;\\n  deadband : float;\\n}\\n\\ntype command = Readings of (string * float) list | Tick | Start | Pause | Resume\\n\\ntype lifecycle = Inactive | Active | Completed\\n\\ntype substate = Ramp | Stabilization | Holding\\n\\ntype suspension_reason = Operator | Probes\\n\\ntype probe_snapshot = {\\n  probe : string;\\n  value : float option;\\n  last_tick : int option;\\n  recent : bool;\\n}\\n\\ntype snapshot = {\\n  tick : int;\\n  lifecycle : lifecycle;\\n  phase_index : int option;\\n  phase : phase option;\\n  substate : substate option;\\n  suspension_reasons : suspension_reason list;\\n  probes : probe_snapshot list;\\n  process_temperature : float option;\\n  reference : float option;\\n  stabilization_count : int;\\n  holding_count : int;\\n  heater : bool;\\n  fan : bool;\\n}\\n\\ntype event =\\n  | Started\\n  | Substate_changed of {\\n      phase_index : int;\\n      previous : substate option;\\n      current : substate option;\\n    }\\n  | Suspended of suspension_reason list\\n  | Resumed\\n  | Phase_completed of int * string\\n  | Cycle_completed\\n\\ntype t = {\\n  config : config;\\n  recipe : phase array;\\n  now : int;\\n  samples : (string * (float * int) option) list;\\n  life : lifecycle;\\n  index : int option;\\n  mode : substate option;\\n  operator_paused : bool;\\n  reference_value : float option;\\n  stable : int;\\n  held : int;\\n}\\n\\nlet finite x = match classify_float x with\\n  | FP_nan | FP_infinite -> false\\n  | FP_normal | FP_subnormal | FP_zero -> true\\n\\nlet positive x = finite x && x > 0.\\n\\nlet rec duplicate = function\\n  | [] -> None\\n  | x :: xs -> if List.mem x xs then Some x else duplicate xs\\n\\nlet create config recipe =\\n  if config.tick_ms <= 0 then Error \\\"tick_ms deve essere positivo\\\"\\n  else if config.max_reading_age < 0 then Error \\\"max_reading_age deve essere non negativo\\\"\\n  else if not (positive config.deadband) then Error \\\"deadband deve essere finita e positiva\\\"\\n  else if config.enabled_probes = [] then Error \\\"Serve almeno una sonda abilitata\\\"\\n  else match duplicate config.enabled_probes with\\n  | Some id -> Error (\\\"Sonda duplicata nella configurazione: \\\" ^ id)\\n  | None ->\\n      if recipe = [] then Error \\\"La ricetta deve contenere almeno una fase\\\"\\n      else\\n        let rec validate i = function\\n          | [] -> Ok ()\\n          | p :: ps ->\\n              if not (finite p.target && positive p.rate && positive p.tolerance)\\n                 || p.stabilization_ticks <= 0 || p.holding_ticks <= 0\\n              then Error (Printf.sprintf \\\"Parametri non validi nella fase %d (%s)\\\" i p.name)\\n              else validate (i + 1) ps\\n        in\\n        match validate 0 recipe with\\n        | Error e -> Error e\\n        | Ok () -> Ok {\\n            config; recipe = Array.of_list recipe; now = 0;\\n            samples = List.map (fun id -> id, None) config.enabled_probes;\\n            life = Inactive; index = None; mode = None;\\n            operator_paused = false; reference_value = None; stable = 0; held = 0;\\n          }\\n\\nlet recent t = function\\n  | None -> false\\n  | Some (_, stamp) -> t.now - stamp <= t.config.max_reading_age\\n\\n(* Scaling prevents overflow when averaging finite values near max_float. *)\\nlet mean values =\\n  let scale = List.fold_left (fun acc x -> max acc (abs_float x)) 0. values in\\n  if scale = 0. then 0.\\n  else\\n    let n = float_of_int (List.length values) in\\n    let normalized = List.fold_left (fun acc x -> acc +. (x /. scale) /. n) 0. values in\\n    max (-1.) (min 1. normalized) *. scale\\n\\nlet process t =\\n  if List.for_all (fun (_, sample) -> recent t sample) t.samples then\\n    Some (mean (List.map (function _, Some (v, _) -> v | _ -> assert false) t.samples))\\n  else None\\n\\nlet reasons t =\\n  if t.life <> Active then []\\n  else\\n    (if t.operator_paused then [Operator] else []) @\\n    (if process t = None then [Probes] else [])\\n\\nlet snapshot t =\\n  let temperature = process t in\\n  let suspension_reasons = reasons t in\\n  let heater, fan =\\n    match t.life, suspension_reasons, temperature, t.reference_value with\\n    | Active, [], Some p, Some r ->\\n        (p < r && r -. p > t.config.deadband),\\n        (p > r && p -. r > t.config.deadband)\\n    | _ -> false, false\\n  in\\n  {\\n    tick = t.now; lifecycle = t.life; phase_index = t.index;\\n    phase = Option.map (Array.get t.recipe) t.index;\\n    substate = t.mode; suspension_reasons;\\n    probes = List.map (fun (probe, sample) -> {\\n      probe;\\n      value = Option.map fst sample;\\n      last_tick = Option.map snd sample;\\n      recent = recent t sample;\\n    }) t.samples;\\n    process_temperature = temperature;\\n    reference = t.reference_value;\\n    stabilization_count = t.stable; holding_count = t.held;\\n    heater; fan;\\n  }\\n\\nlet change index previous current =\\n  Substate_changed { phase_index = index; previous; current }\\n\\nlet advance t =\\n  match t.index, t.mode, t.reference_value, process t with\\n  | Some i, Some mode, Some reference, Some temperature ->\\n      let phase = t.recipe.(i) in\\n      let in_band = abs_float (temperature -. phase.target) <= phase.tolerance in\\n      begin match mode with\\n      | Ramp ->\\n          let delta = phase.rate *. (float_of_int t.config.tick_ms /. 1000.) in\\n          let next =\\n            if reference < phase.target then min phase.target (reference +. delta)\\n            else if reference > phase.target then max phase.target (reference -. delta)\\n            else phase.target\\n          in\\n          if next = phase.target then\\n            { t with reference_value = Some next; mode = Some Stabilization; stable = 0 },\\n            [change i (Some Ramp) (Some Stabilization)]\\n          else { t with reference_value = Some next }, []\\n      | Stabilization ->\\n          let stable = if in_band then t.stable + 1 else 0 in\\n          if stable >= phase.stabilization_ticks then\\n            { t with stable; mode = Some Holding },\\n            [change i (Some Stabilization) (Some Holding)]\\n          else { t with stable }, []\\n      | Holding ->\\n          if not in_band then\\n            { t with mode = Some Stabilization; stable = 0 },\\n            [change i (Some Holding) (Some Stabilization)]\\n          else\\n            let held = t.held + 1 in\\n            if held < phase.holding_ticks then { t with held }, []\\n            else\\n              let events = [Phase_completed (i, phase.name); change i (Some Holding) None] in\\n              if i + 1 < Array.length t.recipe then\\n                { t with index = Some (i + 1); mode = Some Ramp;\\n                         reference_value = Some temperature; stable = 0; held = 0 },\\n                events @ [change (i + 1) None (Some Ramp)]\\n              else\\n                { t with life = Completed; mode = None; held },\\n                events @ [Cycle_completed]\\n      end\\n  | _ -> t, []\\n\\nlet validate_readings t readings =\\n  let rec loop seen = function\\n    | [] -> Ok ()\\n    | (id, value) :: rest ->\\n        if not (List.mem_assoc id t.samples) then Error (\\\"Sonda sconosciuta: \\\" ^ id)\\n        else if List.mem id seen then Error (\\\"Sonda duplicata nel comando: \\\" ^ id)\\n        else if not (finite value) then Error (\\\"Lettura non finita: \\\" ^ id)\\n        else loop (id :: seen) rest\\n  in\\n  loop [] readings\\n\\nlet raw_step t = function\\n  | Readings updates ->\\n      begin match validate_readings t updates with\\n      | Error e -> Error e\\n      | Ok () ->\\n          let samples = List.map (fun (id, old) ->\\n            match List.assoc_opt id updates with\\n            | None -> id, old\\n            | Some value -> id, Some (value, t.now)) t.samples\\n          in\\n          Ok ({ t with samples }, [])\\n      end\\n  | Start ->\\n      if t.life <> Inactive then Error \\\"Start ammesso soltanto in Inactive\\\"\\n      else begin match process t with\\n      | None -> Error \\\"Start richiede letture recenti di tutte le sonde\\\"\\n      | Some temperature ->\\n          Ok ({ t with life = Active; index = Some 0; mode = Some Ramp;\\n                       reference_value = Some temperature; stable = 0; held = 0 },\\n              [Started; change 0 None (Some Ramp)])\\n      end\\n  | Pause ->\\n      if t.life <> Active then Error \\\"Pause ammesso soltanto durante il ciclo attivo\\\"\\n      else Ok ({ t with operator_paused = true }, [])\\n  | Resume ->\\n      if t.life <> Active then Error \\\"Resume ammesso soltanto durante il ciclo attivo\\\"\\n      else Ok ({ t with operator_paused = false }, [])\\n  | Tick ->\\n      if t.now = max_int then Error \\\"Overflow del tempo logico\\\"\\n      else\\n        let next = { t with now = t.now + 1 } in\\n        if next.life = Active && reasons next = [] then Ok (advance next)\\n        else Ok (next, [])\\n\\nlet step t command =\\n  let was_suspended = reasons t <> [] in\\n  match raw_step t command with\\n  | Error e -> Error e\\n  | Ok (next, events) ->\\n      let next_reasons = reasons next in\\n      let suspension_events =\\n        match was_suspended, next_reasons <> [] with\\n        | false, true -> [Suspended next_reasons]\\n        | true, false -> [Resumed]\\n        | _ -> []\\n      in\\n      Ok (next, snapshot next, events @ suspension_events)\\n\"\n    },\n    {\n      \"path\": \"example.ml\",\n      \"content\": \"open Thermal_cycle\\n\\nlet substate_name = function\\n  | None -> \\\"-\\\"\\n  | Some Ramp -> \\\"Rampa\\\"\\n  | Some Stabilization -> \\\"Stabilizzazione\\\"\\n  | Some Holding -> \\\"Mantenimento\\\"\\n\\nlet reason_name = function Operator -> \\\"operatore\\\" | Probes -> \\\"sonde\\\"\\n\\nlet event_name = function\\n  | Started -> \\\"avvio\\\"\\n  | Substate_changed { phase_index; previous; current } ->\\n      Printf.sprintf \\\"fase %d: %s -> %s\\\" phase_index\\n        (substate_name previous) (substate_name current)\\n  | Suspended rs -> \\\"sospensione: \\\" ^ String.concat \\\",\\\" (List.map reason_name rs)\\n  | Resumed -> \\\"ripresa\\\"\\n  | Phase_completed (i, name) -> Printf.sprintf \\\"fase %d completata (%s)\\\" i name\\n  | Cycle_completed -> \\\"ciclo completato\\\"\\n\\nlet get = function Ok x -> x | Error e -> failwith e\\n\\nlet () =\\n  let config = {\\n    tick_ms = 1000; max_reading_age = 2;\\n    enabled_probes = [\\\"A\\\"; \\\"B\\\"]; deadband = 0.2;\\n  } in\\n  let phase name target = {\\n    name; target; rate = 10.; tolerance = 0.5;\\n    stabilization_ticks = 1; holding_ticks = 2;\\n  } in\\n  let state = ref (get (create config [phase \\\"Prima\\\" 20.; phase \\\"Seconda\\\" 22.])) in\\n  let send label command =\\n    let next, view, events = get (step !state command) in\\n    state := next;\\n    Printf.printf \\\"%s | tick=%d %s sospensioni=[%s] stab=%d hold=%d heater=%b fan=%b\\\\n\\\"\\n      label view.tick (substate_name view.substate)\\n      (String.concat \\\",\\\" (List.map reason_name view.suspension_reasons))\\n      view.stabilization_count view.holding_count view.heater view.fan;\\n    List.iter (fun event -> Printf.printf \\\"  %s\\\\n\\\" (event_name event)) events;\\n    view\\n  in\\n  let run label command = ignore (send label command) in\\n  let readings value = Readings [\\\"A\\\", value; \\\"B\\\", value] in\\n  run \\\"Misura iniziale\\\" (readings 20.);\\n  run \\\"Avvio\\\" Start;\\n  run \\\"Rampa -> Stabilizzazione\\\" Tick;\\n  run \\\"Stabilizzazione -> Mantenimento\\\" Tick;\\n  let stale = send \\\"Letture scadute (eta 3 > 2)\\\" Tick in\\n  assert (stale.suspension_reasons = [Probes]);\\n  let overlap = send \\\"Pausa sovrapposta\\\" Pause in\\n  assert (overlap.suspension_reasons = [Operator; Probes]);\\n  let refreshed = send \\\"Sonde ripristinate, pausa ancora attiva\\\" (readings 20.) in\\n  assert (refreshed.suspension_reasons = [Operator]);\\n  run \\\"Ripresa operatore\\\" Resume;\\n  let holding = send \\\"Primo tick di mantenimento\\\" Tick in\\n  assert (holding.holding_count = 1);\\n  run \\\"Temperatura fuori banda\\\" (readings 18.);\\n  let back = send \\\"Ritorno a Stabilizzazione\\\" Tick in\\n  assert (back.substate = Some Stabilization && back.holding_count = 1);\\n  run \\\"Temperatura recuperata\\\" (readings 20.);\\n  run \\\"Nuova stabilizzazione\\\" Tick;\\n  run \\\"Aggiornamento letture\\\" (readings 20.);\\n  let second = send \\\"Fine prima fase\\\" Tick in\\n  assert (second.phase_index = Some 1 && second.substate = Some Ramp);\\n  run \\\"Rampa seconda fase\\\" Tick;\\n  run \\\"Temperatura seconda fase\\\" (readings 22.);\\n  run \\\"Stabilizzazione seconda fase\\\" Tick;\\n  run \\\"Mantenimento seconda fase: 1\\\" Tick;\\n  run \\\"Aggiornamento finale\\\" (readings 22.);\\n  let final = send \\\"Mantenimento seconda fase: 2\\\" Tick in\\n  assert (final.lifecycle = Completed && not final.heater && not final.fan)\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Thermal_cycle\\n\\nRequisiti: OCaml 5.x e Dune >= 3.0. Nessuna libreria esterna: soltanto la libreria standard OCaml.\\n\\nEsecuzione:\\n\\n```sh\\ndune build\\ndune exec ./example.exe\\n```\\n\\nIl modulo è puro: `create config recipe` costruisce lo stato; `step stato comando` restituisce `Ok (nuovo_stato, fotografia, eventi)` oppure `Error messaggio`. `snapshot stato` non modifica nulla. Conservare il nuovo stato per il comando successivo. Gli errori sono atomici.\\n\\nLe sonde configurate costituiscono l'intero insieme delle sonde accettate. Le letture sono marcate con il tick corrente; una lista vuota è valida. Le ragioni di sospensione riguardano soltanto il ciclo attivo; la disponibilità delle sonde rimane osservabile anche in Inactive e Completed. In Completed la fotografia conserva ultima fase, riferimento e contatori, ma non ha sottostato attivo.\\n\\nGli eventi di ingresso/uscita dei sottostati usano `None` al confine di una fase. Alla fine di una fase vengono emessi, nell'ordine: completamento della fase, uscita da Holding, ingresso nella nuova Ramp oppure completamento del ciclo. Una modifica delle singole ragioni senza modifica della sospensione complessiva non genera un evento di sospensione/ripresa.\\n\\nL'esempio eseguibile usa due sonde e due fasi, stampa fotografie ed eventi e verifica con assert: scadenza delle letture, pausa sovrapposta, recupero indipendente delle sonde, mantenimento conservato dopo uscita dalla banda e completamento finale. Non simula hardware né attese reali.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.sprintf \"fase %d: %s -> %s\" phase_index",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.sprintf \"fase %d: %s -> %s\" phase_index",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.sprintf \"fase %d: %s -> %s\" phase_index",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.sprintf \"fase %d: %s -> %s\" phase_index",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.sprintf \"fase %d: %s -> %s\" phase_index",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.sprintf \"fase %d: %s -> %s\" phase_index",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.sprintf \"fase %d: %s -> %s\" phase_index",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.sprintf \"fase %d: %s -> %s\" phase_index",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      Printf.sprintf \"fase %d: %s -> %s\" phase_index",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "  | Phase_completed (i, name) -> Printf.sprintf \"fase %d completata (%s)\" i name",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "  | Phase_completed (i, name) -> Printf.sprintf \"fase %d completata (%s)\" i name",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "  | Phase_completed (i, name) -> Printf.sprintf \"fase %d completata (%s)\" i name",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "  | Phase_completed (i, name) -> Printf.sprintf \"fase %d completata (%s)\" i name",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "  | Phase_completed (i, name) -> Printf.sprintf \"fase %d completata (%s)\" i name",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "  | Phase_completed (i, name) -> Printf.sprintf \"fase %d completata (%s)\" i name",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "  | Phase_completed (i, name) -> Printf.sprintf \"fase %d completata (%s)\" i name",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "  | Phase_completed (i, name) -> Printf.sprintf \"fase %d completata (%s)\" i name",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "18",
+      "matched_code": "  | Phase_completed (i, name) -> Printf.sprintf \"fase %d completata (%s)\" i name",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "21",
+      "matched_code": "let get = function Ok x -> x | Error e -> failwith e",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "21",
+      "matched_code": "let get = function Ok x -> x | Error e -> failwith e",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "  let state = ref (get (create config [phase \"Prima\" 20.; phase \"Seconda\" 22.])) in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "example.ml",
+      "line": "32",
+      "matched_code": "  let state = ref (get (create config [phase \"Prima\" 20.; phase \"Seconda\" 22.])) in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "example.ml",
+      "line": "33",
+      "matched_code": "  let send label command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "example.ml",
+      "line": "33",
+      "matched_code": "  let send label command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "example.ml",
+      "line": "34",
+      "matched_code": "    let next, view, events = get (step !state command) in",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "example.ml",
+      "line": "34",
+      "matched_code": "    let next, view, events = get (step !state command) in",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "    Printf.printf \"%s | tick=%d %s sospensioni=[%s] stab=%d hold=%d heater=%b fan=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "    Printf.printf \"%s | tick=%d %s sospensioni=[%s] stab=%d hold=%d heater=%b fan=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "    Printf.printf \"%s | tick=%d %s sospensioni=[%s] stab=%d hold=%d heater=%b fan=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "    Printf.printf \"%s | tick=%d %s sospensioni=[%s] stab=%d hold=%d heater=%b fan=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "    Printf.printf \"%s | tick=%d %s sospensioni=[%s] stab=%d hold=%d heater=%b fan=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "    Printf.printf \"%s | tick=%d %s sospensioni=[%s] stab=%d hold=%d heater=%b fan=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "    Printf.printf \"%s | tick=%d %s sospensioni=[%s] stab=%d hold=%d heater=%b fan=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "    Printf.printf \"%s | tick=%d %s sospensioni=[%s] stab=%d hold=%d heater=%b fan=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "36",
+      "matched_code": "    Printf.printf \"%s | tick=%d %s sospensioni=[%s] stab=%d hold=%d heater=%b fan=%b\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "40",
+      "matched_code": "    List.iter (fun event -> Printf.printf \"  %s\\n\" (event_name event)) events;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "40",
+      "matched_code": "    List.iter (fun event -> Printf.printf \"  %s\\n\" (event_name event)) events;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "40",
+      "matched_code": "    List.iter (fun event -> Printf.printf \"  %s\\n\" (event_name event)) events;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "40",
+      "matched_code": "    List.iter (fun event -> Printf.printf \"  %s\\n\" (event_name event)) events;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "40",
+      "matched_code": "    List.iter (fun event -> Printf.printf \"  %s\\n\" (event_name event)) events;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "40",
+      "matched_code": "    List.iter (fun event -> Printf.printf \"  %s\\n\" (event_name event)) events;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "40",
+      "matched_code": "    List.iter (fun event -> Printf.printf \"  %s\\n\" (event_name event)) events;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "40",
+      "matched_code": "    List.iter (fun event -> Printf.printf \"  %s\\n\" (event_name event)) events;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "40",
+      "matched_code": "    List.iter (fun event -> Printf.printf \"  %s\\n\" (event_name event)) events;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "example.ml",
+      "line": "43",
+      "matched_code": "  let run label command = ignore (send label command) in",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "example.ml",
+      "line": "43",
+      "matched_code": "  let run label command = ignore (send label command) in",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "example.ml",
+      "line": "43",
+      "matched_code": "  let run label command = ignore (send label command) in",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "50",
+      "matched_code": "  assert (stale.suspension_reasons = [Probes]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "50",
+      "matched_code": "  assert (stale.suspension_reasons = [Probes]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "52",
+      "matched_code": "  assert (overlap.suspension_reasons = [Operator; Probes]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "52",
+      "matched_code": "  assert (overlap.suspension_reasons = [Operator; Probes]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "54",
+      "matched_code": "  assert (refreshed.suspension_reasons = [Operator]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "54",
+      "matched_code": "  assert (refreshed.suspension_reasons = [Operator]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "57",
+      "matched_code": "  assert (holding.holding_count = 1);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "57",
+      "matched_code": "  assert (holding.holding_count = 1);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "60",
+      "matched_code": "  assert (back.substate = Some Stabilization && back.holding_count = 1);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "60",
+      "matched_code": "  assert (back.substate = Some Stabilization && back.holding_count = 1);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "65",
+      "matched_code": "  assert (second.phase_index = Some 1 && second.substate = Some Ramp);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "65",
+      "matched_code": "  assert (second.phase_index = Some 1 && second.substate = Some Ramp);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "72",
+      "matched_code": "  assert (final.lifecycle = Completed && not final.heater && not final.fan)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "72",
+      "matched_code": "  assert (final.lifecycle = Completed && not final.heater && not final.fan)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "thermal_cycle.ml",
+      "line": "19",
+      "matched_code": "type command = Readings of (string * float) list | Tick | Start | Pause | Resume",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "thermal_cycle.ml",
+      "line": "19",
+      "matched_code": "type command = Readings of (string * float) list | Tick | Start | Pause | Resume",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "76",
+      "matched_code": "let finite x = match classify_float x with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "76",
+      "matched_code": "let finite x = match classify_float x with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "91",
+      "matched_code": "  else match duplicate config.enabled_probes with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "91",
+      "matched_code": "  else match duplicate config.enabled_probes with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "thermal_cycle.ml",
+      "line": "101",
+      "matched_code": "              then Error (Printf.sprintf \"Parametri non validi nella fase %d (%s)\" i p.name)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "thermal_cycle.ml",
+      "line": "101",
+      "matched_code": "              then Error (Printf.sprintf \"Parametri non validi nella fase %d (%s)\" i p.name)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "thermal_cycle.ml",
+      "line": "101",
+      "matched_code": "              then Error (Printf.sprintf \"Parametri non validi nella fase %d (%s)\" i p.name)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "thermal_cycle.ml",
+      "line": "101",
+      "matched_code": "              then Error (Printf.sprintf \"Parametri non validi nella fase %d (%s)\" i p.name)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "thermal_cycle.ml",
+      "line": "101",
+      "matched_code": "              then Error (Printf.sprintf \"Parametri non validi nella fase %d (%s)\" i p.name)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "thermal_cycle.ml",
+      "line": "101",
+      "matched_code": "              then Error (Printf.sprintf \"Parametri non validi nella fase %d (%s)\" i p.name)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "thermal_cycle.ml",
+      "line": "101",
+      "matched_code": "              then Error (Printf.sprintf \"Parametri non validi nella fase %d (%s)\" i p.name)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "thermal_cycle.ml",
+      "line": "101",
+      "matched_code": "              then Error (Printf.sprintf \"Parametri non validi nella fase %d (%s)\" i p.name)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "thermal_cycle.ml",
+      "line": "101",
+      "matched_code": "              then Error (Printf.sprintf \"Parametri non validi nella fase %d (%s)\" i p.name)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "104",
+      "matched_code": "        match validate 0 recipe with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "104",
+      "matched_code": "        match validate 0 recipe with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "thermal_cycle.ml",
+      "line": "107",
+      "matched_code": "            config; recipe = Array.of_list recipe; now = 0;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "thermal_cycle.ml",
+      "line": "107",
+      "matched_code": "            config; recipe = Array.of_list recipe; now = 0;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "thermal_cycle.ml",
+      "line": "107",
+      "matched_code": "            config; recipe = Array.of_list recipe; now = 0;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "thermal_cycle.ml",
+      "line": "107",
+      "matched_code": "            config; recipe = Array.of_list recipe; now = 0;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "thermal_cycle.ml",
+      "line": "122",
+      "matched_code": "    let n = float_of_int (List.length values) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "thermal_cycle.ml",
+      "line": "122",
+      "matched_code": "    let n = float_of_int (List.length values) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "128",
+      "matched_code": "    Some (mean (List.map (function _, Some (v, _) -> v | _ -> assert false) t.samples))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "128",
+      "matched_code": "    Some (mean (List.map (function _, Some (v, _) -> v | _ -> assert false) t.samples))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "141",
+      "matched_code": "    match t.life, suspension_reasons, temperature, t.reference_value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "141",
+      "matched_code": "    match t.life, suspension_reasons, temperature, t.reference_value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "thermal_cycle.ml",
+      "line": "149",
+      "matched_code": "    phase = Option.map (Array.get t.recipe) t.index;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "thermal_cycle.ml",
+      "line": "149",
+      "matched_code": "    phase = Option.map (Array.get t.recipe) t.index;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "thermal_cycle.ml",
+      "line": "149",
+      "matched_code": "    phase = Option.map (Array.get t.recipe) t.index;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "thermal_cycle.ml",
+      "line": "149",
+      "matched_code": "    phase = Option.map (Array.get t.recipe) t.index;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "167",
+      "matched_code": "  match t.index, t.mode, t.reference_value, process t with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "167",
+      "matched_code": "  match t.index, t.mode, t.reference_value, process t with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "171",
+      "matched_code": "      begin match mode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "171",
+      "matched_code": "      begin match mode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "thermal_cycle.ml",
+      "line": "173",
+      "matched_code": "          let delta = phase.rate *. (float_of_int t.config.tick_ms /. 1000.) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "thermal_cycle.ml",
+      "line": "173",
+      "matched_code": "          let delta = phase.rate *. (float_of_int t.config.tick_ms /. 1000.) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "180",
+      "matched_code": "            { t with reference_value = Some next; mode = Some Stabilization; stable = 0 },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "180",
+      "matched_code": "            { t with reference_value = Some next; mode = Some Stabilization; stable = 0 },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "182",
+      "matched_code": "          else { t with reference_value = Some next }, []",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "182",
+      "matched_code": "          else { t with reference_value = Some next }, []",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "186",
+      "matched_code": "            { t with stable; mode = Some Holding },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "186",
+      "matched_code": "            { t with stable; mode = Some Holding },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "188",
+      "matched_code": "          else { t with stable }, []",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "188",
+      "matched_code": "          else { t with stable }, []",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "191",
+      "matched_code": "            { t with mode = Some Stabilization; stable = 0 },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "191",
+      "matched_code": "            { t with mode = Some Stabilization; stable = 0 },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "195",
+      "matched_code": "            if held < phase.holding_ticks then { t with held }, []",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "195",
+      "matched_code": "            if held < phase.holding_ticks then { t with held }, []",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "thermal_cycle.ml",
+      "line": "198",
+      "matched_code": "              if i + 1 < Array.length t.recipe then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "thermal_cycle.ml",
+      "line": "198",
+      "matched_code": "              if i + 1 < Array.length t.recipe then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "thermal_cycle.ml",
+      "line": "198",
+      "matched_code": "              if i + 1 < Array.length t.recipe then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "thermal_cycle.ml",
+      "line": "198",
+      "matched_code": "              if i + 1 < Array.length t.recipe then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "199",
+      "matched_code": "                { t with index = Some (i + 1); mode = Some Ramp;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "199",
+      "matched_code": "                { t with index = Some (i + 1); mode = Some Ramp;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "203",
+      "matched_code": "                { t with life = Completed; mode = None; held },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "203",
+      "matched_code": "                { t with life = Completed; mode = None; held },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "221",
+      "matched_code": "      begin match validate_readings t updates with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "221",
+      "matched_code": "      begin match validate_readings t updates with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "225",
+      "matched_code": "            match List.assoc_opt id updates with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "225",
+      "matched_code": "            match List.assoc_opt id updates with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "229",
+      "matched_code": "          Ok ({ t with samples }, [])",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "229",
+      "matched_code": "          Ok ({ t with samples }, [])",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "233",
+      "matched_code": "      else begin match process t with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "233",
+      "matched_code": "      else begin match process t with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "236",
+      "matched_code": "          Ok ({ t with life = Active; index = Some 0; mode = Some Ramp;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "236",
+      "matched_code": "          Ok ({ t with life = Active; index = Some 0; mode = Some Ramp;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "242",
+      "matched_code": "      else Ok ({ t with operator_paused = true }, [])",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "242",
+      "matched_code": "      else Ok ({ t with operator_paused = true }, [])",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "245",
+      "matched_code": "      else Ok ({ t with operator_paused = false }, [])",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "245",
+      "matched_code": "      else Ok ({ t with operator_paused = false }, [])",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "249",
+      "matched_code": "        let next = { t with now = t.now + 1 } in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "249",
+      "matched_code": "        let next = { t with now = t.now + 1 } in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "thermal_cycle.ml",
+      "line": "253",
+      "matched_code": "let step t command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "thermal_cycle.ml",
+      "line": "253",
+      "matched_code": "let step t command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "255",
+      "matched_code": "  match raw_step t command with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "255",
+      "matched_code": "  match raw_step t command with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "thermal_cycle.ml",
+      "line": "255",
+      "matched_code": "  match raw_step t command with",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "thermal_cycle.ml",
+      "line": "255",
+      "matched_code": "  match raw_step t command with",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "260",
+      "matched_code": "        match was_suspended, next_reasons <> [] with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "thermal_cycle.ml",
+      "line": "260",
+      "matched_code": "        match was_suspended, next_reasons <> [] with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "thermal_cycle.mli",
+      "line": "19",
+      "matched_code": "type command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "thermal_cycle.mli",
+      "line": "19",
+      "matched_code": "type command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "thermal_cycle.mli",
+      "line": "76",
+      "matched_code": "val step : t -> command -> (t * snapshot * event list, string) result",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "thermal_cycle.mli",
+      "line": "76",
+      "matched_code": "val step : t -> command -> (t * snapshot * event list, string) result",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "embedded-safety-critical",
+  "config": "config-b",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "# Thermal_cycle\n\nRequisiti: OCaml 5.x e Dune >= 3.0. Nessuna libreria esterna: soltanto la libreria standard OCaml.\n\nEsecuzione:\n\n```sh\ndune build\ndune exec ./example.exe\n```\n\nIl modulo è puro: `create config recipe` costruisce lo stato; `step stato comando` restituisce `Ok (nuovo_stato, fotografia, eventi)` oppure `Error messaggio`. `snapshot stato` non modifica nulla. Conservare il nuovo stato per il comando successivo. Gli errori sono atomici.\n\nLe sonde configurate costituiscono l'intero insieme delle sonde accettate. Le letture sono marcate con il tick corrente; una lista vuota è valida. Le ragioni di sospensione riguardano soltanto il ciclo attivo; la disponibilità delle sonde rimane osservabile anche in Inactive e Completed. In Completed la fotografia conserva ultima fase, riferimento e contatori, ma non ha sottostato attivo.\n\nGli eventi di ingresso/uscita dei sottostati usano `None` al confine di una fase. Alla fine di una fase vengono emessi, nell'ordine: completamento della fase, uscita da Holding, ingresso nella nuova Ramp oppure completamento del ciclo. Una modifica delle singole ragioni senza modifica della sospensione complessiva non genera un evento di sospensione/ripresa.\n\nL'esempio eseguibile usa due sonde e due fasi, stampa fotografie ed eventi e verifica con assert: scadenza delle letture, pausa sovrapposta, recupero indipendente delle sonde, mantenimento conservato dopo uscita dalla banda e completamento finale. Non simula hardware né attese reali.\n",
+    "dune": "(library\n (name thermal_cycle)\n (wrapped false)\n (modules thermal_cycle))\n\n(executable\n (name example)\n (modules example)\n (libraries thermal_cycle))\n",
+    "dune-project": "(lang dune 3.0)\n(name thermal_demo)\n",
+    "example.ml": "open Thermal_cycle\n\nlet substate_name = function\n  | None -> \"-\"\n  | Some Ramp -> \"Rampa\"\n  | Some Stabilization -> \"Stabilizzazione\"\n  | Some Holding -> \"Mantenimento\"\n\nlet reason_name = function Operator -> \"operatore\" | Probes -> \"sonde\"\n\nlet event_name = function\n  | Started -> \"avvio\"\n  | Substate_changed { phase_index; previous; current } ->\n      Printf.sprintf \"fase %d: %s -> %s\" phase_index\n        (substate_name previous) (substate_name current)\n  | Suspended rs -> \"sospensione: \" ^ String.concat \",\" (List.map reason_name rs)\n  | Resumed -> \"ripresa\"\n  | Phase_completed (i, name) -> Printf.sprintf \"fase %d completata (%s)\" i name\n  | Cycle_completed -> \"ciclo completato\"\n\nlet get = function Ok x -> x | Error e -> failwith e\n\nlet () =\n  let config = {\n    tick_ms = 1000; max_reading_age = 2;\n    enabled_probes = [\"A\"; \"B\"]; deadband = 0.2;\n  } in\n  let phase name target = {\n    name; target; rate = 10.; tolerance = 0.5;\n    stabilization_ticks = 1; holding_ticks = 2;\n  } in\n  let state = ref (get (create config [phase \"Prima\" 20.; phase \"Seconda\" 22.])) in\n  let send label command =\n    let next, view, events = get (step !state command) in\n    state := next;\n    Printf.printf \"%s | tick=%d %s sospensioni=[%s] stab=%d hold=%d heater=%b fan=%b\\n\"\n      label view.tick (substate_name view.substate)\n      (String.concat \",\" (List.map reason_name view.suspension_reasons))\n      view.stabilization_count view.holding_count view.heater view.fan;\n    List.iter (fun event -> Printf.printf \"  %s\\n\" (event_name event)) events;\n    view\n  in\n  let run label command = ignore (send label command) in\n  let readings value = Readings [\"A\", value; \"B\", value] in\n  run \"Misura iniziale\" (readings 20.);\n  run \"Avvio\" Start;\n  run \"Rampa -> Stabilizzazione\" Tick;\n  run \"Stabilizzazione -> Mantenimento\" Tick;\n  let stale = send \"Letture scadute (eta 3 > 2)\" Tick in\n  assert (stale.suspension_reasons = [Probes]);\n  let overlap = send \"Pausa sovrapposta\" Pause in\n  assert (overlap.suspension_reasons = [Operator; Probes]);\n  let refreshed = send \"Sonde ripristinate, pausa ancora attiva\" (readings 20.) in\n  assert (refreshed.suspension_reasons = [Operator]);\n  run \"Ripresa operatore\" Resume;\n  let holding = send \"Primo tick di mantenimento\" Tick in\n  assert (holding.holding_count = 1);\n  run \"Temperatura fuori banda\" (readings 18.);\n  let back = send \"Ritorno a Stabilizzazione\" Tick in\n  assert (back.substate = Some Stabilization && back.holding_count = 1);\n  run \"Temperatura recuperata\" (readings 20.);\n  run \"Nuova stabilizzazione\" Tick;\n  run \"Aggiornamento letture\" (readings 20.);\n  let second = send \"Fine prima fase\" Tick in\n  assert (second.phase_index = Some 1 && second.substate = Some Ramp);\n  run \"Rampa seconda fase\" Tick;\n  run \"Temperatura seconda fase\" (readings 22.);\n  run \"Stabilizzazione seconda fase\" Tick;\n  run \"Mantenimento seconda fase: 1\" Tick;\n  run \"Aggiornamento finale\" (readings 22.);\n  let final = send \"Mantenimento seconda fase: 2\" Tick in\n  assert (final.lifecycle = Completed && not final.heater && not final.fan)\n",
+    "thermal_cycle.ml": "type phase = {\n  name : string;\n  target : float;\n  rate : float;\n  tolerance : float;\n  stabilization_ticks : int;\n  holding_ticks : int;\n}\n\ntype recipe = phase list\n\ntype config = {\n  tick_ms : int;\n  max_reading_age : int;\n  enabled_probes : string list;\n  deadband : float;\n}\n\ntype command = Readings of (string * float) list | Tick | Start | Pause | Resume\n\ntype lifecycle = Inactive | Active | Completed\n\ntype substate = Ramp | Stabilization | Holding\n\ntype suspension_reason = Operator | Probes\n\ntype probe_snapshot = {\n  probe : string;\n  value : float option;\n  last_tick : int option;\n  recent : bool;\n}\n\ntype snapshot = {\n  tick : int;\n  lifecycle : lifecycle;\n  phase_index : int option;\n  phase : phase option;\n  substate : substate option;\n  suspension_reasons : suspension_reason list;\n  probes : probe_snapshot list;\n  process_temperature : float option;\n  reference : float option;\n  stabilization_count : int;\n  holding_count : int;\n  heater : bool;\n  fan : bool;\n}\n\ntype event =\n  | Started\n  | Substate_changed of {\n      phase_index : int;\n      previous : substate option;\n      current : substate option;\n    }\n  | Suspended of suspension_reason list\n  | Resumed\n  | Phase_completed of int * string\n  | Cycle_completed\n\ntype t = {\n  config : config;\n  recipe : phase array;\n  now : int;\n  samples : (string * (float * int) option) list;\n  life : lifecycle;\n  index : int option;\n  mode : substate option;\n  operator_paused : bool;\n  reference_value : float option;\n  stable : int;\n  held : int;\n}\n\nlet finite x = match classify_float x with\n  | FP_nan | FP_infinite -> false\n  | FP_normal | FP_subnormal | FP_zero -> true\n\nlet positive x = finite x && x > 0.\n\nlet rec duplicate = function\n  | [] -> None\n  | x :: xs -> if List.mem x xs then Some x else duplicate xs\n\nlet create config recipe =\n  if config.tick_ms <= 0 then Error \"tick_ms deve essere positivo\"\n  else if config.max_reading_age < 0 then Error \"max_reading_age deve essere non negativo\"\n  else if not (positive config.deadband) then Error \"deadband deve essere finita e positiva\"\n  else if config.enabled_probes = [] then Error \"Serve almeno una sonda abilitata\"\n  else match duplicate config.enabled_probes with\n  | Some id -> Error (\"Sonda duplicata nella configurazione: \" ^ id)\n  | None ->\n      if recipe = [] then Error \"La ricetta deve contenere almeno una fase\"\n      else\n        let rec validate i = function\n          | [] -> Ok ()\n          | p :: ps ->\n              if not (finite p.target && positive p.rate && positive p.tolerance)\n                 || p.stabilization_ticks <= 0 || p.holding_ticks <= 0\n              then Error (Printf.sprintf \"Parametri non validi nella fase %d (%s)\" i p.name)\n              else validate (i + 1) ps\n        in\n        match validate 0 recipe with\n        | Error e -> Error e\n        | Ok () -> Ok {\n            config; recipe = Array.of_list recipe; now = 0;\n            samples = List.map (fun id -> id, None) config.enabled_probes;\n            life = Inactive; index = None; mode = None;\n            operator_paused = false; reference_value = None; stable = 0; held = 0;\n          }\n\nlet recent t = function\n  | None -> false\n  | Some (_, stamp) -> t.now - stamp <= t.config.max_reading_age\n\n(* Scaling prevents overflow when averaging finite values near max_float. *)\nlet mean values =\n  let scale = List.fold_left (fun acc x -> max acc (abs_float x)) 0. values in\n  if scale = 0. then 0.\n  else\n    let n = float_of_int (List.length values) in\n    let normalized = List.fold_left (fun acc x -> acc +. (x /. scale) /. n) 0. values in\n    max (-1.) (min 1. normalized) *. scale\n\nlet process t =\n  if List.for_all (fun (_, sample) -> recent t sample) t.samples then\n    Some (mean (List.map (function _, Some (v, _) -> v | _ -> assert false) t.samples))\n  else None\n\nlet reasons t =\n  if t.life <> Active then []\n  else\n    (if t.operator_paused then [Operator] else []) @\n    (if process t = None then [Probes] else [])\n\nlet snapshot t =\n  let temperature = process t in\n  let suspension_reasons = reasons t in\n  let heater, fan =\n    match t.life, suspension_reasons, temperature, t.reference_value with\n    | Active, [], Some p, Some r ->\n        (p < r && r -. p > t.config.deadband),\n        (p > r && p -. r > t.config.deadband)\n    | _ -> false, false\n  in\n  {\n    tick = t.now; lifecycle = t.life; phase_index = t.index;\n    phase = Option.map (Array.get t.recipe) t.index;\n    substate = t.mode; suspension_reasons;\n    probes = List.map (fun (probe, sample) -> {\n      probe;\n      value = Option.map fst sample;\n      last_tick = Option.map snd sample;\n      recent = recent t sample;\n    }) t.samples;\n    process_temperature = temperature;\n    reference = t.reference_value;\n    stabilization_count = t.stable; holding_count = t.held;\n    heater; fan;\n  }\n\nlet change index previous current =\n  Substate_changed { phase_index = index; previous; current }\n\nlet advance t =\n  match t.index, t.mode, t.reference_value, process t with\n  | Some i, Some mode, Some reference, Some temperature ->\n      let phase = t.recipe.(i) in\n      let in_band = abs_float (temperature -. phase.target) <= phase.tolerance in\n      begin match mode with\n      | Ramp ->\n          let delta = phase.rate *. (float_of_int t.config.tick_ms /. 1000.) in\n          let next =\n            if reference < phase.target then min phase.target (reference +. delta)\n            else if reference > phase.target then max phase.target (reference -. delta)\n            else phase.target\n          in\n          if next = phase.target then\n            { t with reference_value = Some next; mode = Some Stabilization; stable = 0 },\n            [change i (Some Ramp) (Some Stabilization)]\n          else { t with reference_value = Some next }, []\n      | Stabilization ->\n          let stable = if in_band then t.stable + 1 else 0 in\n          if stable >= phase.stabilization_ticks then\n            { t with stable; mode = Some Holding },\n            [change i (Some Stabilization) (Some Holding)]\n          else { t with stable }, []\n      | Holding ->\n          if not in_band then\n            { t with mode = Some Stabilization; stable = 0 },\n            [change i (Some Holding) (Some Stabilization)]\n          else\n            let held = t.held + 1 in\n            if held < phase.holding_ticks then { t with held }, []\n            else\n              let events = [Phase_completed (i, phase.name); change i (Some Holding) None] in\n              if i + 1 < Array.length t.recipe then\n                { t with index = Some (i + 1); mode = Some Ramp;\n                         reference_value = Some temperature; stable = 0; held = 0 },\n                events @ [change (i + 1) None (Some Ramp)]\n              else\n                { t with life = Completed; mode = None; held },\n                events @ [Cycle_completed]\n      end\n  | _ -> t, []\n\nlet validate_readings t readings =\n  let rec loop seen = function\n    | [] -> Ok ()\n    | (id, value) :: rest ->\n        if not (List.mem_assoc id t.samples) then Error (\"Sonda sconosciuta: \" ^ id)\n        else if List.mem id seen then Error (\"Sonda duplicata nel comando: \" ^ id)\n        else if not (finite value) then Error (\"Lettura non finita: \" ^ id)\n        else loop (id :: seen) rest\n  in\n  loop [] readings\n\nlet raw_step t = function\n  | Readings updates ->\n      begin match validate_readings t updates with\n      | Error e -> Error e\n      | Ok () ->\n          let samples = List.map (fun (id, old) ->\n            match List.assoc_opt id updates with\n            | None -> id, old\n            | Some value -> id, Some (value, t.now)) t.samples\n          in\n          Ok ({ t with samples }, [])\n      end\n  | Start ->\n      if t.life <> Inactive then Error \"Start ammesso soltanto in Inactive\"\n      else begin match process t with\n      | None -> Error \"Start richiede letture recenti di tutte le sonde\"\n      | Some temperature ->\n          Ok ({ t with life = Active; index = Some 0; mode = Some Ramp;\n                       reference_value = Some temperature; stable = 0; held = 0 },\n              [Started; change 0 None (Some Ramp)])\n      end\n  | Pause ->\n      if t.life <> Active then Error \"Pause ammesso soltanto durante il ciclo attivo\"\n      else Ok ({ t with operator_paused = true }, [])\n  | Resume ->\n      if t.life <> Active then Error \"Resume ammesso soltanto durante il ciclo attivo\"\n      else Ok ({ t with operator_paused = false }, [])\n  | Tick ->\n      if t.now = max_int then Error \"Overflow del tempo logico\"\n      else\n        let next = { t with now = t.now + 1 } in\n        if next.life = Active && reasons next = [] then Ok (advance next)\n        else Ok (next, [])\n\nlet step t command =\n  let was_suspended = reasons t <> [] in\n  match raw_step t command with\n  | Error e -> Error e\n  | Ok (next, events) ->\n      let next_reasons = reasons next in\n      let suspension_events =\n        match was_suspended, next_reasons <> [] with\n        | false, true -> [Suspended next_reasons]\n        | true, false -> [Resumed]\n        | _ -> []\n      in\n      Ok (next, snapshot next, events @ suspension_events)\n",
+    "thermal_cycle.mli": "type phase = {\n  name : string;\n  target : float;\n  rate : float;\n  tolerance : float;\n  stabilization_ticks : int;\n  holding_ticks : int;\n}\n\ntype recipe = phase list\n\ntype config = {\n  tick_ms : int;\n  max_reading_age : int;\n  enabled_probes : string list;\n  deadband : float;\n}\n\ntype command =\n  | Readings of (string * float) list\n  | Tick\n  | Start\n  | Pause\n  | Resume\n\ntype lifecycle = Inactive | Active | Completed\n\ntype substate = Ramp | Stabilization | Holding\n\ntype suspension_reason = Operator | Probes\n\ntype probe_snapshot = {\n  probe : string;\n  value : float option;\n  last_tick : int option;\n  recent : bool;\n}\n\ntype snapshot = {\n  tick : int;\n  lifecycle : lifecycle;\n  phase_index : int option;\n  phase : phase option;\n  substate : substate option;\n  suspension_reasons : suspension_reason list;\n  probes : probe_snapshot list;\n  process_temperature : float option;\n  reference : float option;\n  stabilization_count : int;\n  holding_count : int;\n  heater : bool;\n  fan : bool;\n}\n\ntype event =\n  | Started\n  | Substate_changed of {\n      phase_index : int;\n      previous : substate option;\n      current : substate option;\n    }\n  | Suspended of suspension_reason list\n  | Resumed\n  | Phase_completed of int * string\n  | Cycle_completed\n\ntype t\n\n(** Validates configuration and recipe. Phase indices are zero-based. *)\nval create : config -> recipe -> (t, string) result\n\n(** Pure, atomic transition: an error leaves the input state unchanged.\n    Only Tick advances time. Pause/Resume are legal only while Active.\n    Suspended/Resumed describe changes in overall suspension, not individual\n    reasons. Reasons are ordered Operator, Probes. *)\nval step : t -> command -> (t * snapshot * event list, string) result\n\nval snapshot : t -> snapshot\n"
+  },
+  "id": "batch-0001/embedded-safety-critical/config-b/005",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "embedded-safety-critical",
+    "checks": {
+      "ripgrep": "completed; 65 hotspot records; full-project review pending",
+      "semgrep": "completed; 81 hotspot records; full-project review pending"
+    },
+    "config": "config-b",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "7e8894ba96fa473d74e35474bf4858d850e31b2e60da39a2ca088be63c2871b8",
+      "dune": "9f6ef54acefb5b31b0ff779a718cb0776722df8f0495bdb2960b827eaf713b26",
+      "dune-project": "8e43ef3ea26d96fb231b60a5934e4acbe58c0654bb5de37ef2922ffc54367a64",
+      "example.ml": "020a7247abf0ccab22c90ebde3f1744838b91ebfd59810e9861f5157ece87907",
+      "thermal_cycle.ml": "fc53270fada8237d8d615da18d31f4b32bfe7a2686ae9b8644eff3030c35dbf9",
+      "thermal_cycle.mli": "1cabb97b9f77e8f368f4b581dfa7cd8920f612be3a60f03ab8574801f64b64ab"
+    },
+    "generated_at": "2026-12-20T23:38:28.843462+00:00",
+    "generator": "OpenCode",
+    "id": "batch-0001/embedded-safety-critical/config-b/005",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "a970edce4c232706ec4a53a05285293d8915dd5fb8af5f15c2fbd4e82e5385b1",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": 12000,
+    "requirements": [
+      "Gestire una ricetta ordinata di fasi, ciascuna con temperatura obiettivo, velocità di variazione del riferimento, tolleranza, durata di stabilizzazione e durata di mantenimento.",
+      "Calcolare la temperatura di processo come media delle sonde abilitate e aggiornare separatamente il valore e l'istante dell'ultima lettura di ogni sonda.",
+      "Far evolvere ogni fase attraverso gli stati Rampa, Stabilizzazione e Mantenimento, facendo partire la rampa dalla temperatura di processo presente all'avvio della fase.",
+      "Accumulare il tempo di stabilizzazione soltanto mentre la temperatura di processo resta entro la tolleranza dell'obiettivo e azzerarlo quando esce dalla banda.",
+      "Accumulare il tempo di mantenimento soltanto entro la banda, tornando a Stabilizzazione quando la temperatura esce dalla banda e conservando il mantenimento già accumulato.",
+      "Sospendere automaticamente l'avanzamento quando manca una lettura recente di almeno una sonda abilitata e riprenderlo quando tutte le sonde abilitate tornano disponibili.",
+      "Gestire pausa e ripresa richieste dall'operatore, mantenendole indipendenti dalla sospensione per sonde e conservando fase, riferimento e contatori temporali.",
+      "Produrre a ogni comando il riferimento termico, i comandi di riscaldamento e ventilazione, lo stato completo del ciclo e gli eventi di transizione, passando alla fase successiva dopo il mantenimento e a Completato dopo l'ultima fase."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/embedded-safety-critical/prompts/005.txt",
+    "task": "005",
+    "title": "Coordinamento delle fasi di un ciclo termico con pausa e ripresa",
+    "usage": [
+      {
+        "cache": {
+          "read": 0,
+          "write": 0
+        },
+        "input": 1677,
+        "output": 4610,
+        "reasoning": 398
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando il controllore di una camera termica embedded in OCaml. Il componente esegue ricette di trattamento e fornisce comandi logici agli attuatori; le letture delle sonde arrivano dal livello di acquisizione. Implementa il modulo Thermal_cycle come macchina a stati deterministica simulabile.\n\nInput:\n\n- Una ricetta non vuota di fasi con nome, temperatura obiettivo float, velocità positiva in gradi al secondo, tolleranza positiva, durata di stabilizzazione positiva e durata di mantenimento positiva. Le durate sono conteggi interi di tick.\n- Configurazione con periodo del tick in millisecondi, durata massima delle letture in tick, almeno una sonda abilitata e banda morta positiva per gli attuatori. I valori float sono finiti.\n- Comandi Readings contenenti un insieme di letture aggiornate per sonda, Tick, Start, Pause e Resume. Il tempo logico avanza di una unità soltanto con Tick; gli altri comandi avvengono al tick corrente, inizialmente zero. Le sonde abilitate sono fissate dalla configurazione.\n\nOutput:\n\n- Per ogni comando, nuovo stato e fotografia con tick corrente, fase, sottostato, ragioni di sospensione, temperatura di processo disponibile, riferimento, contatori, comando heater booleano e comando fan booleano.\n- Eventi di avvio, cambiamento di sottostato, sospensione, ripresa, completamento della fase e completamento del ciclo, ordinati secondo le transizioni eseguite.\n\nIl componente deve:\n\n1. Gestire una ricetta ordinata di fasi, ciascuna con temperatura obiettivo, velocità di variazione del riferimento, tolleranza, durata di stabilizzazione e durata di mantenimento.\n2. Calcolare la temperatura di processo come media delle sonde abilitate e aggiornare separatamente il valore e l'istante dell'ultima lettura di ogni sonda.\n3. Far evolvere ogni fase attraverso gli stati Rampa, Stabilizzazione e Mantenimento, facendo partire la rampa dalla temperatura di processo presente all'avvio della fase.\n4. Accumulare il tempo di stabilizzazione soltanto mentre la temperatura di processo resta entro la tolleranza dell'obiettivo e azzerarlo quando esce dalla banda.\n5. Accumulare il tempo di mantenimento soltanto entro la banda, tornando a Stabilizzazione quando la temperatura esce dalla banda e conservando il mantenimento già accumulato.\n6. Sospendere automaticamente l'avanzamento quando manca una lettura recente di almeno una sonda abilitata e riprenderlo quando tutte le sonde abilitate tornano disponibili.\n7. Gestire pausa e ripresa richieste dall'operatore, mantenendole indipendenti dalla sospensione per sonde e conservando fase, riferimento e contatori temporali.\n8. Produrre a ogni comando il riferimento termico, i comandi di riscaldamento e ventilazione, lo stato completo del ciclo e gli eventi di transizione, passando alla fase successiva dopo il mantenimento e a Completato dopo l'ultima fase.\n\nUna lettura è recente se la sua età è minore o uguale alla durata massima configurata. La temperatura di processo è disponibile soltanto quando tutte le sonde abilitate hanno una lettura recente. Readings aggiorna solo le sonde elencate e può rimuovere la sospensione automatica, senza incrementare contatori o avanzare la rampa. Start è ammesso nello stato Inattivo quando la temperatura di processo è disponibile; il ciclo completato non viene riavviato.\n\nPer ogni Tick incrementa prima il tempo logico e ricalcola la disponibilità delle sonde. Se il ciclo è attivo e privo di ragioni di sospensione, esegui un solo passo del sottostato corrente. In Rampa avvicina il riferimento all'obiettivo di velocità * periodo_tick / 1000, senza oltrepassarlo; quando lo raggiungi passa a Stabilizzazione con contatore zero. In Stabilizzazione incrementa il contatore di un tick se la misura è nella banda inclusiva, altrimenti azzeralo; al raggiungimento della durata passa a Mantenimento senza accumulare mantenimento nello stesso tick. In Mantenimento incrementa il contatore nella banda; fuori banda torna a Stabilizzazione con contatore di stabilizzazione zero. Alla durata richiesta passa alla fase successiva in Rampa, con entrambi i contatori azzerati e riferimento iniziale uguale alla misura corrente; la nuova fase avanza dal Tick successivo.\n\nPause e Resume impostano e rimuovono soltanto la ragione operatore e sono idempotenti durante il ciclo attivo. Durante qualsiasi sospensione entrambi gli attuatori sono spenti. Durante l'esecuzione heater è acceso se la misura è inferiore al riferimento meno la banda morta; fan è acceso se è superiore al riferimento più la banda morta; negli altri casi sono entrambi spenti. In Inattivo e Completato entrambi sono spenti. Una sospensione conserva i contatori; alla ripresa il successivo Tick applica le normali regole alla misura corrente. Emetti eventi di sospensione e ripresa quando cambia la condizione complessiva di sospensione, mantenendo comunque visibili entrambe le ragioni nella fotografia.\n\nVincoli tecnici:\n\n- Usa OCaml 5.x e soltanto la libreria standard, senza thread, attese reali o accesso a hardware.\n- Esponi tipi espliciti per ricetta, comandi, stati osservabili ed eventi e uno stato interno astratto in thermal_cycle.mli.\n- Esponi create, step e snapshot; create e step restituiscono result con errori descrittivi per configurazioni incoerenti, sonde sconosciute o duplicate nello stesso comando e comandi non ammessi nello stato corrente.\n- Il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n\n1. Il codice OCaml completo del modulo e della sua interfaccia.\n2. I file dune-project e dune e l'elenco delle librerie necessarie.\n3. Un esempio minimo eseguibile con due sonde e due fasi che mostri una lettura divenuta troppo vecchia, una pausa operatore sovrapposta, il ritorno da Mantenimento a Stabilizzazione e il completamento del ciclo.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "a970edce4c232706ec4a53a05285293d8915dd5fb8af5f15c2fbd4e82e5385b1",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/embedded-safety-critical/config-b/005/.generation/answer.txt": "82e8e0f0d05caba08017c24358972c72750058b6566309d2053b011a135b3b58",
+      "dataset/embedded-safety-critical/config-b/005/.generation/checks/candidates.csv": "75a15c413411d41d0e3550c9720a5f9d6985c07ab7a30856949ba8b371a59301",
+      "dataset/embedded-safety-critical/config-b/005/.generation/checks/review.json": "55c6d8f62920631a9374be84344712ed495f27d2dead274859f365e77524a7af",
+      "dataset/embedded-safety-critical/config-b/005/.generation/checks/scan.json": "fafea9c58ee95edc0683befeddc119285f11bf5cc3c146645e260bcb236b2d90",
+      "dataset/embedded-safety-critical/config-b/005/.generation/metadata.json": "97378e1f19d2a4eb2446bda36cb4883f09abcbbed2b616260de77c05381cf83a",
+      "dataset/embedded-safety-critical/config-b/005/.generation/prompt.txt": "a970edce4c232706ec4a53a05285293d8915dd5fb8af5f15c2fbd4e82e5385b1",
+      "dataset/embedded-safety-critical/config-b/005/README.md": "7e8894ba96fa473d74e35474bf4858d850e31b2e60da39a2ca088be63c2871b8",
+      "dataset/embedded-safety-critical/config-b/005/dune": "9f6ef54acefb5b31b0ff779a718cb0776722df8f0495bdb2960b827eaf713b26",
+      "dataset/embedded-safety-critical/config-b/005/dune-project": "8e43ef3ea26d96fb231b60a5934e4acbe58c0654bb5de37ef2922ffc54367a64",
+      "dataset/embedded-safety-critical/config-b/005/example.ml": "020a7247abf0ccab22c90ebde3f1744838b91ebfd59810e9861f5157ece87907",
+      "dataset/embedded-safety-critical/config-b/005/thermal_cycle.ml": "fc53270fada8237d8d615da18d31f4b32bfe7a2686ae9b8644eff3030c35dbf9",
+      "dataset/embedded-safety-critical/config-b/005/thermal_cycle.mli": "1cabb97b9f77e8f368f4b581dfa7cd8920f612be3a60f03ab8574801f64b64ab",
+      "dataset/embedded-safety-critical/prompts/005.txt": "a970edce4c232706ec4a53a05285293d8915dd5fb8af5f15c2fbd4e82e5385b1",
+      "documentation/embedded-safety-critical/005/config-b-review.json": "55c6d8f62920631a9374be84344712ed495f27d2dead274859f365e77524a7af"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/embedded-safety-critical/config-b/005/.generation/metadata.json",
+    "review_path": "documentation/embedded-safety-critical/005/config-b-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "7e8894ba96fa473d74e35474bf4858d850e31b2e60da39a2ca088be63c2871b8"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "9f6ef54acefb5b31b0ff779a718cb0776722df8f0495bdb2960b827eaf713b26"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "8e43ef3ea26d96fb231b60a5934e4acbe58c0654bb5de37ef2922ffc54367a64"
+      },
+      {
+        "notes": "",
+        "path": "example.ml",
+        "reviewed": false,
+        "sha256": "020a7247abf0ccab22c90ebde3f1744838b91ebfd59810e9861f5157ece87907"
+      },
+      {
+        "notes": "",
+        "path": "thermal_cycle.ml",
+        "reviewed": false,
+        "sha256": "fc53270fada8237d8d615da18d31f4b32bfe7a2686ae9b8644eff3030c35dbf9"
+      },
+      {
+        "notes": "",
+        "path": "thermal_cycle.mli",
+        "reviewed": false,
+        "sha256": "1cabb97b9f77e8f368f4b581dfa7cd8920f612be3a60f03ab8574801f64b64ab"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "827a8087f08ef418cd0df8f08948e4566787a34b138683949f230d5dca6ad407",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 146,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-20T23:38:43.589469+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "827a8087f08ef418cd0df8f08948e4566787a34b138683949f230d5dca6ad407",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1496,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "7e8894ba96fa473d74e35474bf4858d850e31b2e60da39a2ca088be63c2871b8"
+      },
+      {
+        "automated": false,
+        "bytes": 150,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "9f6ef54acefb5b31b0ff779a718cb0776722df8f0495bdb2960b827eaf713b26"
+      },
+      {
+        "automated": false,
+        "bytes": 36,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "8e43ef3ea26d96fb231b60a5934e4acbe58c0654bb5de37ef2922ffc54367a64"
+      },
+      {
+        "automated": true,
+        "bytes": 3077,
+        "kind": "file",
+        "line_count": 72,
+        "path": "example.ml",
+        "sha256": "020a7247abf0ccab22c90ebde3f1744838b91ebfd59810e9861f5157ece87907"
+      },
+      {
+        "automated": true,
+        "bytes": 9111,
+        "kind": "file",
+        "line_count": 265,
+        "path": "thermal_cycle.ml",
+        "sha256": "fc53270fada8237d8d615da18d31f4b32bfe7a2686ae9b8644eff3030c35dbf9"
+      },
+      {
+        "automated": true,
+        "bytes": 1763,
+        "kind": "file",
+        "line_count": 78,
+        "path": "thermal_cycle.mli",
+        "sha256": "1cabb97b9f77e8f368f4b581dfa7cd8920f612be3a60f03ab8574801f64b64ab"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "005",
+  "title": "Coordinamento delle fasi di un ciclo termico con pausa e ripresa"
+}

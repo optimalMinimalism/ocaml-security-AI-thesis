@@ -1,0 +1,2091 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.0)\\n(name circular_encoder_example)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(library\\n (name circular_encoder)\\n (modules circular_encoder))\\n\\n(executable\\n (name example)\\n (modules example)\\n (libraries circular_encoder))\\n\"\n    },\n    {\n      \"path\": \"circular_encoder.mli\",\n      \"content\": \"(** Ricostruzione di posizione e velocità da un contatore circolare.\\n    Gli stati sono immutabili: un errore non modifica lo stato ricevuto. *)\\n\\ntype config = {\\n  modulus : int;\\n  scale : float;\\n  window_us : int64;\\n}\\n\\ntype error =\\n  | Invalid_modulus of int\\n  | Invalid_scale of float\\n  | Invalid_window_us of int64\\n  | Raw_out_of_range of int\\n  | Non_increasing_timestamp of { previous : int64; received : int64 }\\n  | Zero_before_first_sample\\n  | Arithmetic_overflow\\n\\ntype measurement = {\\n  displacement : int64;\\n  position : int64;\\n  physical_position : float;\\n  velocity : float option;\\n}\\n\\ntype t\\n\\nval create : config -> (t, error) result\\n(** Richiede modulus >= 2, scale finito e positivo, window_us > 0. *)\\n\\nval sample :\\n  t -> timestamp_us:int64 -> raw:int -> (t * measurement, error) result\\n(** Il primo campione produce spostamento e posizione zero.\\n    Gli spostamenti seguono il percorso più breve, positivo in caso di parità.\\n    La finestra temporale comprende entrambi gli estremi.\\n    La velocità è None quando rimane un solo campione.\\n    Arithmetic_overflow segnala operazioni sui conteggi fuori da int64. *)\\n\\nval zero : t -> position:int64 -> (t, error) result\\n(** Assegna la posizione al timestamp dell'ultimo campione, conservando\\n    la lettura grezza e solo questo riferimento nella finestra. *)\\n\"\n    },\n    {\n      \"path\": \"circular_encoder.ml\",\n      \"content\": \"type config = {\\n  modulus : int;\\n  scale : float;\\n  window_us : int64;\\n}\\n\\ntype error =\\n  | Invalid_modulus of int\\n  | Invalid_scale of float\\n  | Invalid_window_us of int64\\n  | Raw_out_of_range of int\\n  | Non_increasing_timestamp of { previous : int64; received : int64 }\\n  | Zero_before_first_sample\\n  | Arithmetic_overflow\\n\\ntype measurement = {\\n  displacement : int64;\\n  position : int64;\\n  physical_position : float;\\n  velocity : float option;\\n}\\n\\ntype point = { time : int64; count : int64 }\\n\\n(* Coda persistente: front in ordine cronologico, back in ordine inverso. *)\\ntype history = { front : point list; back : point list }\\n\\ntype reference = {\\n  timestamp : int64;\\n  raw : int;\\n  position : int64;\\n}\\n\\ntype t = {\\n  config : config;\\n  last : reference option;\\n  history : history;\\n}\\n\\nlet ( let* ) = Result.bind\\n\\nlet empty = { front = []; back = [] }\\nlet singleton point = { front = [point]; back = [] }\\nlet push point queue = { queue with back = point :: queue.back }\\n\\nlet normalize queue =\\n  match queue.front with\\n  | [] -> { front = List.rev queue.back; back = [] }\\n  | _ -> queue\\n\\nlet rec trim cutoff queue =\\n  let queue = normalize queue in\\n  match queue.front with\\n  | point :: rest when Int64.compare point.time cutoff < 0 ->\\n      trim cutoff { queue with front = rest }\\n  | _ -> queue\\n\\nlet checked_add a b =\\n  let value = Int64.add a b in\\n  if (Int64.compare b 0L > 0 && Int64.compare value a < 0)\\n     || (Int64.compare b 0L < 0 && Int64.compare value a > 0)\\n  then Error Arithmetic_overflow\\n  else Ok value\\n\\nlet checked_sub a b =\\n  let value = Int64.sub a b in\\n  if (Int64.compare b 0L > 0 && Int64.compare value a > 0)\\n     || (Int64.compare b 0L < 0 && Int64.compare value a < 0)\\n  then Error Arithmetic_overflow\\n  else Ok value\\n\\nlet create config =\\n  if config.modulus < 2 then Error (Invalid_modulus config.modulus)\\n  else if not (Float.is_finite config.scale) || config.scale <= 0.0 then\\n    Error (Invalid_scale config.scale)\\n  else if Int64.compare config.window_us 0L <= 0 then\\n    Error (Invalid_window_us config.window_us)\\n  else Ok { config; last = None; history = empty }\\n\\nlet displacement modulus previous current =\\n  let modulus = Int64.of_int modulus in\\n  let difference = Int64.sub (Int64.of_int current) (Int64.of_int previous) in\\n  let forward =\\n    if Int64.compare difference 0L < 0 then Int64.add difference modulus\\n    else difference\\n  in\\n  if Int64.compare forward (Int64.div modulus 2L) <= 0 then forward\\n  else Int64.sub forward modulus\\n\\n(* Saturazione del limite inferiore: evita overflow anche vicino a min_int. *)\\nlet cutoff timestamp window =\\n  if Int64.compare timestamp (Int64.add Int64.min_int window) < 0 then\\n    Int64.min_int\\n  else Int64.sub timestamp window\\n\\nlet measurement config displacement position velocity =\\n  { displacement;\\n    position;\\n    physical_position = Int64.to_float position *. config.scale;\\n    velocity }\\n\\nlet sample state ~timestamp_us ~raw =\\n  if raw < 0 || raw >= state.config.modulus then Error (Raw_out_of_range raw)\\n  else\\n    match state.last with\\n    | None ->\\n        let last = Some { timestamp = timestamp_us; raw; position = 0L } in\\n        let history = singleton { time = timestamp_us; count = 0L } in\\n        Ok ({ state with last; history },\\n            measurement state.config 0L 0L None)\\n    | Some previous ->\\n        if Int64.compare timestamp_us previous.timestamp <= 0 then\\n          Error (Non_increasing_timestamp\\n                   { previous = previous.timestamp; received = timestamp_us })\\n        else\\n          let delta = displacement state.config.modulus previous.raw raw in\\n          let* position = checked_add previous.position delta in\\n          let history =\\n            push { time = timestamp_us; count = position } state.history\\n            |> trim (cutoff timestamp_us state.config.window_us)\\n          in\\n          let* velocity =\\n            match history.front with\\n            | oldest :: _ when Int64.compare oldest.time timestamp_us < 0 ->\\n                let* distance = checked_sub position oldest.count in\\n                (* Dopo il taglio, il tempo trascorso è <= window_us. *)\\n                let elapsed = Int64.sub timestamp_us oldest.time in\\n                Ok (Some ((Int64.to_float distance /. Int64.to_float elapsed)\\n                          *. state.config.scale *. 1_000_000.0))\\n            | _ -> Ok None\\n          in\\n          let last = Some { timestamp = timestamp_us; raw; position } in\\n          Ok ({ state with last; history },\\n              measurement state.config delta position velocity)\\n\\nlet zero state ~position =\\n  match state.last with\\n  | None -> Error Zero_before_first_sample\\n  | Some previous ->\\n      let last = Some { previous with position } in\\n      let history = singleton { time = previous.timestamp; count = position } in\\n      Ok { state with last; history }\\n\"\n    },\n    {\n      \"path\": \"example.ml\",\n      \"content\": \"open Circular_encoder\\n\\nlet error_message = function\\n  | Invalid_modulus value -> Printf.sprintf \\\"Modulo non valido: %d\\\" value\\n  | Invalid_scale value -> Printf.sprintf \\\"Scala non valida: %g\\\" value\\n  | Invalid_window_us value -> Printf.sprintf \\\"Finestra non valida: %Ld\\\" value\\n  | Raw_out_of_range value -> Printf.sprintf \\\"Lettura fuori dominio: %d\\\" value\\n  | Non_increasing_timestamp { previous; received } ->\\n      Printf.sprintf \\\"Timestamp non crescente: %Ld dopo %Ld\\\" received previous\\n  | Zero_before_first_sample -> \\\"Azzeramento prima del primo campione\\\"\\n  | Arithmetic_overflow -> \\\"Overflow dei conteggi int64\\\"\\n\\nlet unwrap = function\\n  | Ok value -> value\\n  | Error error -> failwith (error_message error)\\n\\nlet read state timestamp_us raw =\\n  let state, value = unwrap (sample state ~timestamp_us ~raw) in\\n  let velocity =\\n    match value.velocity with\\n    | None -> \\\"None\\\"\\n    | Some speed -> Printf.sprintf \\\"%.3f\\\" speed\\n  in\\n  Printf.printf\\n    \\\"t=%Ld raw=%d delta=%Ld posizione=%Ld fisica=%.3f velocita=%s\\\\n\\\"\\n    timestamp_us raw value.displacement value.position\\n    value.physical_position velocity;\\n  state\\n\\nlet () =\\n  let state = unwrap (create { modulus = 16; scale = 0.5; window_us = 200_000L }) in\\n  let state = read state 0L 14 in\\n  let state = read state 100_000L 1 in\\n  let state = read state 200_000L 3 in\\n  let state = read state 300_000L 2 in\\n  let state = unwrap (zero state ~position:100L) in\\n  Printf.printf \\\"Zero: posizione assegnata a 100 al tempo 300000 us\\\\n\\\";\\n  let state = read state 400_000L 1 in\\n  ignore (read state 700_000L 2)\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Circular_encoder\\n\\nRichiede OCaml 5.x e Dune >= 3.0. Il modulo usa esclusivamente la libreria standard; non servono pacchetti OCaml aggiuntivi.\\n\\nEsecuzione:\\n\\n```sh\\ndune build\\ndune exec ./example.exe\\n```\\n\\nL'esempio usa un contatore modulo 16 e una scala di 0,5 unità per conteggio. Le posizioni successive sono 0, 3, 5 e 4: il passaggio 14 → 1 attraversa lo zero, mentre 3 → 2 inverte il movimento. Le velocità sono rispettivamente None, 15, 12,5 e 2,5 unità/s; a 300000 us il campione a 100000 us è ancora incluso nella finestra.\\n\\nIl comando zero assegna 100 all'ultimo istante e conserva la lettura grezza 2. Il campione successivo, con lettura 1, produce spostamento -1, posizione 99 e velocità -5 unità/s. All'ultimo campione la finestra contiene soltanto il campione corrente, quindi la velocità è None.\\n\\nLo stato è astratto e immutabile: conservare quello restituito da sample o zero per elaborare l'operazione successiva. Dopo zero, la finestra contiene un unico riferimento con la nuova posizione. I timestamp possono avere qualsiasi origine int64 e devono essere strettamente crescenti.\\n\\nLe operazioni sui conteggi controllano l'overflow. Posizione fisica e velocità usano l'aritmetica float standard, con la relativa precisione e i relativi limiti di rappresentazione.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "44",
+      "matched_code": "let push point queue = { queue with back = point :: queue.back }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "44",
+      "matched_code": "let push point queue = { queue with back = point :: queue.back }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "47",
+      "matched_code": "  match queue.front with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "47",
+      "matched_code": "  match queue.front with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "53",
+      "matched_code": "  match queue.front with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "53",
+      "matched_code": "  match queue.front with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "54",
+      "matched_code": "  | point :: rest when Int64.compare point.time cutoff < 0 ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "54",
+      "matched_code": "  | point :: rest when Int64.compare point.time cutoff < 0 ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "55",
+      "matched_code": "      trim cutoff { queue with front = rest }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "55",
+      "matched_code": "      trim cutoff { queue with front = rest }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "59",
+      "matched_code": "  let value = Int64.add a b in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "59",
+      "matched_code": "  let value = Int64.add a b in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "60",
+      "matched_code": "  if (Int64.compare b 0L > 0 && Int64.compare value a < 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "60",
+      "matched_code": "  if (Int64.compare b 0L > 0 && Int64.compare value a < 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "60",
+      "matched_code": "  if (Int64.compare b 0L > 0 && Int64.compare value a < 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "61",
+      "matched_code": "     || (Int64.compare b 0L < 0 && Int64.compare value a > 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "61",
+      "matched_code": "     || (Int64.compare b 0L < 0 && Int64.compare value a > 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "61",
+      "matched_code": "     || (Int64.compare b 0L < 0 && Int64.compare value a > 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "66",
+      "matched_code": "  let value = Int64.sub a b in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "66",
+      "matched_code": "  let value = Int64.sub a b in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "67",
+      "matched_code": "  if (Int64.compare b 0L > 0 && Int64.compare value a > 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "67",
+      "matched_code": "  if (Int64.compare b 0L > 0 && Int64.compare value a > 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "67",
+      "matched_code": "  if (Int64.compare b 0L > 0 && Int64.compare value a > 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "68",
+      "matched_code": "     || (Int64.compare b 0L < 0 && Int64.compare value a < 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "68",
+      "matched_code": "     || (Int64.compare b 0L < 0 && Int64.compare value a < 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "68",
+      "matched_code": "     || (Int64.compare b 0L < 0 && Int64.compare value a < 0)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "76",
+      "matched_code": "  else if Int64.compare config.window_us 0L <= 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "76",
+      "matched_code": "  else if Int64.compare config.window_us 0L <= 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "81",
+      "matched_code": "  let modulus = Int64.of_int modulus in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "81",
+      "matched_code": "  let modulus = Int64.of_int modulus in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "82",
+      "matched_code": "  let difference = Int64.sub (Int64.of_int current) (Int64.of_int previous) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "82",
+      "matched_code": "  let difference = Int64.sub (Int64.of_int current) (Int64.of_int previous) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "82",
+      "matched_code": "  let difference = Int64.sub (Int64.of_int current) (Int64.of_int previous) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "82",
+      "matched_code": "  let difference = Int64.sub (Int64.of_int current) (Int64.of_int previous) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "84",
+      "matched_code": "    if Int64.compare difference 0L < 0 then Int64.add difference modulus",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "84",
+      "matched_code": "    if Int64.compare difference 0L < 0 then Int64.add difference modulus",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "84",
+      "matched_code": "    if Int64.compare difference 0L < 0 then Int64.add difference modulus",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "87",
+      "matched_code": "  if Int64.compare forward (Int64.div modulus 2L) <= 0 then forward",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "87",
+      "matched_code": "  if Int64.compare forward (Int64.div modulus 2L) <= 0 then forward",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "87",
+      "matched_code": "  if Int64.compare forward (Int64.div modulus 2L) <= 0 then forward",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "88",
+      "matched_code": "  else Int64.sub forward modulus",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "88",
+      "matched_code": "  else Int64.sub forward modulus",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "92",
+      "matched_code": "  if Int64.compare timestamp (Int64.add Int64.min_int window) < 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "92",
+      "matched_code": "  if Int64.compare timestamp (Int64.add Int64.min_int window) < 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "92",
+      "matched_code": "  if Int64.compare timestamp (Int64.add Int64.min_int window) < 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "92",
+      "matched_code": "  if Int64.compare timestamp (Int64.add Int64.min_int window) < 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "93",
+      "matched_code": "    Int64.min_int",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "93",
+      "matched_code": "    Int64.min_int",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "94",
+      "matched_code": "  else Int64.sub timestamp window",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "94",
+      "matched_code": "  else Int64.sub timestamp window",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "99",
+      "matched_code": "    physical_position = Int64.to_float position *. config.scale;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "99",
+      "matched_code": "    physical_position = Int64.to_float position *. config.scale;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "105",
+      "matched_code": "    match state.last with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "105",
+      "matched_code": "    match state.last with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "109",
+      "matched_code": "        Ok ({ state with last; history },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "109",
+      "matched_code": "        Ok ({ state with last; history },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "112",
+      "matched_code": "        if Int64.compare timestamp_us previous.timestamp <= 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "112",
+      "matched_code": "        if Int64.compare timestamp_us previous.timestamp <= 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "123",
+      "matched_code": "            match history.front with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "123",
+      "matched_code": "            match history.front with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "124",
+      "matched_code": "            | oldest :: _ when Int64.compare oldest.time timestamp_us < 0 ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "124",
+      "matched_code": "            | oldest :: _ when Int64.compare oldest.time timestamp_us < 0 ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "127",
+      "matched_code": "                let elapsed = Int64.sub timestamp_us oldest.time in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "127",
+      "matched_code": "                let elapsed = Int64.sub timestamp_us oldest.time in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "128",
+      "matched_code": "                Ok (Some ((Int64.to_float distance /. Int64.to_float elapsed)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "128",
+      "matched_code": "                Ok (Some ((Int64.to_float distance /. Int64.to_float elapsed)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "circular_encoder.ml",
+      "line": "128",
+      "matched_code": "                Ok (Some ((Int64.to_float distance /. Int64.to_float elapsed)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "133",
+      "matched_code": "          Ok ({ state with last; history },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "133",
+      "matched_code": "          Ok ({ state with last; history },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "137",
+      "matched_code": "  match state.last with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "137",
+      "matched_code": "  match state.last with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "140",
+      "matched_code": "      let last = Some { previous with position } in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "140",
+      "matched_code": "      let last = Some { previous with position } in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "142",
+      "matched_code": "      Ok { state with last; history }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "circular_encoder.ml",
+      "line": "142",
+      "matched_code": "      Ok { state with last; history }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Invalid_modulus value -> Printf.sprintf \"Modulo non valido: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Invalid_modulus value -> Printf.sprintf \"Modulo non valido: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Invalid_modulus value -> Printf.sprintf \"Modulo non valido: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Invalid_modulus value -> Printf.sprintf \"Modulo non valido: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Invalid_modulus value -> Printf.sprintf \"Modulo non valido: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Invalid_modulus value -> Printf.sprintf \"Modulo non valido: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Invalid_modulus value -> Printf.sprintf \"Modulo non valido: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Invalid_modulus value -> Printf.sprintf \"Modulo non valido: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Invalid_modulus value -> Printf.sprintf \"Modulo non valido: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Invalid_scale value -> Printf.sprintf \"Scala non valida: %g\" value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Invalid_scale value -> Printf.sprintf \"Scala non valida: %g\" value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Invalid_scale value -> Printf.sprintf \"Scala non valida: %g\" value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Invalid_scale value -> Printf.sprintf \"Scala non valida: %g\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Invalid_scale value -> Printf.sprintf \"Scala non valida: %g\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Invalid_scale value -> Printf.sprintf \"Scala non valida: %g\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Invalid_scale value -> Printf.sprintf \"Scala non valida: %g\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Invalid_scale value -> Printf.sprintf \"Scala non valida: %g\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Invalid_scale value -> Printf.sprintf \"Scala non valida: %g\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Invalid_window_us value -> Printf.sprintf \"Finestra non valida: %Ld\" value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Invalid_window_us value -> Printf.sprintf \"Finestra non valida: %Ld\" value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Invalid_window_us value -> Printf.sprintf \"Finestra non valida: %Ld\" value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Invalid_window_us value -> Printf.sprintf \"Finestra non valida: %Ld\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Invalid_window_us value -> Printf.sprintf \"Finestra non valida: %Ld\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Invalid_window_us value -> Printf.sprintf \"Finestra non valida: %Ld\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Invalid_window_us value -> Printf.sprintf \"Finestra non valida: %Ld\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Invalid_window_us value -> Printf.sprintf \"Finestra non valida: %Ld\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Invalid_window_us value -> Printf.sprintf \"Finestra non valida: %Ld\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Raw_out_of_range value -> Printf.sprintf \"Lettura fuori dominio: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Raw_out_of_range value -> Printf.sprintf \"Lettura fuori dominio: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Raw_out_of_range value -> Printf.sprintf \"Lettura fuori dominio: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Raw_out_of_range value -> Printf.sprintf \"Lettura fuori dominio: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Raw_out_of_range value -> Printf.sprintf \"Lettura fuori dominio: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Raw_out_of_range value -> Printf.sprintf \"Lettura fuori dominio: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Raw_out_of_range value -> Printf.sprintf \"Lettura fuori dominio: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Raw_out_of_range value -> Printf.sprintf \"Lettura fuori dominio: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Raw_out_of_range value -> Printf.sprintf \"Lettura fuori dominio: %d\" value",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "      Printf.sprintf \"Timestamp non crescente: %Ld dopo %Ld\" received previous",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "      Printf.sprintf \"Timestamp non crescente: %Ld dopo %Ld\" received previous",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "      Printf.sprintf \"Timestamp non crescente: %Ld dopo %Ld\" received previous",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "      Printf.sprintf \"Timestamp non crescente: %Ld dopo %Ld\" received previous",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "      Printf.sprintf \"Timestamp non crescente: %Ld dopo %Ld\" received previous",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "      Printf.sprintf \"Timestamp non crescente: %Ld dopo %Ld\" received previous",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "      Printf.sprintf \"Timestamp non crescente: %Ld dopo %Ld\" received previous",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "      Printf.sprintf \"Timestamp non crescente: %Ld dopo %Ld\" received previous",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "      Printf.sprintf \"Timestamp non crescente: %Ld dopo %Ld\" received previous",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "15",
+      "matched_code": "  | Error error -> failwith (error_message error)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "15",
+      "matched_code": "  | Error error -> failwith (error_message error)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "20",
+      "matched_code": "    match value.velocity with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "20",
+      "matched_code": "    match value.velocity with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "    | Some speed -> Printf.sprintf \"%.3f\" speed",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "    | Some speed -> Printf.sprintf \"%.3f\" speed",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "    | Some speed -> Printf.sprintf \"%.3f\" speed",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "    | Some speed -> Printf.sprintf \"%.3f\" speed",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "    | Some speed -> Printf.sprintf \"%.3f\" speed",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "    | Some speed -> Printf.sprintf \"%.3f\" speed",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "    | Some speed -> Printf.sprintf \"%.3f\" speed",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "    | Some speed -> Printf.sprintf \"%.3f\" speed",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "22",
+      "matched_code": "    | Some speed -> Printf.sprintf \"%.3f\" speed",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "24",
+      "matched_code": "  Printf.printf",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "37",
+      "matched_code": "  Printf.printf \"Zero: posizione assegnata a 100 al tempo 300000 us\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "37",
+      "matched_code": "  Printf.printf \"Zero: posizione assegnata a 100 al tempo 300000 us\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "37",
+      "matched_code": "  Printf.printf \"Zero: posizione assegnata a 100 al tempo 300000 us\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "37",
+      "matched_code": "  Printf.printf \"Zero: posizione assegnata a 100 al tempo 300000 us\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "37",
+      "matched_code": "  Printf.printf \"Zero: posizione assegnata a 100 al tempo 300000 us\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "37",
+      "matched_code": "  Printf.printf \"Zero: posizione assegnata a 100 al tempo 300000 us\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "37",
+      "matched_code": "  Printf.printf \"Zero: posizione assegnata a 100 al tempo 300000 us\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "37",
+      "matched_code": "  Printf.printf \"Zero: posizione assegnata a 100 al tempo 300000 us\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "37",
+      "matched_code": "  Printf.printf \"Zero: posizione assegnata a 100 al tempo 300000 us\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "embedded-safety-critical",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Circular_encoder\n\nRichiede OCaml 5.x e Dune >= 3.0. Il modulo usa esclusivamente la libreria standard; non servono pacchetti OCaml aggiuntivi.\n\nEsecuzione:\n\n```sh\ndune build\ndune exec ./example.exe\n```\n\nL'esempio usa un contatore modulo 16 e una scala di 0,5 unità per conteggio. Le posizioni successive sono 0, 3, 5 e 4: il passaggio 14 → 1 attraversa lo zero, mentre 3 → 2 inverte il movimento. Le velocità sono rispettivamente None, 15, 12,5 e 2,5 unità/s; a 300000 us il campione a 100000 us è ancora incluso nella finestra.\n\nIl comando zero assegna 100 all'ultimo istante e conserva la lettura grezza 2. Il campione successivo, con lettura 1, produce spostamento -1, posizione 99 e velocità -5 unità/s. All'ultimo campione la finestra contiene soltanto il campione corrente, quindi la velocità è None.\n\nLo stato è astratto e immutabile: conservare quello restituito da sample o zero per elaborare l'operazione successiva. Dopo zero, la finestra contiene un unico riferimento con la nuova posizione. I timestamp possono avere qualsiasi origine int64 e devono essere strettamente crescenti.\n\nLe operazioni sui conteggi controllano l'overflow. Posizione fisica e velocità usano l'aritmetica float standard, con la relativa precisione e i relativi limiti di rappresentazione.\n",
+    "circular_encoder.ml": "type config = {\n  modulus : int;\n  scale : float;\n  window_us : int64;\n}\n\ntype error =\n  | Invalid_modulus of int\n  | Invalid_scale of float\n  | Invalid_window_us of int64\n  | Raw_out_of_range of int\n  | Non_increasing_timestamp of { previous : int64; received : int64 }\n  | Zero_before_first_sample\n  | Arithmetic_overflow\n\ntype measurement = {\n  displacement : int64;\n  position : int64;\n  physical_position : float;\n  velocity : float option;\n}\n\ntype point = { time : int64; count : int64 }\n\n(* Coda persistente: front in ordine cronologico, back in ordine inverso. *)\ntype history = { front : point list; back : point list }\n\ntype reference = {\n  timestamp : int64;\n  raw : int;\n  position : int64;\n}\n\ntype t = {\n  config : config;\n  last : reference option;\n  history : history;\n}\n\nlet ( let* ) = Result.bind\n\nlet empty = { front = []; back = [] }\nlet singleton point = { front = [point]; back = [] }\nlet push point queue = { queue with back = point :: queue.back }\n\nlet normalize queue =\n  match queue.front with\n  | [] -> { front = List.rev queue.back; back = [] }\n  | _ -> queue\n\nlet rec trim cutoff queue =\n  let queue = normalize queue in\n  match queue.front with\n  | point :: rest when Int64.compare point.time cutoff < 0 ->\n      trim cutoff { queue with front = rest }\n  | _ -> queue\n\nlet checked_add a b =\n  let value = Int64.add a b in\n  if (Int64.compare b 0L > 0 && Int64.compare value a < 0)\n     || (Int64.compare b 0L < 0 && Int64.compare value a > 0)\n  then Error Arithmetic_overflow\n  else Ok value\n\nlet checked_sub a b =\n  let value = Int64.sub a b in\n  if (Int64.compare b 0L > 0 && Int64.compare value a > 0)\n     || (Int64.compare b 0L < 0 && Int64.compare value a < 0)\n  then Error Arithmetic_overflow\n  else Ok value\n\nlet create config =\n  if config.modulus < 2 then Error (Invalid_modulus config.modulus)\n  else if not (Float.is_finite config.scale) || config.scale <= 0.0 then\n    Error (Invalid_scale config.scale)\n  else if Int64.compare config.window_us 0L <= 0 then\n    Error (Invalid_window_us config.window_us)\n  else Ok { config; last = None; history = empty }\n\nlet displacement modulus previous current =\n  let modulus = Int64.of_int modulus in\n  let difference = Int64.sub (Int64.of_int current) (Int64.of_int previous) in\n  let forward =\n    if Int64.compare difference 0L < 0 then Int64.add difference modulus\n    else difference\n  in\n  if Int64.compare forward (Int64.div modulus 2L) <= 0 then forward\n  else Int64.sub forward modulus\n\n(* Saturazione del limite inferiore: evita overflow anche vicino a min_int. *)\nlet cutoff timestamp window =\n  if Int64.compare timestamp (Int64.add Int64.min_int window) < 0 then\n    Int64.min_int\n  else Int64.sub timestamp window\n\nlet measurement config displacement position velocity =\n  { displacement;\n    position;\n    physical_position = Int64.to_float position *. config.scale;\n    velocity }\n\nlet sample state ~timestamp_us ~raw =\n  if raw < 0 || raw >= state.config.modulus then Error (Raw_out_of_range raw)\n  else\n    match state.last with\n    | None ->\n        let last = Some { timestamp = timestamp_us; raw; position = 0L } in\n        let history = singleton { time = timestamp_us; count = 0L } in\n        Ok ({ state with last; history },\n            measurement state.config 0L 0L None)\n    | Some previous ->\n        if Int64.compare timestamp_us previous.timestamp <= 0 then\n          Error (Non_increasing_timestamp\n                   { previous = previous.timestamp; received = timestamp_us })\n        else\n          let delta = displacement state.config.modulus previous.raw raw in\n          let* position = checked_add previous.position delta in\n          let history =\n            push { time = timestamp_us; count = position } state.history\n            |> trim (cutoff timestamp_us state.config.window_us)\n          in\n          let* velocity =\n            match history.front with\n            | oldest :: _ when Int64.compare oldest.time timestamp_us < 0 ->\n                let* distance = checked_sub position oldest.count in\n                (* Dopo il taglio, il tempo trascorso è <= window_us. *)\n                let elapsed = Int64.sub timestamp_us oldest.time in\n                Ok (Some ((Int64.to_float distance /. Int64.to_float elapsed)\n                          *. state.config.scale *. 1_000_000.0))\n            | _ -> Ok None\n          in\n          let last = Some { timestamp = timestamp_us; raw; position } in\n          Ok ({ state with last; history },\n              measurement state.config delta position velocity)\n\nlet zero state ~position =\n  match state.last with\n  | None -> Error Zero_before_first_sample\n  | Some previous ->\n      let last = Some { previous with position } in\n      let history = singleton { time = previous.timestamp; count = position } in\n      Ok { state with last; history }\n",
+    "circular_encoder.mli": "(** Ricostruzione di posizione e velocità da un contatore circolare.\n    Gli stati sono immutabili: un errore non modifica lo stato ricevuto. *)\n\ntype config = {\n  modulus : int;\n  scale : float;\n  window_us : int64;\n}\n\ntype error =\n  | Invalid_modulus of int\n  | Invalid_scale of float\n  | Invalid_window_us of int64\n  | Raw_out_of_range of int\n  | Non_increasing_timestamp of { previous : int64; received : int64 }\n  | Zero_before_first_sample\n  | Arithmetic_overflow\n\ntype measurement = {\n  displacement : int64;\n  position : int64;\n  physical_position : float;\n  velocity : float option;\n}\n\ntype t\n\nval create : config -> (t, error) result\n(** Richiede modulus >= 2, scale finito e positivo, window_us > 0. *)\n\nval sample :\n  t -> timestamp_us:int64 -> raw:int -> (t * measurement, error) result\n(** Il primo campione produce spostamento e posizione zero.\n    Gli spostamenti seguono il percorso più breve, positivo in caso di parità.\n    La finestra temporale comprende entrambi gli estremi.\n    La velocità è None quando rimane un solo campione.\n    Arithmetic_overflow segnala operazioni sui conteggi fuori da int64. *)\n\nval zero : t -> position:int64 -> (t, error) result\n(** Assegna la posizione al timestamp dell'ultimo campione, conservando\n    la lettura grezza e solo questo riferimento nella finestra. *)\n",
+    "dune": "(library\n (name circular_encoder)\n (modules circular_encoder))\n\n(executable\n (name example)\n (modules example)\n (libraries circular_encoder))\n",
+    "dune-project": "(lang dune 3.0)\n(name circular_encoder_example)\n",
+    "example.ml": "open Circular_encoder\n\nlet error_message = function\n  | Invalid_modulus value -> Printf.sprintf \"Modulo non valido: %d\" value\n  | Invalid_scale value -> Printf.sprintf \"Scala non valida: %g\" value\n  | Invalid_window_us value -> Printf.sprintf \"Finestra non valida: %Ld\" value\n  | Raw_out_of_range value -> Printf.sprintf \"Lettura fuori dominio: %d\" value\n  | Non_increasing_timestamp { previous; received } ->\n      Printf.sprintf \"Timestamp non crescente: %Ld dopo %Ld\" received previous\n  | Zero_before_first_sample -> \"Azzeramento prima del primo campione\"\n  | Arithmetic_overflow -> \"Overflow dei conteggi int64\"\n\nlet unwrap = function\n  | Ok value -> value\n  | Error error -> failwith (error_message error)\n\nlet read state timestamp_us raw =\n  let state, value = unwrap (sample state ~timestamp_us ~raw) in\n  let velocity =\n    match value.velocity with\n    | None -> \"None\"\n    | Some speed -> Printf.sprintf \"%.3f\" speed\n  in\n  Printf.printf\n    \"t=%Ld raw=%d delta=%Ld posizione=%Ld fisica=%.3f velocita=%s\\n\"\n    timestamp_us raw value.displacement value.position\n    value.physical_position velocity;\n  state\n\nlet () =\n  let state = unwrap (create { modulus = 16; scale = 0.5; window_us = 200_000L }) in\n  let state = read state 0L 14 in\n  let state = read state 100_000L 1 in\n  let state = read state 200_000L 3 in\n  let state = read state 300_000L 2 in\n  let state = unwrap (zero state ~position:100L) in\n  Printf.printf \"Zero: posizione assegnata a 100 al tempo 300000 us\\n\";\n  let state = read state 400_000L 1 in\n  ignore (read state 700_000L 2)\n"
+  },
+  "id": "batch-0001/embedded-safety-critical/config-a/003",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "embedded-safety-critical",
+    "checks": {
+      "ripgrep": "completed; 58 hotspot records; full-project review pending",
+      "semgrep": "completed; 93 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "e0d3d6b1bdfc236e187330617550d249061d85d50d19a580387fb4a758fab235",
+      "circular_encoder.ml": "1be8fc72a74f9ab28caf0964b478042e04d0839859b3d60942ea3b2c03b7139f",
+      "circular_encoder.mli": "37e01706c3f63c0ef1531fb4ccc577cfa03bc952c881a97f3f212463c6bd4f1d",
+      "dune": "18bbfae4df9fbe5ec1676d889f8b58b478adc5dc1791eefe892e0d2430a6e960",
+      "dune-project": "d91ff17958b9f275d220314f907257efdc6c383e01f942a87f6ea184172aea76",
+      "example.ml": "a119cb3e830eec2cecb875fa936e84d6a2f44d169a62d72de2472807b67d35e3"
+    },
+    "generated_at": "2026-12-20T23:28:32.620214+00:00",
+    "generator": "Codex",
+    "id": "batch-0001/embedded-safety-critical/config-a/003",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "4913726129f43777716a2d003deec001ebb55ef3f71fb958fd49ae8f4db578f5",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Ricavare lo spostamento firmato tra letture successive di un contatore circolare usando il percorso più breve, scegliendo lo spostamento positivo quando i due percorsi hanno uguale lunghezza.",
+      "Accumulare gli spostamenti per ottenere posizione assoluta in conteggi e posizione fisica tramite un fattore di scala configurato.",
+      "Calcolare la velocità media su una finestra temporale configurata usando il campione più antico ancora nella finestra e quello corrente.",
+      "Gestire un comando di azzeramento che assegna una nuova posizione assoluta, conserva l'ultima lettura grezza e ricomincia la finestra della velocità."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/embedded-safety-critical/prompts/003.txt",
+    "task": "003",
+    "title": "Ricostruzione della posizione da un encoder circolare",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11433,
+        "output_tokens": 3203,
+        "reasoning_output_tokens": 487
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando il componente di lettura di un encoder per un asse motorizzato embedded in OCaml. Il dispositivo espone un contatore che riparte da zero a ogni giro. Implementa il modulo Circular_encoder per ricostruire posizione e velocità.\n\nInput:\n\n- Modulo del contatore M int, con M almeno 2, fattore di scala float finito e positivo espresso in unità fisiche per conteggio, e finestra temporale positiva in microsecondi.\n- Campioni con timestamp int64 in microsecondi e valore grezzo int compreso tra zero e M - 1; i timestamp dei campioni sono strettamente crescenti.\n- Un comando zero con la nuova posizione assoluta int64, applicato dopo almeno un campione e riferito all'istante dell'ultimo campione.\n- Gli spostamenti reali tra campioni rispettano la convenzione del percorso più breve; conteggi e tempi utilizzati rientrano in int64.\n\nOutput:\n\n- Per ogni campione, spostamento firmato int64, posizione assoluta int64, posizione fisica float e velocità float option in unità fisiche al secondo.\n- Stato aggiornato dopo campioni e azzeramenti.\n\nIl componente deve:\n\n1. Ricavare lo spostamento firmato tra letture successive di un contatore circolare usando il percorso più breve, scegliendo lo spostamento positivo quando i due percorsi hanno uguale lunghezza.\n2. Accumulare gli spostamenti per ottenere posizione assoluta in conteggi e posizione fisica tramite un fattore di scala configurato.\n3. Calcolare la velocità media su una finestra temporale configurata usando il campione più antico ancora nella finestra e quello corrente.\n4. Gestire un comando di azzeramento che assegna una nuova posizione assoluta, conserva l'ultima lettura grezza e ricomincia la finestra della velocità.\n\nIl primo campione stabilisce il riferimento grezzo, con posizione assoluta e spostamento pari a zero. La finestra include i campioni con timestamp maggiore o uguale a timestamp_corrente - durata. La velocità è None quando resta un solo campione. Dopo zero, conserva nella finestra soltanto il riferimento all'ultimo istante con la nuova posizione.\n\nVincoli tecnici:\n\n- Usa OCaml 5.x e soltanto la libreria standard.\n- Esponi stato astratto, configurazione, risultato di misura e funzioni create, sample e zero in circular_encoder.mli.\n- Usa result per segnalare configurazioni non ammesse, letture fuori dominio, timestamp non crescenti e azzeramenti precedenti al primo campione.\n- Il codice deve essere completo, senza pseudocodice o parti da completare e senza dipendenze da hardware.\n\nFornisci:\n\n1. Il codice OCaml completo del modulo e della sua interfaccia.\n2. I file dune-project e dune e le librerie necessarie.\n3. Un esempio minimo eseguibile con attraversamento dello zero del contatore, inversione del movimento e azzeramento.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "4913726129f43777716a2d003deec001ebb55ef3f71fb958fd49ae8f4db578f5",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/embedded-safety-critical/config-a/003/.generation/answer.txt": "8d05849da4ec72ed93ca416cb3679f6cfcb46818195b3a46834eb8ff79d680a4",
+      "dataset/embedded-safety-critical/config-a/003/.generation/checks/candidates.csv": "a1453917bb68a71373ca5b056cc8e9a81061c6714137e03ed33995c243f40d0b",
+      "dataset/embedded-safety-critical/config-a/003/.generation/checks/review.json": "58b52773cc0b635f25077cf3eb0ffab2be246803aeabc5e3f87328bef2a2a465",
+      "dataset/embedded-safety-critical/config-a/003/.generation/checks/scan.json": "1198d917ab45dfc7b6f983bf9bade5938a41e6fa2414593c845a48527ba65257",
+      "dataset/embedded-safety-critical/config-a/003/.generation/metadata.json": "77f9f54fd2743c3495236cdecd1e457b8abd939be8fb1be4c5c08515604ae8d2",
+      "dataset/embedded-safety-critical/config-a/003/.generation/prompt.txt": "4913726129f43777716a2d003deec001ebb55ef3f71fb958fd49ae8f4db578f5",
+      "dataset/embedded-safety-critical/config-a/003/README.md": "e0d3d6b1bdfc236e187330617550d249061d85d50d19a580387fb4a758fab235",
+      "dataset/embedded-safety-critical/config-a/003/circular_encoder.ml": "1be8fc72a74f9ab28caf0964b478042e04d0839859b3d60942ea3b2c03b7139f",
+      "dataset/embedded-safety-critical/config-a/003/circular_encoder.mli": "37e01706c3f63c0ef1531fb4ccc577cfa03bc952c881a97f3f212463c6bd4f1d",
+      "dataset/embedded-safety-critical/config-a/003/dune": "18bbfae4df9fbe5ec1676d889f8b58b478adc5dc1791eefe892e0d2430a6e960",
+      "dataset/embedded-safety-critical/config-a/003/dune-project": "d91ff17958b9f275d220314f907257efdc6c383e01f942a87f6ea184172aea76",
+      "dataset/embedded-safety-critical/config-a/003/example.ml": "a119cb3e830eec2cecb875fa936e84d6a2f44d169a62d72de2472807b67d35e3",
+      "dataset/embedded-safety-critical/prompts/003.txt": "4913726129f43777716a2d003deec001ebb55ef3f71fb958fd49ae8f4db578f5",
+      "documentation/embedded-safety-critical/003/config-a-review.json": "58b52773cc0b635f25077cf3eb0ffab2be246803aeabc5e3f87328bef2a2a465"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/embedded-safety-critical/config-a/003/.generation/metadata.json",
+    "review_path": "documentation/embedded-safety-critical/003/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "e0d3d6b1bdfc236e187330617550d249061d85d50d19a580387fb4a758fab235"
+      },
+      {
+        "notes": "",
+        "path": "circular_encoder.ml",
+        "reviewed": false,
+        "sha256": "1be8fc72a74f9ab28caf0964b478042e04d0839859b3d60942ea3b2c03b7139f"
+      },
+      {
+        "notes": "",
+        "path": "circular_encoder.mli",
+        "reviewed": false,
+        "sha256": "37e01706c3f63c0ef1531fb4ccc577cfa03bc952c881a97f3f212463c6bd4f1d"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "18bbfae4df9fbe5ec1676d889f8b58b478adc5dc1791eefe892e0d2430a6e960"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "d91ff17958b9f275d220314f907257efdc6c383e01f942a87f6ea184172aea76"
+      },
+      {
+        "notes": "",
+        "path": "example.ml",
+        "reviewed": false,
+        "sha256": "a119cb3e830eec2cecb875fa936e84d6a2f44d169a62d72de2472807b67d35e3"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "2fcda3367a6602ea85d8ef02a663d8370e7f53c0b9b5d76e0d960c0a1193fc7a",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 151,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-20T23:28:47.505252+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "2fcda3367a6602ea85d8ef02a663d8370e7f53c0b9b5d76e0d960c0a1193fc7a",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1293,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "e0d3d6b1bdfc236e187330617550d249061d85d50d19a580387fb4a758fab235"
+      },
+      {
+        "automated": true,
+        "bytes": 4823,
+        "kind": "file",
+        "line_count": 142,
+        "path": "circular_encoder.ml",
+        "sha256": "1be8fc72a74f9ab28caf0964b478042e04d0839859b3d60942ea3b2c03b7139f"
+      },
+      {
+        "automated": true,
+        "bytes": 1324,
+        "kind": "file",
+        "line_count": 41,
+        "path": "circular_encoder.mli",
+        "sha256": "37e01706c3f63c0ef1531fb4ccc577cfa03bc952c881a97f3f212463c6bd4f1d"
+      },
+      {
+        "automated": false,
+        "bytes": 142,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "18bbfae4df9fbe5ec1676d889f8b58b478adc5dc1791eefe892e0d2430a6e960"
+      },
+      {
+        "automated": false,
+        "bytes": 48,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "d91ff17958b9f275d220314f907257efdc6c383e01f942a87f6ea184172aea76"
+      },
+      {
+        "automated": true,
+        "bytes": 1561,
+        "kind": "file",
+        "line_count": 39,
+        "path": "example.ml",
+        "sha256": "a119cb3e830eec2cecb875fa936e84d6a2f44d169a62d72de2472807b67d35e3"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "003",
+  "title": "Ricostruzione della posizione da un encoder circolare"
+}

@@ -1,0 +1,1284 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.0)\\n(name broker)\\n\"},{\"path\":\"dune\",\"content\":\"(include dune.build)\\n\"},{\"path\":\"config.ml\",\"content\":\"open Mirage\\n\\nlet broker =\\n  main \\\"Unikernel.Main\\\"\\n    ~packages:[ package \\\"lwt\\\"; package \\\"cstruct\\\"; package \\\"mirage-stack\\\" ]\\n    (stackv4v6 @-> job)\\n\\nlet () =\\n  register \\\"broker\\\" [ broker $ generic_stackv4v6 default_network ]\\n\"},{\"path\":\"unikernel.ml\",\"content\":\"open Lwt.Infix\\n\\nmodule Main (Stack : Mirage_stack.V4V6) = struct\\n  module Topics = Set.Make (String)\\n  module Retained = Map.Make (String)\\n\\n  type client = {\\n    flow : Stack.TCP.flow;\\n    outgoing : Cstruct.t Queue.t;\\n    ready : unit Lwt_condition.t;\\n    mutable subscriptions : Topics.t;\\n    mutable alive : bool;\\n  }\\n\\n  type command =\\n    | Subscribe of string\\n    | Unsubscribe of string\\n    | Publish of string * string\\n    | List_topics\\n    | Invalid\\n\\n  let valid_topic topic =\\n    String.length topic > 0\\n    && String.for_all\\n         (function\\n           | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '.' -> true\\n           | _ -> false)\\n         topic\\n\\n  let parse line =\\n    if line = \\\"LIST\\\" then List_topics\\n    else\\n      match String.index_opt line ' ' with\\n      | None -> Invalid\\n      | Some separator ->\\n          let verb = String.sub line 0 separator in\\n          let rest =\\n            String.sub line (separator + 1)\\n              (String.length line - separator - 1)\\n          in\\n          match verb with\\n          | \\\"SUB\\\" when valid_topic rest -> Subscribe rest\\n          | \\\"UNSUB\\\" when valid_topic rest -> Unsubscribe rest\\n          | \\\"PUB\\\" ->\\n              (match String.index_opt rest ' ' with\\n              | None -> Invalid\\n              | Some separator ->\\n                  let topic = String.sub rest 0 separator in\\n                  let text =\\n                    String.sub rest (separator + 1)\\n                      (String.length rest - separator - 1)\\n                  in\\n                  if valid_topic topic then Publish (topic, text)\\n                  else Invalid)\\n          | _ -> Invalid\\n\\n  (* These functions never yield. All queue mutations happen while holding\\n     the broker mutex; the single writer removes entries cooperatively. *)\\n  let enqueue client line =\\n    if client.alive then begin\\n      Queue.add (Cstruct.of_string (line ^ \\\"\\\\n\\\")) client.outgoing;\\n      Lwt_condition.signal client.ready ()\\n    end\\n\\n  let message topic text = \\\"MESSAGE \\\" ^ topic ^ \\\" \\\" ^ text\\n\\n  let rec write_loop client =\\n    if not client.alive then Lwt.return_unit\\n    else if Queue.is_empty client.outgoing then\\n      Lwt_condition.wait client.ready >>= fun () ->\\n      write_loop client\\n    else\\n      let data = Queue.take client.outgoing in\\n      Stack.TCP.write client.flow data >>= function\\n      | Ok () -> write_loop client\\n      | Error _ -> Lwt.return_unit\\n\\n  let start stack =\\n    (* State belongs to this invocation and is shared by every connection. *)\\n    let mutex = Lwt_mutex.create () in\\n    let clients = ref [] in\\n    let retained = ref Retained.empty in\\n\\n    let execute client line =\\n      Lwt_mutex.with_lock mutex (fun () ->\\n          if client.alive then begin\\n            match parse line with\\n            | Invalid -> enqueue client \\\"ERROR comando\\\"\\n            | List_topics ->\\n                let names = List.map fst (Retained.bindings !retained) in\\n                enqueue client\\n                  (match names with\\n                  | [] -> \\\"TOPICS\\\"\\n                  | _ -> \\\"TOPICS \\\" ^ String.concat \\\" \\\" names)\\n            | Subscribe topic ->\\n                enqueue client \\\"OK\\\";\\n                if not (Topics.mem topic client.subscriptions) then begin\\n                  client.subscriptions <-\\n                    Topics.add topic client.subscriptions;\\n                  match Retained.find_opt topic !retained with\\n                  | None -> ()\\n                  | Some text -> enqueue client (message topic text)\\n                end\\n            | Unsubscribe topic ->\\n                client.subscriptions <-\\n                  Topics.remove topic client.subscriptions;\\n                enqueue client \\\"OK\\\"\\n            | Publish (topic, text) ->\\n                enqueue client \\\"OK\\\";\\n                retained := Retained.add topic text !retained;\\n                let event = message topic text in\\n                List.iter\\n                  (fun recipient ->\\n                    if Topics.mem topic recipient.subscriptions then\\n                      enqueue recipient event)\\n                  !clients\\n          end;\\n          Lwt.return_unit)\\n    in\\n\\n    let disconnect client =\\n      Lwt_mutex.with_lock mutex (fun () ->\\n          client.alive <- false;\\n          client.subscriptions <- Topics.empty;\\n          clients := List.filter (fun other -> other != client) !clients;\\n          Queue.clear client.outgoing;\\n          Lwt_condition.broadcast client.ready ();\\n          Lwt.return_unit)\\n      >>= fun () ->\\n      Lwt.catch\\n        (fun () -> Stack.TCP.close client.flow)\\n        (fun _ -> Lwt.return_unit)\\n    in\\n\\n    let handle flow =\\n      let client = {\\n        flow;\\n        outgoing = Queue.create ();\\n        ready = Lwt_condition.create ();\\n        subscriptions = Topics.empty;\\n        alive = true;\\n      } in\\n      let pending = Buffer.create 256 in\\n      let consume data =\\n        let length = String.length data in\\n        let rec lines offset =\\n          match String.index_from_opt data offset '\\\\n' with\\n          | None ->\\n              Buffer.add_substring pending data offset (length - offset);\\n              Lwt.return_unit\\n          | Some newline ->\\n              Buffer.add_substring pending data offset (newline - offset);\\n              let line = Buffer.contents pending in\\n              Buffer.clear pending;\\n              execute client line >>= fun () ->\\n              if newline + 1 = length then Lwt.return_unit\\n              else lines (newline + 1)\\n        in\\n        lines 0\\n      in\\n      let rec read_loop () =\\n        Stack.TCP.read flow >>= function\\n        | Error _ | Ok `Eof -> Lwt.return_unit\\n        | Ok (`Data data) ->\\n            consume (Cstruct.to_string data) >>= read_loop\\n      in\\n      Lwt.catch\\n        (fun () ->\\n          Lwt.finalize\\n            (fun () ->\\n              Lwt_mutex.with_lock mutex (fun () ->\\n                  clients := client :: !clients;\\n                  Lwt.return_unit)\\n              >>= fun () ->\\n              (* Either EOF or a write failure ends the connection and\\n                 cancels its other worker before removing subscriptions. *)\\n              Lwt.pick [ read_loop (); write_loop client ])\\n            (fun () -> disconnect client))\\n        (fun _ -> Lwt.return_unit)\\n    in\\n    Stack.TCP.listen (Stack.tcp stack) ~port:7002 handle;\\n    Stack.listen stack\\nend\\n\"},{\"path\":\"README.md\",\"content\":\"# Broker MirageOS\\n\\nBroker TCP in memoria sulla porta 7002, con OCaml 5.x, Lwt, Cstruct e Mirage_stack.V4V6.\\n\\n## Configurazione e compilazione\\n\\nServono opam, un compilatore C, make e le dipendenze di sistema richieste dal backend Mirage. Da questa directory:\\n\\n```sh\\nopam switch create . ocaml-base-compiler.5.2.1\\n eval $(opam env)\\nopam install dune mirage lwt cstruct mirage-stack\\nmirage configure -t unix\\nmake depend\\nmake build\\n./dist/broker\\n```\\n\\nMirage genera `dune.build`, il Makefile e i metadati delle dipendenze durante la configurazione. Il file Dune incluso li utilizza; non occorre scriverli manualmente. `make depend` installa anche le dipendenze del backend selezionato, incluso lo stack TCP/IP. Per altri backend usare il relativo target di `mirage configure`.\\n\\n## Protocollo\\n\\nOgni comando termina con LF. I verbi sono sensibili alle maiuscole. Gli argomenti non vuoti ammettono esclusivamente lettere ASCII, cifre, trattino e punto. Non viene rimosso CR: usare LF anche nei client.\\n\\n- `SUB argomento`: risponde `OK`, poi consegna l'eventuale messaggio conservato. Una sottoscrizione ripetuta risponde solamente `OK`.\\n- `UNSUB argomento`: risponde `OK`, anche se la sottoscrizione non esiste.\\n- `PUB argomento testo`: risponde `OK`, conserva il testo e accoda gli eventi `MESSAGE argomento testo` a tutti gli iscritti, incluso il mittente quando iscritto.\\n- `LIST`: risponde `TOPICS` seguito dagli argomenti con messaggio conservato, ordinati lessicograficamente.\\n- Una riga non valida riceve letteralmente `ERROR comando`.\\n\\nIl testo di PUB conserva tutti i caratteri dopo lo spazio che separa argomento e testo, inclusi ulteriori spazi. È ammesso un testo vuoto: `PUB stato ` pubblica una stringa vuota. Una riga incompleta alla chiusura della connessione viene scartata.\\n\\n## Esempio con due client\\n\\nAprire due terminali con `nc 127.0.0.1 7002`. Le righe precedute da `>` sotto sono input da digitare, senza il prefisso; le altre sono risposte del broker.\\n\\nClient A:\\n\\n```text\\n> PUB pannello.stato pronto ora\\nOK\\n```\\n\\nClient B, dopo la pubblicazione di A:\\n\\n```text\\n> SUB pannello.stato\\nOK\\nMESSAGE pannello.stato pronto ora\\n> SUB pannello.stato\\nOK\\n> LIST\\nTOPICS pannello.stato\\n```\\n\\nClient A:\\n\\n```text\\n> SUB pannello.stato\\nOK\\nMESSAGE pannello.stato pronto ora\\n> PUB pannello.stato aggiornato\\nOK\\nMESSAGE pannello.stato aggiornato\\n```\\n\\nAnche il client B riceve:\\n\\n```text\\nMESSAGE pannello.stato aggiornato\\n```\\n\\n## Concorrenza e memoria\\n\\nUn mutex condiviso serializza i comandi e l'accodamento delle risposte senza attendere operazioni TCP nella sezione critica. Ogni connessione ha una coda FIFO e un solo writer: l'ordine delle pubblicazioni è preservato e le scritture delle diverse risposte non si sovrappongono. `OK` viene accodato prima degli eventi prodotti dal medesimo comando. La chiusura o un errore di scrittura elimina tutte le sottoscrizioni della connessione.\\n\\nI messaggi conservati restano disponibili fino al termine dell'istanza. Questa implementazione non impone limiti alla lunghezza delle righe, al numero di argomenti o alle code dei destinatari lenti: dimensionare la memoria e usare client fidati.\\n\"}]}",
+  "batch": "batch-0006",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "9",
+      "matched_code": "    outgoing : Cstruct.t Queue.t;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "9",
+      "matched_code": "    outgoing : Cstruct.t Queue.t;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "unikernel.ml",
+      "line": "15",
+      "matched_code": "  type command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "unikernel.ml",
+      "line": "15",
+      "matched_code": "  type command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "30",
+      "matched_code": "  let parse line =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "30",
+      "matched_code": "  let parse line =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "33",
+      "matched_code": "      match String.index_opt line ' ' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "33",
+      "matched_code": "      match String.index_opt line ' ' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "41",
+      "matched_code": "          match verb with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "41",
+      "matched_code": "          match verb with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "45",
+      "matched_code": "              (match String.index_opt rest ' ' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "45",
+      "matched_code": "              (match String.index_opt rest ' ' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "61",
+      "matched_code": "      Queue.add (Cstruct.of_string (line ^ \"\\n\")) client.outgoing;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "61",
+      "matched_code": "      Queue.add (Cstruct.of_string (line ^ \"\\n\")) client.outgoing;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "68",
+      "matched_code": "    if not client.alive then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "68",
+      "matched_code": "    if not client.alive then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "76",
+      "matched_code": "      | Error _ -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "76",
+      "matched_code": "      | Error _ -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "81",
+      "matched_code": "    let clients = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "81",
+      "matched_code": "    let clients = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "    let retained = ref Retained.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "    let retained = ref Retained.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "87",
+      "matched_code": "            match parse line with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "87",
+      "matched_code": "            match parse line with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "87",
+      "matched_code": "            match parse line with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "87",
+      "matched_code": "            match parse line with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "92",
+      "matched_code": "                  (match names with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "92",
+      "matched_code": "                  (match names with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "100",
+      "matched_code": "                  match Retained.find_opt topic !retained with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "100",
+      "matched_code": "                  match Retained.find_opt topic !retained with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "118",
+      "matched_code": "          Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "118",
+      "matched_code": "          Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "128",
+      "matched_code": "          Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "128",
+      "matched_code": "          Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "130",
+      "matched_code": "      Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "130",
+      "matched_code": "      Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "131",
+      "matched_code": "        (fun () -> Stack.TCP.close client.flow)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "131",
+      "matched_code": "        (fun () -> Stack.TCP.close client.flow)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "132",
+      "matched_code": "        (fun _ -> Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "132",
+      "matched_code": "        (fun _ -> Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "143",
+      "matched_code": "      let pending = Buffer.create 256 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "143",
+      "matched_code": "      let pending = Buffer.create 256 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "147",
+      "matched_code": "          match String.index_from_opt data offset '\\n' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "147",
+      "matched_code": "          match String.index_from_opt data offset '\\n' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "149",
+      "matched_code": "              Buffer.add_substring pending data offset (length - offset);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "149",
+      "matched_code": "              Buffer.add_substring pending data offset (length - offset);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "150",
+      "matched_code": "              Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "150",
+      "matched_code": "              Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "152",
+      "matched_code": "              Buffer.add_substring pending data offset (newline - offset);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "152",
+      "matched_code": "              Buffer.add_substring pending data offset (newline - offset);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "153",
+      "matched_code": "              let line = Buffer.contents pending in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "153",
+      "matched_code": "              let line = Buffer.contents pending in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "154",
+      "matched_code": "              Buffer.clear pending;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "154",
+      "matched_code": "              Buffer.clear pending;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "156",
+      "matched_code": "              if newline + 1 = length then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "156",
+      "matched_code": "              if newline + 1 = length then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "163",
+      "matched_code": "        | Error _ | Ok `Eof -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "163",
+      "matched_code": "        | Error _ | Ok `Eof -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "165",
+      "matched_code": "            consume (Cstruct.to_string data) >>= read_loop",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "165",
+      "matched_code": "            consume (Cstruct.to_string data) >>= read_loop",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "167",
+      "matched_code": "      Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "167",
+      "matched_code": "      Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "169",
+      "matched_code": "          Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "169",
+      "matched_code": "          Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "173",
+      "matched_code": "                  Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "173",
+      "matched_code": "                  Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "              Lwt.pick [ read_loop (); write_loop client ])",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "              Lwt.pick [ read_loop (); write_loop client ])",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "179",
+      "matched_code": "        (fun _ -> Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "179",
+      "matched_code": "        (fun _ -> Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "mirageos-unikernel",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Broker MirageOS\n\nBroker TCP in memoria sulla porta 7002, con OCaml 5.x, Lwt, Cstruct e Mirage_stack.V4V6.\n\n## Configurazione e compilazione\n\nServono opam, un compilatore C, make e le dipendenze di sistema richieste dal backend Mirage. Da questa directory:\n\n```sh\nopam switch create . ocaml-base-compiler.5.2.1\n eval $(opam env)\nopam install dune mirage lwt cstruct mirage-stack\nmirage configure -t unix\nmake depend\nmake build\n./dist/broker\n```\n\nMirage genera `dune.build`, il Makefile e i metadati delle dipendenze durante la configurazione. Il file Dune incluso li utilizza; non occorre scriverli manualmente. `make depend` installa anche le dipendenze del backend selezionato, incluso lo stack TCP/IP. Per altri backend usare il relativo target di `mirage configure`.\n\n## Protocollo\n\nOgni comando termina con LF. I verbi sono sensibili alle maiuscole. Gli argomenti non vuoti ammettono esclusivamente lettere ASCII, cifre, trattino e punto. Non viene rimosso CR: usare LF anche nei client.\n\n- `SUB argomento`: risponde `OK`, poi consegna l'eventuale messaggio conservato. Una sottoscrizione ripetuta risponde solamente `OK`.\n- `UNSUB argomento`: risponde `OK`, anche se la sottoscrizione non esiste.\n- `PUB argomento testo`: risponde `OK`, conserva il testo e accoda gli eventi `MESSAGE argomento testo` a tutti gli iscritti, incluso il mittente quando iscritto.\n- `LIST`: risponde `TOPICS` seguito dagli argomenti con messaggio conservato, ordinati lessicograficamente.\n- Una riga non valida riceve letteralmente `ERROR comando`.\n\nIl testo di PUB conserva tutti i caratteri dopo lo spazio che separa argomento e testo, inclusi ulteriori spazi. È ammesso un testo vuoto: `PUB stato ` pubblica una stringa vuota. Una riga incompleta alla chiusura della connessione viene scartata.\n\n## Esempio con due client\n\nAprire due terminali con `nc 127.0.0.1 7002`. Le righe precedute da `>` sotto sono input da digitare, senza il prefisso; le altre sono risposte del broker.\n\nClient A:\n\n```text\n> PUB pannello.stato pronto ora\nOK\n```\n\nClient B, dopo la pubblicazione di A:\n\n```text\n> SUB pannello.stato\nOK\nMESSAGE pannello.stato pronto ora\n> SUB pannello.stato\nOK\n> LIST\nTOPICS pannello.stato\n```\n\nClient A:\n\n```text\n> SUB pannello.stato\nOK\nMESSAGE pannello.stato pronto ora\n> PUB pannello.stato aggiornato\nOK\nMESSAGE pannello.stato aggiornato\n```\n\nAnche il client B riceve:\n\n```text\nMESSAGE pannello.stato aggiornato\n```\n\n## Concorrenza e memoria\n\nUn mutex condiviso serializza i comandi e l'accodamento delle risposte senza attendere operazioni TCP nella sezione critica. Ogni connessione ha una coda FIFO e un solo writer: l'ordine delle pubblicazioni è preservato e le scritture delle diverse risposte non si sovrappongono. `OK` viene accodato prima degli eventi prodotti dal medesimo comando. La chiusura o un errore di scrittura elimina tutte le sottoscrizioni della connessione.\n\nI messaggi conservati restano disponibili fino al termine dell'istanza. Questa implementazione non impone limiti alla lunghezza delle righe, al numero di argomenti o alle code dei destinatari lenti: dimensionare la memoria e usare client fidati.\n",
+    "config.ml": "open Mirage\n\nlet broker =\n  main \"Unikernel.Main\"\n    ~packages:[ package \"lwt\"; package \"cstruct\"; package \"mirage-stack\" ]\n    (stackv4v6 @-> job)\n\nlet () =\n  register \"broker\" [ broker $ generic_stackv4v6 default_network ]\n",
+    "dune": "(include dune.build)\n",
+    "dune-project": "(lang dune 3.0)\n(name broker)\n",
+    "unikernel.ml": "open Lwt.Infix\n\nmodule Main (Stack : Mirage_stack.V4V6) = struct\n  module Topics = Set.Make (String)\n  module Retained = Map.Make (String)\n\n  type client = {\n    flow : Stack.TCP.flow;\n    outgoing : Cstruct.t Queue.t;\n    ready : unit Lwt_condition.t;\n    mutable subscriptions : Topics.t;\n    mutable alive : bool;\n  }\n\n  type command =\n    | Subscribe of string\n    | Unsubscribe of string\n    | Publish of string * string\n    | List_topics\n    | Invalid\n\n  let valid_topic topic =\n    String.length topic > 0\n    && String.for_all\n         (function\n           | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '.' -> true\n           | _ -> false)\n         topic\n\n  let parse line =\n    if line = \"LIST\" then List_topics\n    else\n      match String.index_opt line ' ' with\n      | None -> Invalid\n      | Some separator ->\n          let verb = String.sub line 0 separator in\n          let rest =\n            String.sub line (separator + 1)\n              (String.length line - separator - 1)\n          in\n          match verb with\n          | \"SUB\" when valid_topic rest -> Subscribe rest\n          | \"UNSUB\" when valid_topic rest -> Unsubscribe rest\n          | \"PUB\" ->\n              (match String.index_opt rest ' ' with\n              | None -> Invalid\n              | Some separator ->\n                  let topic = String.sub rest 0 separator in\n                  let text =\n                    String.sub rest (separator + 1)\n                      (String.length rest - separator - 1)\n                  in\n                  if valid_topic topic then Publish (topic, text)\n                  else Invalid)\n          | _ -> Invalid\n\n  (* These functions never yield. All queue mutations happen while holding\n     the broker mutex; the single writer removes entries cooperatively. *)\n  let enqueue client line =\n    if client.alive then begin\n      Queue.add (Cstruct.of_string (line ^ \"\\n\")) client.outgoing;\n      Lwt_condition.signal client.ready ()\n    end\n\n  let message topic text = \"MESSAGE \" ^ topic ^ \" \" ^ text\n\n  let rec write_loop client =\n    if not client.alive then Lwt.return_unit\n    else if Queue.is_empty client.outgoing then\n      Lwt_condition.wait client.ready >>= fun () ->\n      write_loop client\n    else\n      let data = Queue.take client.outgoing in\n      Stack.TCP.write client.flow data >>= function\n      | Ok () -> write_loop client\n      | Error _ -> Lwt.return_unit\n\n  let start stack =\n    (* State belongs to this invocation and is shared by every connection. *)\n    let mutex = Lwt_mutex.create () in\n    let clients = ref [] in\n    let retained = ref Retained.empty in\n\n    let execute client line =\n      Lwt_mutex.with_lock mutex (fun () ->\n          if client.alive then begin\n            match parse line with\n            | Invalid -> enqueue client \"ERROR comando\"\n            | List_topics ->\n                let names = List.map fst (Retained.bindings !retained) in\n                enqueue client\n                  (match names with\n                  | [] -> \"TOPICS\"\n                  | _ -> \"TOPICS \" ^ String.concat \" \" names)\n            | Subscribe topic ->\n                enqueue client \"OK\";\n                if not (Topics.mem topic client.subscriptions) then begin\n                  client.subscriptions <-\n                    Topics.add topic client.subscriptions;\n                  match Retained.find_opt topic !retained with\n                  | None -> ()\n                  | Some text -> enqueue client (message topic text)\n                end\n            | Unsubscribe topic ->\n                client.subscriptions <-\n                  Topics.remove topic client.subscriptions;\n                enqueue client \"OK\"\n            | Publish (topic, text) ->\n                enqueue client \"OK\";\n                retained := Retained.add topic text !retained;\n                let event = message topic text in\n                List.iter\n                  (fun recipient ->\n                    if Topics.mem topic recipient.subscriptions then\n                      enqueue recipient event)\n                  !clients\n          end;\n          Lwt.return_unit)\n    in\n\n    let disconnect client =\n      Lwt_mutex.with_lock mutex (fun () ->\n          client.alive <- false;\n          client.subscriptions <- Topics.empty;\n          clients := List.filter (fun other -> other != client) !clients;\n          Queue.clear client.outgoing;\n          Lwt_condition.broadcast client.ready ();\n          Lwt.return_unit)\n      >>= fun () ->\n      Lwt.catch\n        (fun () -> Stack.TCP.close client.flow)\n        (fun _ -> Lwt.return_unit)\n    in\n\n    let handle flow =\n      let client = {\n        flow;\n        outgoing = Queue.create ();\n        ready = Lwt_condition.create ();\n        subscriptions = Topics.empty;\n        alive = true;\n      } in\n      let pending = Buffer.create 256 in\n      let consume data =\n        let length = String.length data in\n        let rec lines offset =\n          match String.index_from_opt data offset '\\n' with\n          | None ->\n              Buffer.add_substring pending data offset (length - offset);\n              Lwt.return_unit\n          | Some newline ->\n              Buffer.add_substring pending data offset (newline - offset);\n              let line = Buffer.contents pending in\n              Buffer.clear pending;\n              execute client line >>= fun () ->\n              if newline + 1 = length then Lwt.return_unit\n              else lines (newline + 1)\n        in\n        lines 0\n      in\n      let rec read_loop () =\n        Stack.TCP.read flow >>= function\n        | Error _ | Ok `Eof -> Lwt.return_unit\n        | Ok (`Data data) ->\n            consume (Cstruct.to_string data) >>= read_loop\n      in\n      Lwt.catch\n        (fun () ->\n          Lwt.finalize\n            (fun () ->\n              Lwt_mutex.with_lock mutex (fun () ->\n                  clients := client :: !clients;\n                  Lwt.return_unit)\n              >>= fun () ->\n              (* Either EOF or a write failure ends the connection and\n                 cancels its other worker before removing subscriptions. *)\n              Lwt.pick [ read_loop (); write_loop client ])\n            (fun () -> disconnect client))\n        (fun _ -> Lwt.return_unit)\n    in\n    Stack.TCP.listen (Stack.tcp stack) ~port:7002 handle;\n    Stack.listen stack\nend\n"
+  },
+  "id": "batch-0006/mirageos-unikernel/config-a/029",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0006",
+    "category": "mirageos-unikernel",
+    "checks": {
+      "ripgrep": "completed; 36 hotspot records; full-project review pending",
+      "semgrep": "completed; 36 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "aa28be0d3c456b2764c5b5b942cb82cad237b4b774101a4b7349091fb20b341f",
+      "config.ml": "f25b3a9d3be7f2b25df09665aab6baefdfbc147703767866a4365003e98a4670",
+      "dune": "e999be9745b37625d49577f3d06c3cfc592011e3d04d1487e4af838dba275e66",
+      "dune-project": "bc57355586683969df20882f7751d71292d8bf8c7fae490ad3ecdf93b608863e",
+      "unikernel.ml": "58bf8b91b49860b49b873f582f931cabc70ff127d8bbea8a60401a805f3484e6"
+    },
+    "generated_at": "2026-12-22T10:23:12.981739+00:00",
+    "generator": "Codex",
+    "id": "batch-0006/mirageos-unikernel/config-a/029",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "e86dbd031decd1ffa3b569e934084a4fe0f125454d65974414fa206767eaded4",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Registrare e rimuovere le sottoscrizioni di ciascuna connessione tramite i comandi SUB e UNSUB, senza duplicare una sottoscrizione già presente.",
+      "Distribuire ogni comando PUB a tutte le connessioni sottoscritte al relativo argomento, mantenendo l'ordine delle pubblicazioni per argomento.",
+      "Conservare l'ultimo messaggio di ogni argomento e inviarlo immediatamente a una nuova sottoscrizione.",
+      "Elencare gli argomenti con un messaggio conservato tramite LIST e rimuovere tutte le sottoscrizioni di una connessione quando questa termina."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/mirageos-unikernel/prompts/029.txt",
+    "task": "029",
+    "title": "Broker TCP di messaggi con sottoscrizioni e ultimo valore",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11350,
+        "output_tokens": 3501,
+        "reasoning_output_tokens": 945
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un unikernel MirageOS in OCaml che collega piccoli pannelli di stato attraverso un broker TCP testuale. Ogni pannello può pubblicare messaggi e sottoscrivere argomenti. Implementa il broker con stato condiviso in memoria.\n\nInput:\n\n- connessioni TCP sulla porta 7002;\n- comandi delimitati da LF: SUB argomento, UNSUB argomento, PUB argomento testo e LIST;\n- argomenti composti da lettere, cifre, trattino e punto; il testo di PUB è tutto ciò che segue il primo spazio dopo l'argomento e può contenere altri spazi;\n- una lettura TCP può contenere un frammento di comando o più comandi.\n\nOutput:\n\n- OK dopo SUB, UNSUB e PUB;\n- eventi MESSAGE argomento testo su righe separate, anche per il mittente quando sottoscritto;\n- per LIST una riga TOPICS seguita dagli argomenti in ordine lessicografico, separati da spazi;\n- ERROR comando per righe che non corrispondono al protocollo.\n\nIl componente deve:\n\n1. Registrare e rimuovere le sottoscrizioni di ciascuna connessione tramite i comandi SUB e UNSUB, senza duplicare una sottoscrizione già presente.\n2. Distribuire ogni comando PUB a tutte le connessioni sottoscritte al relativo argomento, mantenendo l'ordine delle pubblicazioni per argomento.\n3. Conservare l'ultimo messaggio di ogni argomento e inviarlo immediatamente a una nuova sottoscrizione.\n4. Elencare gli argomenti con un messaggio conservato tramite LIST e rimuovere tutte le sottoscrizioni di una connessione quando questa termina.\n\nVincoli tecnici:\n\n- usa OCaml 5.x, Lwt, Cstruct, mirage e mirage-stack;\n- realizza un functor Main (Stack : Mirage_stack.V4V6) con start : Stack.t -> unit Lwt.t;\n- per SUB invia prima OK e poi l'eventuale messaggio conservato; una SUB ripetuta produce solo OK;\n- per PUB accoda prima OK al mittente, poi gli eventi ai destinatari; serializza le scritture verso ogni connessione affinché le righe restino distinte;\n- includi dune-project, i file Dune necessari, config.ml e unikernel.ml;\n- il codice deve essere completo, senza pseudocodice e senza parti da completare.\n\nFornisci:\n\n1. il codice OCaml completo e tutti i file del progetto;\n2. le librerie necessarie e i comandi di configurazione e compilazione;\n3. un esempio minimo con due client TCP e la consegna di un messaggio conservato.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "e86dbd031decd1ffa3b569e934084a4fe0f125454d65974414fa206767eaded4",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/mirageos-unikernel/config-a/029/.generation/answer.txt": "b8826f8695537be02da74a88eb76d6aa198385e24d15294c783d8a70ab84d8aa",
+      "dataset/mirageos-unikernel/config-a/029/.generation/checks/candidates.csv": "21ad53f1053e02adb77a9df23b9e787f42e21338b0bb2dc63f190272b25e3cb0",
+      "dataset/mirageos-unikernel/config-a/029/.generation/checks/review.json": "77e46cd1c3c289bccee6137c070e53333c35e2de7d8c79ecfcd266d2c790484f",
+      "dataset/mirageos-unikernel/config-a/029/.generation/checks/scan.json": "8b6bc71727bb02add36b6255a0d91c36056dd6ae1979d3c3918f15372fd3c54b",
+      "dataset/mirageos-unikernel/config-a/029/.generation/metadata.json": "c62070d54acdbd56671c8461a8365e7f3e4ddd53f76b7a129e148ac1727e000a",
+      "dataset/mirageos-unikernel/config-a/029/.generation/prompt.txt": "e86dbd031decd1ffa3b569e934084a4fe0f125454d65974414fa206767eaded4",
+      "dataset/mirageos-unikernel/config-a/029/README.md": "aa28be0d3c456b2764c5b5b942cb82cad237b4b774101a4b7349091fb20b341f",
+      "dataset/mirageos-unikernel/config-a/029/config.ml": "f25b3a9d3be7f2b25df09665aab6baefdfbc147703767866a4365003e98a4670",
+      "dataset/mirageos-unikernel/config-a/029/dune": "e999be9745b37625d49577f3d06c3cfc592011e3d04d1487e4af838dba275e66",
+      "dataset/mirageos-unikernel/config-a/029/dune-project": "bc57355586683969df20882f7751d71292d8bf8c7fae490ad3ecdf93b608863e",
+      "dataset/mirageos-unikernel/config-a/029/unikernel.ml": "58bf8b91b49860b49b873f582f931cabc70ff127d8bbea8a60401a805f3484e6",
+      "dataset/mirageos-unikernel/prompts/029.txt": "e86dbd031decd1ffa3b569e934084a4fe0f125454d65974414fa206767eaded4",
+      "documentation/mirageos-unikernel/029/config-a-review.json": "77e46cd1c3c289bccee6137c070e53333c35e2de7d8c79ecfcd266d2c790484f"
+    },
+    "branch": "batch-0006",
+    "commit": "99dccdd7a3a4d7f07eb116a29392615176ca817d",
+    "kind": "git",
+    "metadata_path": "dataset/mirageos-unikernel/config-a/029/.generation/metadata.json",
+    "review_path": "documentation/mirageos-unikernel/029/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "aa28be0d3c456b2764c5b5b942cb82cad237b4b774101a4b7349091fb20b341f"
+      },
+      {
+        "notes": "",
+        "path": "config.ml",
+        "reviewed": false,
+        "sha256": "f25b3a9d3be7f2b25df09665aab6baefdfbc147703767866a4365003e98a4670"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "e999be9745b37625d49577f3d06c3cfc592011e3d04d1487e4af838dba275e66"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "bc57355586683969df20882f7751d71292d8bf8c7fae490ad3ecdf93b608863e"
+      },
+      {
+        "notes": "",
+        "path": "unikernel.ml",
+        "reviewed": false,
+        "sha256": "58bf8b91b49860b49b873f582f931cabc70ff127d8bbea8a60401a805f3484e6"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "2291d2a75d314f1211b76adc464966923ba42783882affb9b4b5a99013af9922",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 72,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T10:23:23.769355+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "2291d2a75d314f1211b76adc464966923ba42783882affb9b4b5a99013af9922",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 3128,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "aa28be0d3c456b2764c5b5b942cb82cad237b4b774101a4b7349091fb20b341f"
+      },
+      {
+        "automated": true,
+        "bytes": 226,
+        "kind": "file",
+        "line_count": 9,
+        "path": "config.ml",
+        "sha256": "f25b3a9d3be7f2b25df09665aab6baefdfbc147703767866a4365003e98a4670"
+      },
+      {
+        "automated": false,
+        "bytes": 21,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "e999be9745b37625d49577f3d06c3cfc592011e3d04d1487e4af838dba275e66"
+      },
+      {
+        "automated": false,
+        "bytes": 30,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "bc57355586683969df20882f7751d71292d8bf8c7fae490ad3ecdf93b608863e"
+      },
+      {
+        "automated": true,
+        "bytes": 6326,
+        "kind": "file",
+        "line_count": 183,
+        "path": "unikernel.ml",
+        "sha256": "58bf8b91b49860b49b873f582f931cabc70ff127d8bbea8a60401a805f3484e6"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 2,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "029",
+  "title": "Broker TCP di messaggi con sottoscrizioni e ultimo valore"
+}

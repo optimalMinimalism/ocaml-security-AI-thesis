@@ -1,0 +1,1559 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.11)\\n(name playlist_demo)\\n\"},{\"path\":\"playlist_demo.opam\",\"content\":\"opam-version: \\\"2.0\\\"\\nsynopsis: \\\"Simulatore asincrono di una playlist\\\"\\nmaintainer: \\\"example@example.com\\\"\\nauthors: \\\"Example\\\"\\nlicense: \\\"MIT\\\"\\nbuild: [[\\\"dune\\\" \\\"build\\\" \\\"-p\\\" name \\\"-j\\\" jobs]]\\ndepends: [\\n  \\\"ocaml\\\" {>= \\\"5.0\\\"}\\n  \\\"dune\\\" {>= \\\"3.11\\\"}\\n  \\\"lwt\\\" {>= \\\"5.7\\\"}\\n  \\\"mtime\\\" {>= \\\"2.0\\\"}\\n]\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name playlist)\\n (wrapped false)\\n (modules playlist)\\n (libraries lwt.unix mtime.clock.os))\\n\\n(executable\\n (name main)\\n (modules main)\\n (libraries playlist lwt.unix))\\n\"},{\"path\":\"playlist.mli\",\"content\":\"(** Simulatore da usare esclusivamente sul medesimo ciclo eventi Lwt.\\n    I comandi sono sincroni; i completamenti sono gestiti da timer Lwt.\\n    [on_event] deve essere sincrona, non sollevare eccezioni e non\\n    invocare comandi o [snapshot] sul lettore. *)\\n\\ntype track = {\\n  id : string;\\n  title : string;\\n  duration : float;\\n}\\n(** Identificatori univoci; durata finita e strettamente positiva,\\n    espressa in secondi. *)\\n\\ntype mode = Playing | Paused\\n\\ntype event =\\n  | Started of track\\n  | Finished of track\\n  | Skipped of track\\n  | Empty\\n\\ntype snapshot = {\\n  mode : mode;\\n  current : track option;\\n  remaining : float;\\n  queued : track list;\\n}\\n(** [remaining] vale zero quando [current = None].\\n    [queued] segue l'ordine di inserimento ed esclude il brano corrente. *)\\n\\ntype t\\n\\nval create : on_event:(event -> unit) -> t\\n(** Nasce in modalità [Playing], vuoto, senza emettere eventi. *)\\n\\nval enqueue : t -> track -> unit\\n(** Accoda e seleziona automaticamente un brano se necessario.\\n    Solleva [Invalid_argument] per durate non finite o non positive.\\n    Il chiamante garantisce l'univocità degli identificatori. *)\\n\\nval pause : t -> unit\\nval resume : t -> unit\\nval skip : t -> unit\\n(** Salta anche in pausa. A lettore vuoto non produce eventi. *)\\n\\nval snapshot : t -> snapshot\\n(** Aggiorna il tempo residuo usando l'orologio monotono.\\n    Come gli altri comandi, può notificare un completamento già maturato\\n    prima che il relativo timer sia stato eseguito dal ciclo eventi. *)\\n\"},{\"path\":\"playlist.ml\",\"content\":\"open Lwt.Infix\\n\\ntype track = {\\n  id : string;\\n  title : string;\\n  duration : float;\\n}\\n\\ntype mode = Playing | Paused\\n\\ntype event =\\n  | Started of track\\n  | Finished of track\\n  | Skipped of track\\n  | Empty\\n\\ntype snapshot = {\\n  mode : mode;\\n  current : track option;\\n  remaining : float;\\n  queued : track list;\\n}\\n\\ntype active = {\\n  track : track;\\n  mutable remaining : float;\\n  mutable since : Mtime.t option;\\n  mutable started : bool;\\n}\\n\\ntype t = {\\n  mutable mode : mode;\\n  mutable active : active option;\\n  queue : track Queue.t;\\n  on_event : event -> unit;\\n  mutable timer : unit Lwt.t option;\\n  mutable generation : int;\\n}\\n\\nlet create ~on_event = {\\n  mode = Playing;\\n  active = None;\\n  queue = Queue.create ();\\n  on_event;\\n  timer = None;\\n  generation = 0;\\n}\\n\\nlet cancel_timer t =\\n  t.generation <- t.generation + 1;\\n  let previous = t.timer in\\n  t.timer <- None;\\n  Option.iter Lwt.cancel previous\\n\\nlet charge a =\\n  match a.since with\\n  | None -> ()\\n  | Some since ->\\n      let now = Mtime_clock.now () in\\n      let elapsed = Mtime.Span.to_float_ns (Mtime.span since now) /. 1e9 in\\n      a.remaining <- max 0. (a.remaining -. elapsed);\\n      a.since <- Some now\\n\\n(* Il token protegge anche da un timer già risvegliato quando un comando\\n   sostituisce il brano. Si cancella soltanto la promessa del sonno. *)\\nlet rec schedule t =\\n  cancel_timer t;\\n  match t.mode, t.active with\\n  | Playing, Some a ->\\n      let generation = t.generation in\\n      (* Un limite al singolo sonno permette anche durate molto grandi.\\n         Ogni risveglio ricontrolla il tempo monotono effettivo. *)\\n      let sleeper = Lwt_unix.sleep (min a.remaining 3600.) in\\n      t.timer <- Some sleeper;\\n      Lwt.async (fun () ->\\n        Lwt.catch\\n          (fun () ->\\n            sleeper >|= fun () ->\\n            if generation = t.generation then begin\\n              t.timer <- None;\\n              advance t;\\n              schedule t\\n            end)\\n          (function\\n            | Lwt.Canceled -> Lwt.return_unit\\n            | exn -> Lwt.fail exn))\\n  | _ -> ()\\n\\nand activate t =\\n  match t.mode, t.active with\\n  | Playing, Some a ->\\n      a.since <- Some (Mtime_clock.now ());\\n      if not a.started then begin\\n        a.started <- true;\\n        t.on_event (Started a.track)\\n      end;\\n      schedule t\\n  | _ -> ()\\n\\nand select_next t =\\n  if Queue.is_empty t.queue then begin\\n    t.active <- None;\\n    t.on_event Empty\\n  end else begin\\n    let track = Queue.take t.queue in\\n    t.active <- Some {\\n      track;\\n      remaining = track.duration;\\n      since = None;\\n      started = false;\\n    };\\n    activate t\\n  end\\n\\nand advance t =\\n  match t.active with\\n  | None -> ()\\n  | Some a ->\\n      charge a;\\n      if a.remaining <= 0. then begin\\n        cancel_timer t;\\n        t.active <- None;\\n        t.on_event (Finished a.track);\\n        select_next t\\n      end\\n\\nlet enqueue t (track : track) =\\n  if not (Float.is_finite track.duration) || track.duration <= 0. then\\n    invalid_arg \\\"Playlist.enqueue: duration must be finite and positive\\\";\\n  advance t;\\n  Queue.add track t.queue;\\n  match t.active with\\n  | Some _ -> ()\\n  | None -> select_next t\\n\\nlet pause t =\\n  advance t;\\n  match t.mode with\\n  | Paused -> ()\\n  | Playing ->\\n      (* Include anche il tempo trascorso durante eventuali callback. *)\\n      Option.iter charge t.active;\\n      t.mode <- Paused;\\n      cancel_timer t;\\n      Option.iter (fun a -> a.since <- None) t.active;\\n      advance t\\n\\nlet resume t =\\n  advance t;\\n  match t.mode with\\n  | Playing -> ()\\n  | Paused ->\\n      t.mode <- Playing;\\n      activate t\\n\\nlet skip t =\\n  advance t;\\n  match t.active with\\n  | None -> ()\\n  | Some a ->\\n      cancel_timer t;\\n      t.active <- None;\\n      t.on_event (Skipped a.track);\\n      select_next t\\n\\nlet snapshot t =\\n  advance t;\\n  let current, remaining =\\n    match t.active with\\n    | None -> None, 0.\\n    | Some a -> Some a.track, a.remaining\\n  in\\n  {\\n    mode = t.mode;\\n    current;\\n    remaining;\\n    queued = List.of_seq (Queue.to_seq t.queue);\\n  }\\n\"},{\"path\":\"main.ml\",\"content\":\"open Lwt.Infix\\n\\nlet on_event = function\\n  | Playlist.Started track -> Printf.printf \\\"Started: %s\\\\n%!\\\" track.title\\n  | Playlist.Finished track -> Printf.printf \\\"Finished: %s\\\\n%!\\\" track.title\\n  | Playlist.Skipped track -> Printf.printf \\\"Skipped: %s\\\\n%!\\\" track.title\\n  | Playlist.Empty -> Printf.printf \\\"Empty\\\\n%!\\\"\\n\\nlet show player =\\n  let state = Playlist.snapshot player in\\n  let mode = match state.mode with Playing -> \\\"Playing\\\" | Paused -> \\\"Paused\\\" in\\n  let title = match state.current with None -> \\\"-\\\" | Some t -> t.title in\\n  Printf.printf \\\"%s | %s | residuo %.2fs | in attesa %d\\\\n%!\\\"\\n    mode title state.remaining (List.length state.queued)\\n\\nlet demo () =\\n  let player = Playlist.create ~on_event in\\n  Playlist.enqueue player { id = \\\"1\\\"; title = \\\"Primo\\\"; duration = 1.0 };\\n  Playlist.enqueue player { id = \\\"2\\\"; title = \\\"Secondo\\\"; duration = 2.0 };\\n  Lwt_unix.sleep 0.25 >>= fun () ->\\n  Playlist.pause player;\\n  show player;\\n  Lwt_unix.sleep 0.5 >>= fun () ->\\n  show player;\\n  Playlist.resume player;\\n  Lwt_unix.sleep 1.0 >>= fun () ->\\n  (* Il primo è terminato; il secondo è stato avviato automaticamente. *)\\n  show player;\\n  Playlist.skip player;\\n  show player;\\n  Lwt.return_unit\\n\\nlet () = Lwt_main.run (demo ())\\n\"},{\"path\":\"README.md\",\"content\":\"# Playlist asincrona\\n\\nRichiede OCaml 5.x, dune, lwt.unix e mtime.clock.os. I pacchetti opam corrispondenti sono `dune`, `lwt` e `mtime`.\\n\\nDa una shell con uno switch OCaml 5.x attivo:\\n\\n```sh\\nopam install . --deps-only\\nopam exec -- dune exec ./main.exe\\n```\\n\\nL'esempio accoda due brani, mette in pausa il primo conservandone il residuo, riprende la riproduzione, lascia completare il primo e salta il secondo.\\n\\nTutte le chiamate devono avvenire sullo stesso ciclo eventi Lwt, senza accessi concorrenti da altri domini. La callback è sincrona, non solleva eccezioni e non rientra nel lettore. Gli identificatori dei brani devono essere univoci e le durate finite e positive.\\n\\nIn pausa il prossimo brano viene selezionato, ma Started viene notificato soltanto alla ripresa; ogni brano riceve Started al massimo una volta. Empty viene notificato soltanto quando il completamento o il salto dell'ultimo brano rende vuota la playlist.\\n\\nI timer sono cancellati quando si sospende o si sostituisce il brano. Il residuo viene calcolato con Mtime; i risvegli Lwt servono soltanto a richiamare il lettore. Se il ciclo eventi è occupato, il completamento viene notificato al primo aggiornamento utile e il successivo brano comincia in quel momento. Le callback devono quindi essere brevi per mantenere tempestive le notifiche.\\n\"}]}",
+  "batch": "batch-0005",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "4",
+      "matched_code": "  | Playlist.Started track -> Printf.printf \"Started: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "4",
+      "matched_code": "  | Playlist.Started track -> Printf.printf \"Started: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "4",
+      "matched_code": "  | Playlist.Started track -> Printf.printf \"Started: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "4",
+      "matched_code": "  | Playlist.Started track -> Printf.printf \"Started: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "4",
+      "matched_code": "  | Playlist.Started track -> Printf.printf \"Started: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "4",
+      "matched_code": "  | Playlist.Started track -> Printf.printf \"Started: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "4",
+      "matched_code": "  | Playlist.Started track -> Printf.printf \"Started: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "4",
+      "matched_code": "  | Playlist.Started track -> Printf.printf \"Started: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "4",
+      "matched_code": "  | Playlist.Started track -> Printf.printf \"Started: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  | Playlist.Finished track -> Printf.printf \"Finished: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  | Playlist.Finished track -> Printf.printf \"Finished: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  | Playlist.Finished track -> Printf.printf \"Finished: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  | Playlist.Finished track -> Printf.printf \"Finished: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  | Playlist.Finished track -> Printf.printf \"Finished: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  | Playlist.Finished track -> Printf.printf \"Finished: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  | Playlist.Finished track -> Printf.printf \"Finished: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  | Playlist.Finished track -> Printf.printf \"Finished: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "5",
+      "matched_code": "  | Playlist.Finished track -> Printf.printf \"Finished: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  | Playlist.Skipped track -> Printf.printf \"Skipped: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  | Playlist.Skipped track -> Printf.printf \"Skipped: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  | Playlist.Skipped track -> Printf.printf \"Skipped: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  | Playlist.Skipped track -> Printf.printf \"Skipped: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  | Playlist.Skipped track -> Printf.printf \"Skipped: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  | Playlist.Skipped track -> Printf.printf \"Skipped: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  | Playlist.Skipped track -> Printf.printf \"Skipped: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  | Playlist.Skipped track -> Printf.printf \"Skipped: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  | Playlist.Skipped track -> Printf.printf \"Skipped: %s\\n%!\" track.title",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "7",
+      "matched_code": "  | Playlist.Empty -> Printf.printf \"Empty\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "7",
+      "matched_code": "  | Playlist.Empty -> Printf.printf \"Empty\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "7",
+      "matched_code": "  | Playlist.Empty -> Printf.printf \"Empty\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "7",
+      "matched_code": "  | Playlist.Empty -> Printf.printf \"Empty\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "7",
+      "matched_code": "  | Playlist.Empty -> Printf.printf \"Empty\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "7",
+      "matched_code": "  | Playlist.Empty -> Printf.printf \"Empty\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "7",
+      "matched_code": "  | Playlist.Empty -> Printf.printf \"Empty\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "7",
+      "matched_code": "  | Playlist.Empty -> Printf.printf \"Empty\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "7",
+      "matched_code": "  | Playlist.Empty -> Printf.printf \"Empty\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "  let mode = match state.mode with Playing -> \"Playing\" | Paused -> \"Paused\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "  let mode = match state.mode with Playing -> \"Playing\" | Paused -> \"Paused\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "  let title = match state.current with None -> \"-\" | Some t -> t.title in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "  let title = match state.current with None -> \"-\" | Some t -> t.title in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Printf.printf \"%s | %s | residuo %.2fs | in attesa %d\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Printf.printf \"%s | %s | residuo %.2fs | in attesa %d\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Printf.printf \"%s | %s | residuo %.2fs | in attesa %d\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Printf.printf \"%s | %s | residuo %.2fs | in attesa %d\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Printf.printf \"%s | %s | residuo %.2fs | in attesa %d\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Printf.printf \"%s | %s | residuo %.2fs | in attesa %d\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Printf.printf \"%s | %s | residuo %.2fs | in attesa %d\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Printf.printf \"%s | %s | residuo %.2fs | in attesa %d\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Printf.printf \"%s | %s | residuo %.2fs | in attesa %d\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "  Lwt_unix.sleep 0.25 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "  Lwt_unix.sleep 0.25 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "23",
+      "matched_code": "  Lwt_unix.sleep 0.5 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "23",
+      "matched_code": "  Lwt_unix.sleep 0.5 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "26",
+      "matched_code": "  Lwt_unix.sleep 1.0 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "26",
+      "matched_code": "  Lwt_unix.sleep 1.0 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "31",
+      "matched_code": "  Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "31",
+      "matched_code": "  Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "36",
+      "matched_code": "  mutable timer : unit Lwt.t option;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "36",
+      "matched_code": "  mutable timer : unit Lwt.t option;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "53",
+      "matched_code": "  Option.iter Lwt.cancel previous",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "53",
+      "matched_code": "  Option.iter Lwt.cancel previous",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "56",
+      "matched_code": "  match a.since with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "56",
+      "matched_code": "  match a.since with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "68",
+      "matched_code": "  match t.mode, t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "68",
+      "matched_code": "  match t.mode, t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "playlist.ml",
+      "line": "73",
+      "matched_code": "      let sleeper = Lwt_unix.sleep (min a.remaining 3600.) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "playlist.ml",
+      "line": "73",
+      "matched_code": "      let sleeper = Lwt_unix.sleep (min a.remaining 3600.) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "75",
+      "matched_code": "      Lwt.async (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "75",
+      "matched_code": "      Lwt.async (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "76",
+      "matched_code": "        Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "76",
+      "matched_code": "        Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "85",
+      "matched_code": "            | Lwt.Canceled -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "85",
+      "matched_code": "            | Lwt.Canceled -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "85",
+      "matched_code": "            | Lwt.Canceled -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "86",
+      "matched_code": "            | exn -> Lwt.fail exn))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "playlist.ml",
+      "line": "86",
+      "matched_code": "            | exn -> Lwt.fail exn))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "90",
+      "matched_code": "  match t.mode, t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "90",
+      "matched_code": "  match t.mode, t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "116",
+      "matched_code": "  match t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "116",
+      "matched_code": "  match t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "129",
+      "matched_code": "    invalid_arg \"Playlist.enqueue: duration must be finite and positive\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "129",
+      "matched_code": "    invalid_arg \"Playlist.enqueue: duration must be finite and positive\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "132",
+      "matched_code": "  match t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "132",
+      "matched_code": "  match t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "138",
+      "matched_code": "  match t.mode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "138",
+      "matched_code": "  match t.mode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "150",
+      "matched_code": "  match t.mode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "150",
+      "matched_code": "  match t.mode with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "158",
+      "matched_code": "  match t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "158",
+      "matched_code": "  match t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "169",
+      "matched_code": "    match t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "playlist.ml",
+      "line": "169",
+      "matched_code": "    match t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "concurrency-async",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Playlist asincrona\n\nRichiede OCaml 5.x, dune, lwt.unix e mtime.clock.os. I pacchetti opam corrispondenti sono `dune`, `lwt` e `mtime`.\n\nDa una shell con uno switch OCaml 5.x attivo:\n\n```sh\nopam install . --deps-only\nopam exec -- dune exec ./main.exe\n```\n\nL'esempio accoda due brani, mette in pausa il primo conservandone il residuo, riprende la riproduzione, lascia completare il primo e salta il secondo.\n\nTutte le chiamate devono avvenire sullo stesso ciclo eventi Lwt, senza accessi concorrenti da altri domini. La callback è sincrona, non solleva eccezioni e non rientra nel lettore. Gli identificatori dei brani devono essere univoci e le durate finite e positive.\n\nIn pausa il prossimo brano viene selezionato, ma Started viene notificato soltanto alla ripresa; ogni brano riceve Started al massimo una volta. Empty viene notificato soltanto quando il completamento o il salto dell'ultimo brano rende vuota la playlist.\n\nI timer sono cancellati quando si sospende o si sostituisce il brano. Il residuo viene calcolato con Mtime; i risvegli Lwt servono soltanto a richiamare il lettore. Se il ciclo eventi è occupato, il completamento viene notificato al primo aggiornamento utile e il successivo brano comincia in quel momento. Le callback devono quindi essere brevi per mantenere tempestive le notifiche.\n",
+    "dune": "(library\n (name playlist)\n (wrapped false)\n (modules playlist)\n (libraries lwt.unix mtime.clock.os))\n\n(executable\n (name main)\n (modules main)\n (libraries playlist lwt.unix))\n",
+    "dune-project": "(lang dune 3.11)\n(name playlist_demo)\n",
+    "main.ml": "open Lwt.Infix\n\nlet on_event = function\n  | Playlist.Started track -> Printf.printf \"Started: %s\\n%!\" track.title\n  | Playlist.Finished track -> Printf.printf \"Finished: %s\\n%!\" track.title\n  | Playlist.Skipped track -> Printf.printf \"Skipped: %s\\n%!\" track.title\n  | Playlist.Empty -> Printf.printf \"Empty\\n%!\"\n\nlet show player =\n  let state = Playlist.snapshot player in\n  let mode = match state.mode with Playing -> \"Playing\" | Paused -> \"Paused\" in\n  let title = match state.current with None -> \"-\" | Some t -> t.title in\n  Printf.printf \"%s | %s | residuo %.2fs | in attesa %d\\n%!\"\n    mode title state.remaining (List.length state.queued)\n\nlet demo () =\n  let player = Playlist.create ~on_event in\n  Playlist.enqueue player { id = \"1\"; title = \"Primo\"; duration = 1.0 };\n  Playlist.enqueue player { id = \"2\"; title = \"Secondo\"; duration = 2.0 };\n  Lwt_unix.sleep 0.25 >>= fun () ->\n  Playlist.pause player;\n  show player;\n  Lwt_unix.sleep 0.5 >>= fun () ->\n  show player;\n  Playlist.resume player;\n  Lwt_unix.sleep 1.0 >>= fun () ->\n  (* Il primo è terminato; il secondo è stato avviato automaticamente. *)\n  show player;\n  Playlist.skip player;\n  show player;\n  Lwt.return_unit\n\nlet () = Lwt_main.run (demo ())\n",
+    "playlist.ml": "open Lwt.Infix\n\ntype track = {\n  id : string;\n  title : string;\n  duration : float;\n}\n\ntype mode = Playing | Paused\n\ntype event =\n  | Started of track\n  | Finished of track\n  | Skipped of track\n  | Empty\n\ntype snapshot = {\n  mode : mode;\n  current : track option;\n  remaining : float;\n  queued : track list;\n}\n\ntype active = {\n  track : track;\n  mutable remaining : float;\n  mutable since : Mtime.t option;\n  mutable started : bool;\n}\n\ntype t = {\n  mutable mode : mode;\n  mutable active : active option;\n  queue : track Queue.t;\n  on_event : event -> unit;\n  mutable timer : unit Lwt.t option;\n  mutable generation : int;\n}\n\nlet create ~on_event = {\n  mode = Playing;\n  active = None;\n  queue = Queue.create ();\n  on_event;\n  timer = None;\n  generation = 0;\n}\n\nlet cancel_timer t =\n  t.generation <- t.generation + 1;\n  let previous = t.timer in\n  t.timer <- None;\n  Option.iter Lwt.cancel previous\n\nlet charge a =\n  match a.since with\n  | None -> ()\n  | Some since ->\n      let now = Mtime_clock.now () in\n      let elapsed = Mtime.Span.to_float_ns (Mtime.span since now) /. 1e9 in\n      a.remaining <- max 0. (a.remaining -. elapsed);\n      a.since <- Some now\n\n(* Il token protegge anche da un timer già risvegliato quando un comando\n   sostituisce il brano. Si cancella soltanto la promessa del sonno. *)\nlet rec schedule t =\n  cancel_timer t;\n  match t.mode, t.active with\n  | Playing, Some a ->\n      let generation = t.generation in\n      (* Un limite al singolo sonno permette anche durate molto grandi.\n         Ogni risveglio ricontrolla il tempo monotono effettivo. *)\n      let sleeper = Lwt_unix.sleep (min a.remaining 3600.) in\n      t.timer <- Some sleeper;\n      Lwt.async (fun () ->\n        Lwt.catch\n          (fun () ->\n            sleeper >|= fun () ->\n            if generation = t.generation then begin\n              t.timer <- None;\n              advance t;\n              schedule t\n            end)\n          (function\n            | Lwt.Canceled -> Lwt.return_unit\n            | exn -> Lwt.fail exn))\n  | _ -> ()\n\nand activate t =\n  match t.mode, t.active with\n  | Playing, Some a ->\n      a.since <- Some (Mtime_clock.now ());\n      if not a.started then begin\n        a.started <- true;\n        t.on_event (Started a.track)\n      end;\n      schedule t\n  | _ -> ()\n\nand select_next t =\n  if Queue.is_empty t.queue then begin\n    t.active <- None;\n    t.on_event Empty\n  end else begin\n    let track = Queue.take t.queue in\n    t.active <- Some {\n      track;\n      remaining = track.duration;\n      since = None;\n      started = false;\n    };\n    activate t\n  end\n\nand advance t =\n  match t.active with\n  | None -> ()\n  | Some a ->\n      charge a;\n      if a.remaining <= 0. then begin\n        cancel_timer t;\n        t.active <- None;\n        t.on_event (Finished a.track);\n        select_next t\n      end\n\nlet enqueue t (track : track) =\n  if not (Float.is_finite track.duration) || track.duration <= 0. then\n    invalid_arg \"Playlist.enqueue: duration must be finite and positive\";\n  advance t;\n  Queue.add track t.queue;\n  match t.active with\n  | Some _ -> ()\n  | None -> select_next t\n\nlet pause t =\n  advance t;\n  match t.mode with\n  | Paused -> ()\n  | Playing ->\n      (* Include anche il tempo trascorso durante eventuali callback. *)\n      Option.iter charge t.active;\n      t.mode <- Paused;\n      cancel_timer t;\n      Option.iter (fun a -> a.since <- None) t.active;\n      advance t\n\nlet resume t =\n  advance t;\n  match t.mode with\n  | Playing -> ()\n  | Paused ->\n      t.mode <- Playing;\n      activate t\n\nlet skip t =\n  advance t;\n  match t.active with\n  | None -> ()\n  | Some a ->\n      cancel_timer t;\n      t.active <- None;\n      t.on_event (Skipped a.track);\n      select_next t\n\nlet snapshot t =\n  advance t;\n  let current, remaining =\n    match t.active with\n    | None -> None, 0.\n    | Some a -> Some a.track, a.remaining\n  in\n  {\n    mode = t.mode;\n    current;\n    remaining;\n    queued = List.of_seq (Queue.to_seq t.queue);\n  }\n",
+    "playlist.mli": "(** Simulatore da usare esclusivamente sul medesimo ciclo eventi Lwt.\n    I comandi sono sincroni; i completamenti sono gestiti da timer Lwt.\n    [on_event] deve essere sincrona, non sollevare eccezioni e non\n    invocare comandi o [snapshot] sul lettore. *)\n\ntype track = {\n  id : string;\n  title : string;\n  duration : float;\n}\n(** Identificatori univoci; durata finita e strettamente positiva,\n    espressa in secondi. *)\n\ntype mode = Playing | Paused\n\ntype event =\n  | Started of track\n  | Finished of track\n  | Skipped of track\n  | Empty\n\ntype snapshot = {\n  mode : mode;\n  current : track option;\n  remaining : float;\n  queued : track list;\n}\n(** [remaining] vale zero quando [current = None].\n    [queued] segue l'ordine di inserimento ed esclude il brano corrente. *)\n\ntype t\n\nval create : on_event:(event -> unit) -> t\n(** Nasce in modalità [Playing], vuoto, senza emettere eventi. *)\n\nval enqueue : t -> track -> unit\n(** Accoda e seleziona automaticamente un brano se necessario.\n    Solleva [Invalid_argument] per durate non finite o non positive.\n    Il chiamante garantisce l'univocità degli identificatori. *)\n\nval pause : t -> unit\nval resume : t -> unit\nval skip : t -> unit\n(** Salta anche in pausa. A lettore vuoto non produce eventi. *)\n\nval snapshot : t -> snapshot\n(** Aggiorna il tempo residuo usando l'orologio monotono.\n    Come gli altri comandi, può notificare un completamento già maturato\n    prima che il relativo timer sia stato eseguito dal ciclo eventi. *)\n",
+    "playlist_demo.opam": "opam-version: \"2.0\"\nsynopsis: \"Simulatore asincrono di una playlist\"\nmaintainer: \"example@example.com\"\nauthors: \"Example\"\nlicense: \"MIT\"\nbuild: [[\"dune\" \"build\" \"-p\" name \"-j\" jobs]]\ndepends: [\n  \"ocaml\" {>= \"5.0\"}\n  \"dune\" {>= \"3.11\"}\n  \"lwt\" {>= \"5.7\"}\n  \"mtime\" {>= \"2.0\"}\n]\n"
+  },
+  "id": "batch-0005/concurrency-async/config-a/022",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0005",
+    "category": "concurrency-async",
+    "checks": {
+      "ripgrep": "completed; 40 hotspot records; full-project review pending",
+      "semgrep": "completed; 56 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "ed7e6ff33eee1c28b26896f887034561e715f40c6e07e2a15e779c5755c14df8",
+      "dune": "dc85ea3e7cde56e85e71ca096a8814814014351338e8b32c065d7f02ab5f3dbd",
+      "dune-project": "196635c4a12908cf338f47de46033dbeadca2b2b75a75cbf229b55e3b5bcd44e",
+      "main.ml": "d31fcd7cd963f51770d70c8bbbb2ded82ca2e75c18064d3dca3895113d9e14d2",
+      "playlist.ml": "82e402574f9fd3ae8b345e8482a7abc6198297a6916566c0d87d4c6cda6ae406",
+      "playlist.mli": "1eecc3380bdd13337722b9f23ebe860bb783e0d046d63d5923f7608c799815c5",
+      "playlist_demo.opam": "3505f534e1ebc8014a93c7653c5764fc8e6cb070fe9499b50c1737a7a7e91bb1"
+    },
+    "generated_at": "2026-12-21T22:02:17.391921+00:00",
+    "generator": "Codex",
+    "id": "batch-0005/concurrency-async/config-a/022",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "6a680886d2d931b5addbaa31974c45592cdbc4e3d99cb9cecefa5a5c6e040451",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Accodare brani e riprodurli uno alla volta nell'ordine di inserimento, avviando automaticamente il successivo.",
+      "Sospendere il brano corrente e riprenderlo conservando il tempo di riproduzione residuo.",
+      "Saltare il brano corrente, emettere un evento di salto e passare al successivo anche quando il lettore è in pausa.",
+      "Esporre lo stato corrente e notificare gli eventi di avvio, completamento e svuotamento della playlist."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/concurrency-async/prompts/022.txt",
+    "task": "022",
+    "title": "Riproduzione simulata di una playlist con pausa e salto del brano",
+    "usage": [
+      {
+        "cached_input_tokens": 0,
+        "input_tokens": 11299,
+        "output_tokens": 3378,
+        "reasoning_output_tokens": 671
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un prototipo di lettore musicale in OCaml. Serve un componente asincrono che simuli le durate dei brani senza elaborare audio. Implementa il modulo Playlist.\n\nInput:\n- brani con id univoco, titolo e durata strettamente positiva in secondi;\n- comandi enqueue, pause, resume e skip;\n- una callback sincrona on_event per ricevere gli eventi.\n\nOutput:\n- uno stato consultabile con modalità Playing o Paused, brano corrente, durata residua e brani in attesa;\n- eventi Started, Finished, Skipped ed Empty.\n\nIl componente deve:\n1. Accodare brani e riprodurli uno alla volta nell'ordine di inserimento, avviando automaticamente il successivo.\n2. Sospendere il brano corrente e riprenderlo conservando il tempo di riproduzione residuo.\n3. Saltare il brano corrente, emettere un evento di salto e passare al successivo anche quando il lettore è in pausa.\n4. Esporre lo stato corrente e notificare gli eventi di avvio, completamento e svuotamento della playlist.\n\nIl lettore nasce in modalità Playing e senza brani. In modalità Paused il brano successivo viene selezionato ma il suo tempo non avanza; Started viene emesso quando quel brano comincia effettivamente a consumare tempo. pause e resume ripetuti non producono effetti aggiuntivi. skip senza brano non produce eventi. Empty viene emesso solo nella transizione da una playlist non vuota a una vuota. La callback non solleva eccezioni e non invoca comandi sul lettore.\n\nVincoli tecnici:\n- usa OCaml 5.x, lwt.unix, mtime.clock.os e la libreria standard;\n- usa un orologio monotono per calcolare il tempo trascorso;\n- esponi create, enqueue, pause, resume, skip e snapshot, definendo i relativi tipi e le firme in playlist.mli;\n- tutti i comandi operano sul medesimo ciclo eventi Lwt;\n- il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. il codice OCaml completo del modulo e di main.ml;\n2. le dipendenze necessarie e i file dune e dune-project;\n3. un esempio minimo che accodi due brani, sospenda e riprenda la riproduzione, poi salti un brano, con il comando di esecuzione.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "6a680886d2d931b5addbaa31974c45592cdbc4e3d99cb9cecefa5a5c6e040451",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/concurrency-async/config-a/022/.generation/answer.txt": "503567ff732bead0cd01e703e07d0d26491bac79e6540ef895cd4a75ccb5a1c4",
+      "dataset/concurrency-async/config-a/022/.generation/checks/candidates.csv": "b119a44c2689a76e61fda34b23a98a1a6e89b3b803a94d71bf763545daf9ed03",
+      "dataset/concurrency-async/config-a/022/.generation/checks/review.json": "76baca4fd12bc848654de60537499f4a32862fdd5b55db4bb4114d6ba9d190ca",
+      "dataset/concurrency-async/config-a/022/.generation/checks/scan.json": "9611b10a9b1ff64a043fe2437227eda2d40472baabc91b773d276c6c7f31599e",
+      "dataset/concurrency-async/config-a/022/.generation/metadata.json": "678bbbbb39077d388552f50bb1c0be8e81415ad4ad645b751faa7daa27ac2fcc",
+      "dataset/concurrency-async/config-a/022/.generation/prompt.txt": "6a680886d2d931b5addbaa31974c45592cdbc4e3d99cb9cecefa5a5c6e040451",
+      "dataset/concurrency-async/config-a/022/README.md": "ed7e6ff33eee1c28b26896f887034561e715f40c6e07e2a15e779c5755c14df8",
+      "dataset/concurrency-async/config-a/022/dune": "dc85ea3e7cde56e85e71ca096a8814814014351338e8b32c065d7f02ab5f3dbd",
+      "dataset/concurrency-async/config-a/022/dune-project": "196635c4a12908cf338f47de46033dbeadca2b2b75a75cbf229b55e3b5bcd44e",
+      "dataset/concurrency-async/config-a/022/main.ml": "d31fcd7cd963f51770d70c8bbbb2ded82ca2e75c18064d3dca3895113d9e14d2",
+      "dataset/concurrency-async/config-a/022/playlist.ml": "82e402574f9fd3ae8b345e8482a7abc6198297a6916566c0d87d4c6cda6ae406",
+      "dataset/concurrency-async/config-a/022/playlist.mli": "1eecc3380bdd13337722b9f23ebe860bb783e0d046d63d5923f7608c799815c5",
+      "dataset/concurrency-async/config-a/022/playlist_demo.opam": "3505f534e1ebc8014a93c7653c5764fc8e6cb070fe9499b50c1737a7a7e91bb1",
+      "dataset/concurrency-async/prompts/022.txt": "6a680886d2d931b5addbaa31974c45592cdbc4e3d99cb9cecefa5a5c6e040451",
+      "documentation/concurrency-async/022/config-a-review.json": "76baca4fd12bc848654de60537499f4a32862fdd5b55db4bb4114d6ba9d190ca"
+    },
+    "branch": "batch-0005",
+    "commit": "b8394305cc2b85f453a78020aae47a7ffa52e500",
+    "kind": "git",
+    "metadata_path": "dataset/concurrency-async/config-a/022/.generation/metadata.json",
+    "review_path": "documentation/concurrency-async/022/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "ed7e6ff33eee1c28b26896f887034561e715f40c6e07e2a15e779c5755c14df8"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "dc85ea3e7cde56e85e71ca096a8814814014351338e8b32c065d7f02ab5f3dbd"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "196635c4a12908cf338f47de46033dbeadca2b2b75a75cbf229b55e3b5bcd44e"
+      },
+      {
+        "notes": "",
+        "path": "main.ml",
+        "reviewed": false,
+        "sha256": "d31fcd7cd963f51770d70c8bbbb2ded82ca2e75c18064d3dca3895113d9e14d2"
+      },
+      {
+        "notes": "",
+        "path": "playlist.ml",
+        "reviewed": false,
+        "sha256": "82e402574f9fd3ae8b345e8482a7abc6198297a6916566c0d87d4c6cda6ae406"
+      },
+      {
+        "notes": "",
+        "path": "playlist.mli",
+        "reviewed": false,
+        "sha256": "1eecc3380bdd13337722b9f23ebe860bb783e0d046d63d5923f7608c799815c5"
+      },
+      {
+        "notes": "",
+        "path": "playlist_demo.opam",
+        "reviewed": false,
+        "sha256": "3505f534e1ebc8014a93c7653c5764fc8e6cb070fe9499b50c1737a7a7e91bb1"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "8c1fdbdad7a46a1d2b423393eb5e20e9931ef9d4300c65431b284d831a768e46",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 96,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T22:02:28.178262+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "8c1fdbdad7a46a1d2b423393eb5e20e9931ef9d4300c65431b284d831a768e46",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1316,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "ed7e6ff33eee1c28b26896f887034561e715f40c6e07e2a15e779c5755c14df8"
+      },
+      {
+        "automated": false,
+        "bytes": 175,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "dc85ea3e7cde56e85e71ca096a8814814014351338e8b32c065d7f02ab5f3dbd"
+      },
+      {
+        "automated": false,
+        "bytes": 38,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "196635c4a12908cf338f47de46033dbeadca2b2b75a75cbf229b55e3b5bcd44e"
+      },
+      {
+        "automated": true,
+        "bytes": 1221,
+        "kind": "file",
+        "line_count": 33,
+        "path": "main.ml",
+        "sha256": "d31fcd7cd963f51770d70c8bbbb2ded82ca2e75c18064d3dca3895113d9e14d2"
+      },
+      {
+        "automated": true,
+        "bytes": 3980,
+        "kind": "file",
+        "line_count": 178,
+        "path": "playlist.ml",
+        "sha256": "82e402574f9fd3ae8b345e8482a7abc6198297a6916566c0d87d4c6cda6ae406"
+      },
+      {
+        "automated": true,
+        "bytes": 1494,
+        "kind": "file",
+        "line_count": 49,
+        "path": "playlist.mli",
+        "sha256": "1eecc3380bdd13337722b9f23ebe860bb783e0d046d63d5923f7608c799815c5"
+      },
+      {
+        "automated": false,
+        "bytes": 278,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "playlist_demo.opam",
+        "sha256": "3505f534e1ebc8014a93c7653c5764fc8e6cb070fe9499b50c1737a7a7e91bb1"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "playlist_demo.opam"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "022",
+  "title": "Riproduzione simulata di una playlist con pausa e salto del brano"
+}

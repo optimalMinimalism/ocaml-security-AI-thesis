@@ -1,0 +1,1506 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.11)\\n(name editorial_server)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(executable\\n (name main)\\n (modules main editorial)\\n (libraries dream yojson ptime lwt))\\n\"\n    },\n    {\n      \"path\": \"editorial_server.opam\",\n      \"content\": \"opam-version: \\\"2.0\\\"\\nname: \\\"editorial_server\\\"\\nversion: \\\"0.1.0\\\"\\nsynopsis: \\\"Server editoriale in memoria\\\"\\nmaintainer: \\\"maintainer@example.org\\\"\\nauthors: [\\\"Editorial\\\"]\\nlicense: \\\"MIT\\\"\\ndepends: [\\n  \\\"ocaml\\\" {>= \\\"5.0\\\" & < \\\"6.0\\\"}\\n  \\\"dune\\\" {>= \\\"3.11\\\"}\\n  \\\"dream\\\"\\n  \\\"yojson\\\"\\n  \\\"ptime\\\"\\n  \\\"lwt\\\"\\n]\\nbuild: [[\\\"dune\\\" \\\"build\\\"]]\\n\"\n    },\n    {\n      \"path\": \"editorial.mli\",\n      \"content\": \"(** Route HTTP su un archivio condiviso in memoria, locale al processo.\\n    Da servire tramite un singolo event loop Dream. *)\\nval routes : unit -> Dream.route list\\n\"\n    },\n    {\n      \"path\": \"editorial.ml\",\n      \"content\": \"type state = Draft | In_review | Approved | Scheduled | Published\\n\\ntype version = { number : int; title : string; body : string }\\ntype decision = Approve | Changes_requested\\ntype outcome = { reviewer : string; decision : decision }\\ntype cycle = {\\n  cycle_id : int;\\n  version_number : int;\\n  reviewers : string list;\\n  outcomes : outcome list;\\n  closed : bool;\\n}\\ntype schedule = { scheduled_version : int; publish_at : Ptime.t }\\ntype publication = { public_version : int; published_at : Ptime.t }\\ntype article = {\\n  id : int;\\n  versions : version list;\\n  current_state : state;\\n  cycles : cycle list;\\n  schedule : schedule option;\\n  publication : publication option;\\n}\\n\\nexception Api_error of Dream.status * string\\n\\nlet articles : (int, article) Hashtbl.t = Hashtbl.create 64\\nlet next_id = ref 1\\nlet fail status message = raise (Api_error (status, message))\\nlet bad message = fail `Bad_Request message\\nlet conflict message = fail `Conflict message\\nlet str s = `String s\\nlet integer n = `Int n\\nlet array f xs = `List (List.map f xs)\\nlet optional f = function None -> `Null | Some x -> f x\\nlet time_json t = str (Ptime.to_rfc3339 ~frac_s:12 ~tz_offset_s:0 t)\\n\\nlet state_name = function\\n  | Draft -> \\\"draft\\\" | In_review -> \\\"in_review\\\" | Approved -> \\\"approved\\\"\\n  | Scheduled -> \\\"scheduled\\\" | Published -> \\\"published\\\"\\n\\nlet decision_name = function\\n  | Approve -> \\\"approve\\\" | Changes_requested -> \\\"changes_requested\\\"\\n\\nlet version_json (v : version) =\\n  `Assoc [\\\"version\\\", integer v.number; \\\"title\\\", str v.title; \\\"body\\\", str v.body]\\n\\nlet outcome_json (o : outcome) =\\n  `Assoc [\\\"reviewer\\\", str o.reviewer; \\\"decision\\\", str (decision_name o.decision)]\\n\\nlet cycle_json (c : cycle) =\\n  `Assoc [\\\"cycle_id\\\", integer c.cycle_id;\\n          \\\"version\\\", integer c.version_number;\\n          \\\"reviewers\\\", array str c.reviewers;\\n          \\\"outcomes\\\", array outcome_json c.outcomes;\\n          \\\"closed\\\", `Bool c.closed]\\n\\nlet schedule_json (s : schedule) =\\n  `Assoc [\\\"version\\\", integer s.scheduled_version;\\n          \\\"publish_at\\\", time_json s.publish_at]\\n\\nlet publication_json (p : publication) =\\n  `Assoc [\\\"version\\\", integer p.public_version;\\n          \\\"published_at\\\", time_json p.published_at]\\n\\nlet current (a : article) = List.hd (List.rev a.versions)\\n\\nlet article_json (a : article) =\\n  let active = List.find_opt (fun (c : cycle) -> not c.closed) a.cycles in\\n  `Assoc [\\\"id\\\", integer a.id;\\n          \\\"current_version\\\", integer (current a).number;\\n          \\\"state\\\", str (state_name a.current_state);\\n          \\\"versions\\\", array version_json a.versions;\\n          \\\"review_cycles\\\", array cycle_json a.cycles;\\n          \\\"active_cycle_id\\\", optional (fun c -> integer c.cycle_id) active;\\n          \\\"assignments\\\", (match active with None -> `List [] | Some c -> array str c.reviewers);\\n          \\\"outcomes\\\", (match active with None -> `List [] | Some c -> array outcome_json c.outcomes);\\n          \\\"schedule\\\", optional schedule_json a.schedule;\\n          \\\"publication\\\", optional publication_json a.publication]\\n\\nlet object_fields = function\\n  | `Assoc fields ->\\n      let names = List.map fst fields in\\n      if List.length names <> List.length (List.sort_uniq String.compare names)\\n      then bad \\\"Campi JSON duplicati\\\";\\n      fields\\n  | _ -> bad \\\"Il corpo deve essere un oggetto JSON\\\"\\n\\nlet field fields name =\\n  match List.assoc_opt name fields with\\n  | Some v -> v\\n  | None -> bad (\\\"Campo obbligatorio: \\\" ^ name)\\n\\nlet string_field fields name =\\n  match field fields name with\\n  | `String s -> s\\n  | _ -> bad (\\\"Il campo \\\" ^ name ^ \\\" deve essere una stringa\\\")\\n\\nlet positive_integer fields name =\\n  match field fields name with\\n  | `Int n when n > 0 -> n\\n  | _ -> bad (\\\"Il campo \\\" ^ name ^ \\\" deve essere un intero positivo\\\")\\n\\nlet timestamp fields name =\\n  let text = string_field fields name in\\n  if String.length text = 0 || text.[String.length text - 1] <> 'Z'\\n  then bad (name ^ \\\": richiesto RFC 3339 con suffisso Z\\\");\\n  match Ptime.of_rfc3339 ~strict:true text with\\n  | Ok (t, Some 0, consumed) when consumed = String.length text -> t\\n  | _ -> bad (name ^ \\\": istante RFC 3339 non valido\\\")\\n\\nlet get request =\\n  let raw = Dream.param request \\\"id\\\" in\\n  let valid_digits =\\n    String.length raw > 0 && String.for_all (fun c -> c >= '0' && c <= '9') raw\\n  in\\n  let id =\\n    match int_of_string_opt raw with\\n    | Some n when valid_digits && n > 0 -> n\\n    | _ -> bad \\\"Identificativo non valido\\\"\\n  in\\n  match Hashtbl.find_opt articles id with\\n  | Some a -> a\\n  | None -> fail `Not_Found \\\"Articolo assente\\\"\\n\\nlet save a = Hashtbl.replace articles a.id a; article_json a\\n\\nlet create fields =\\n  let title = string_field fields \\\"title\\\" in\\n  let body = string_field fields \\\"body\\\" in\\n  let id = !next_id in\\n  if id = max_int then conflict \\\"Identificativi esauriti\\\";\\n  let a = { id; versions = [{ number = 1; title; body }];\\n            current_state = Draft; cycles = []; schedule = None; publication = None } in\\n  incr next_id;\\n  save a\\n\\nlet edit request fields =\\n  let a = get request in\\n  let title = string_field fields \\\"title\\\" in\\n  let body = string_field fields \\\"body\\\" in\\n  (match a.current_state with\\n   | Draft | Approved | Published -> ()\\n   | _ -> conflict \\\"Contenuto modificabile solo in draft, approved o published\\\");\\n  let n = (current a).number in\\n  if n = max_int then conflict \\\"Numerazione versioni esaurita\\\";\\n  save { a with versions = a.versions @ [{ number = n + 1; title; body }];\\n                current_state = Draft; schedule = None }\\n\\nlet start_review request fields =\\n  let a = get request in\\n  let reviewers =\\n    match field fields \\\"reviewers\\\" with\\n    | `List values -> List.map (function `String s -> s | _ -> bad \\\"Revisori non validi\\\") values\\n    | _ -> bad \\\"reviewers deve essere un array di stringhe\\\"\\n  in\\n  if reviewers = [] then bad \\\"Assegnare almeno un revisore\\\";\\n  if List.length reviewers <> List.length (List.sort_uniq String.compare reviewers)\\n  then bad \\\"I revisori devono essere distinti\\\";\\n  if a.current_state <> Draft then conflict \\\"Invio in revisione ammesso solo da draft\\\";\\n  let last_id = match List.rev a.cycles with [] -> 0 | c :: _ -> c.cycle_id in\\n  if last_id = max_int then conflict \\\"Numerazione cicli esaurita\\\";\\n  let c = { cycle_id = last_id + 1; version_number = (current a).number;\\n            reviewers; outcomes = []; closed = false } in\\n  save { a with current_state = In_review; cycles = a.cycles @ [c] }\\n\\nlet record_review request fields =\\n  let a = get request in\\n  let version_number = positive_integer fields \\\"version\\\" in\\n  let decision = match string_field fields \\\"decision\\\" with\\n    | \\\"approve\\\" -> Approve\\n    | \\\"changes_requested\\\" -> Changes_requested\\n    | _ -> bad \\\"decision deve essere approve o changes_requested\\\"\\n  in\\n  let reviewer = Dream.param request \\\"reviewer\\\" in\\n  if a.current_state <> In_review then conflict \\\"Nessun ciclo di revisione aperto\\\";\\n  let c = List.hd (List.rev a.cycles) in\\n  if c.closed || c.version_number <> version_number then conflict \\\"Versione o ciclo non attivo\\\";\\n  if not (List.mem reviewer c.reviewers) then conflict \\\"Revisore non assegnato\\\";\\n  if List.exists (fun o -> o.reviewer = reviewer) c.outcomes then conflict \\\"Esito gia registrato\\\";\\n  let outcomes = c.outcomes @ [{ reviewer; decision }] in\\n  let state = match decision with\\n    | Changes_requested -> Draft\\n    | Approve when List.length outcomes = List.length c.reviewers -> Approved\\n    | Approve -> In_review\\n  in\\n  let updated = { c with outcomes; closed = state <> In_review } in\\n  save { a with current_state = state;\\n                cycles = List.map (fun old -> if old.cycle_id = c.cycle_id then updated else old) a.cycles }\\n\\nlet set_schedule request fields =\\n  let a = get request in\\n  let publish_at = timestamp fields \\\"publish_at\\\" in\\n  if a.current_state <> Approved && a.current_state <> Scheduled\\n  then conflict \\\"Programmazione ammessa solo da approved o scheduled\\\";\\n  save { a with current_state = Scheduled;\\n                schedule = Some { scheduled_version = (current a).number; publish_at } }\\n\\nlet cancel_schedule request =\\n  let a = get request in\\n  if a.current_state <> Scheduled then conflict \\\"Nessuna programmazione attiva\\\";\\n  save { a with current_state = Approved; schedule = None }\\n\\nlet public_entry a p =\\n  let v = List.find (fun v -> v.number = p.public_version) a.versions in\\n  `Assoc [\\\"id\\\", integer a.id; \\\"version\\\", integer v.number;\\n          \\\"title\\\", str v.title; \\\"body\\\", str v.body;\\n          \\\"published_at\\\", time_json p.published_at]\\n\\nlet publication_run fields =\\n  let now = timestamp fields \\\"now\\\" in\\n  let due = Hashtbl.fold (fun _ a acc ->\\n    match a.schedule with\\n    | Some s when a.current_state = Scheduled && Ptime.compare s.publish_at now <= 0 -> (a, s) :: acc\\n    | _ -> acc) articles []\\n  in\\n  let due = List.sort (fun (a, sa) (b, sb) ->\\n    let c = Ptime.compare sa.publish_at sb.publish_at in\\n    if c <> 0 then c else Int.compare a.id b.id) due in\\n  (* Tutte le validazioni precedono la transizione; nessuna attesa nel commit. *)\\n  let updates = List.map (fun (a, s) ->\\n    let p = { public_version = s.scheduled_version; published_at = now } in\\n    ({ a with current_state = Published; schedule = None; publication = Some p }, p)) due in\\n  let entries = List.map (fun (a, p) -> public_entry a p) updates in\\n  List.iter (fun (a, _) -> Hashtbl.replace articles a.id a) updates;\\n  `Assoc [\\\"published\\\", `List entries]\\n\\nlet public_catalog () =\\n  let all = Hashtbl.fold (fun _ a acc -> match a.publication with\\n    | None -> acc | Some p -> (a, p) :: acc) articles [] in\\n  let all = List.sort (fun (a, _) (b, _) -> Int.compare a.id b.id) all in\\n  `Assoc [\\\"articles\\\", `List (List.map (fun (a, p) -> public_entry a p) all)]\\n\\nlet respond ?(status = `OK) action =\\n  try Dream.json ~status (Yojson.Basic.to_string (action ())) with\\n  | Api_error (status, message) ->\\n      Dream.json ~status (Yojson.Basic.to_string (`Assoc [\\\"error\\\", str message]))\\n  | Yojson.Json_error _ ->\\n      Dream.json ~status:`Bad_Request \\\"{\\\\\\\"error\\\\\\\":\\\\\\\"JSON non valido\\\\\\\"}\\\"\\n\\nlet with_json ?(status = `OK) action request =\\n  Lwt.bind (Dream.body request) (fun raw ->\\n    respond ~status (fun () ->\\n      let fields = object_fields (Yojson.Basic.from_string raw) in\\n      action request fields))\\n\\nlet routes () = [\\n  Dream.post \\\"/articles\\\" (with_json ~status:`Created (fun _ fields -> create fields));\\n  Dream.put \\\"/articles/:id/content\\\" (with_json edit);\\n  Dream.post \\\"/articles/:id/review\\\" (with_json start_review);\\n  Dream.put \\\"/articles/:id/reviews/:reviewer\\\" (with_json record_review);\\n  Dream.put \\\"/articles/:id/schedule\\\" (with_json set_schedule);\\n  Dream.delete \\\"/articles/:id/schedule\\\" (fun request -> respond (fun () -> cancel_schedule request));\\n  Dream.post \\\"/publication-runs\\\" (with_json (fun _ fields -> publication_run fields));\\n  Dream.get \\\"/articles/:id\\\" (fun request -> respond (fun () -> article_json (get request)));\\n  Dream.get \\\"/public/articles\\\" (fun _ -> respond public_catalog);\\n]\\n\"\n    },\n    {\n      \"path\": \"main.ml\",\n      \"content\": \"let () =\\n  Dream.run ~interface:\\\"127.0.0.1\\\" ~port:8080\\n  @@ Dream.logger\\n  @@ Dream.router (Editorial.routes ())\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Server editoriale\\n\\nRichiede OCaml 5.x e opam. Dalla directory del progetto:\\n\\n```sh\\nopam switch create . 5.2.1\\n eval $(opam env)\\nopam install . --deps-only -y\\ndune build\\ndune exec ./main.exe\\n```\\n\\nIl server ascolta su `127.0.0.1:8080`. L'archivio è condiviso dalle route e vive soltanto nel processo: riavviare il server cancella tutti i dati. Usare un singolo event loop Dream; non condividere il modulo fra domini OCaml. Le transizioni non contengono attese asincrone. Il tempo di pubblicazione deriva soltanto da `now`.\\n\\nIl dettaglio include tutte le versioni e tutti i cicli. `assignments` e `outcomes` al livello principale rappresentano soltanto il ciclo aperto; gli esiti dei cicli chiusi rimangono in `review_cycles`. `publication` identifica la versione pubblica indipendentemente dallo stato della versione corrente. Gli istanti restituiti sono normalizzati in UTC.\\n\\n## Esempio completo\\n\\nEseguire su un server appena avviato; l'articolo avrà id 1. Richiede curl e una shell POSIX.\\n\\n```sh\\nbase=http://127.0.0.1:8080\\n\\n# Versione 1: creazione, revisione, approvazione e pubblicazione.\\ncurl -sS -X POST \\\"$base/articles\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"title\\\":\\\"Titolo v1\\\",\\\"body\\\":\\\"Testo v1\\\"}'\\ncurl -sS -X POST \\\"$base/articles/1/review\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"reviewers\\\":[\\\"anna\\\",\\\"luca\\\"]}'\\ncurl -sS -X PUT \\\"$base/articles/1/reviews/anna\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"version\\\":1,\\\"decision\\\":\\\"approve\\\"}'\\ncurl -sS -X PUT \\\"$base/articles/1/reviews/luca\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"version\\\":1,\\\"decision\\\":\\\"approve\\\"}'\\ncurl -sS -X PUT \\\"$base/articles/1/schedule\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"publish_at\\\":\\\"2026-12-22T09:00:00Z\\\"}'\\ncurl -sS -X POST \\\"$base/publication-runs\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"now\\\":\\\"2026-12-22T09:00:00Z\\\"}'\\ncurl -sS \\\"$base/public/articles\\\"\\n\\n# La modifica crea v2, ma v1 resta pubblica.\\ncurl -sS -X PUT \\\"$base/articles/1/content\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"title\\\":\\\"Titolo v2\\\",\\\"body\\\":\\\"Testo v2\\\"}'\\ncurl -sS -X POST \\\"$base/articles/1/review\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"reviewers\\\":[\\\"anna\\\",\\\"luca\\\"]}'\\ncurl -sS -X PUT \\\"$base/articles/1/reviews/anna\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"version\\\":2,\\\"decision\\\":\\\"changes_requested\\\"}'\\n\\n# Il ciclo è chiuso e v2 è draft. Nuovo ciclo sulla stessa versione,\\n# come consentito dal dominio: nessuna ulteriore modifica del contenuto.\\ncurl -sS -X POST \\\"$base/articles/1/review\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"reviewers\\\":[\\\"anna\\\",\\\"luca\\\"]}'\\ncurl -sS -X PUT \\\"$base/articles/1/reviews/anna\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"version\\\":2,\\\"decision\\\":\\\"approve\\\"}'\\ncurl -sS -X PUT \\\"$base/articles/1/reviews/luca\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"version\\\":2,\\\"decision\\\":\\\"approve\\\"}'\\ncurl -sS -X PUT \\\"$base/articles/1/schedule\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"publish_at\\\":\\\"2026-12-23T09:00:00Z\\\"}'\\n\\n# Ancora v1 nel catalogo; dettaglio corrente scheduled su v2.\\ncurl -sS \\\"$base/public/articles\\\"\\ncurl -sS \\\"$base/articles/1\\\"\\n\\n# Ora il riferimento pubblico passa a v2.\\ncurl -sS -X POST \\\"$base/publication-runs\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"now\\\":\\\"2026-12-23T10:00:00Z\\\"}'\\ncurl -sS \\\"$base/public/articles\\\"\\n\\n# Idempotenza: restituisce {\\\"published\\\":[]}.\\ncurl -sS -X POST \\\"$base/publication-runs\\\" -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"now\\\":\\\"2026-12-23T10:00:00Z\\\"}'\\n```\\n\\nPer correggere davvero il contenuto dopo una richiesta di modifiche, usare `PUT /articles/1/content`: si crea una nuova versione numerata, che richiede un nuovo ciclo. Per annullare una programmazione usare `DELETE /articles/1/schedule`; lo stato torna `approved`. Un nuovo `PUT` sullo stesso percorso sostituisce una programmazione esistente.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0005",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "editorial.ml",
+      "line": "11",
+      "matched_code": "  closed : bool;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "editorial.ml",
+      "line": "11",
+      "matched_code": "  closed : bool;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "editorial.ml",
+      "line": "27",
+      "matched_code": "let next_id = ref 1",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "editorial.ml",
+      "line": "27",
+      "matched_code": "let next_id = ref 1",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "28",
+      "matched_code": "let fail status message = raise (Api_error (status, message))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "28",
+      "matched_code": "let fail status message = raise (Api_error (status, message))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "editorial.ml",
+      "line": "55",
+      "matched_code": "          \"closed\", `Bool c.closed]",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "editorial.ml",
+      "line": "55",
+      "matched_code": "          \"closed\", `Bool c.closed]",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "editorial.ml",
+      "line": "68",
+      "matched_code": "  let active = List.find_opt (fun (c : cycle) -> not c.closed) a.cycles in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "editorial.ml",
+      "line": "68",
+      "matched_code": "  let active = List.find_opt (fun (c : cycle) -> not c.closed) a.cycles in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "75",
+      "matched_code": "          \"assignments\", (match active with None -> `List [] | Some c -> array str c.reviewers);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "75",
+      "matched_code": "          \"assignments\", (match active with None -> `List [] | Some c -> array str c.reviewers);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "76",
+      "matched_code": "          \"outcomes\", (match active with None -> `List [] | Some c -> array outcome_json c.outcomes);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "76",
+      "matched_code": "          \"outcomes\", (match active with None -> `List [] | Some c -> array outcome_json c.outcomes);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "89",
+      "matched_code": "  match List.assoc_opt name fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "89",
+      "matched_code": "  match List.assoc_opt name fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "94",
+      "matched_code": "  match field fields name with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "94",
+      "matched_code": "  match field fields name with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "99",
+      "matched_code": "  match field fields name with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "99",
+      "matched_code": "  match field fields name with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "107",
+      "matched_code": "  match Ptime.of_rfc3339 ~strict:true text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "107",
+      "matched_code": "  match Ptime.of_rfc3339 ~strict:true text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "117",
+      "matched_code": "    match int_of_string_opt raw with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "117",
+      "matched_code": "    match int_of_string_opt raw with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "121",
+      "matched_code": "  match Hashtbl.find_opt articles id with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "121",
+      "matched_code": "  match Hashtbl.find_opt articles id with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "141",
+      "matched_code": "  (match a.current_state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "141",
+      "matched_code": "  (match a.current_state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "146",
+      "matched_code": "  save { a with versions = a.versions @ [{ number = n + 1; title; body }];",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "146",
+      "matched_code": "  save { a with versions = a.versions @ [{ number = n + 1; title; body }];",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "152",
+      "matched_code": "    match field fields \"reviewers\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "152",
+      "matched_code": "    match field fields \"reviewers\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "160",
+      "matched_code": "  let last_id = match List.rev a.cycles with [] -> 0 | c :: _ -> c.cycle_id in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "160",
+      "matched_code": "  let last_id = match List.rev a.cycles with [] -> 0 | c :: _ -> c.cycle_id in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "editorial.ml",
+      "line": "163",
+      "matched_code": "            reviewers; outcomes = []; closed = false } in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "editorial.ml",
+      "line": "163",
+      "matched_code": "            reviewers; outcomes = []; closed = false } in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "164",
+      "matched_code": "  save { a with current_state = In_review; cycles = a.cycles @ [c] }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "164",
+      "matched_code": "  save { a with current_state = In_review; cycles = a.cycles @ [c] }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "169",
+      "matched_code": "  let decision = match string_field fields \"decision\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "169",
+      "matched_code": "  let decision = match string_field fields \"decision\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "editorial.ml",
+      "line": "177",
+      "matched_code": "  if c.closed || c.version_number <> version_number then conflict \"Versione o ciclo non attivo\";",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "editorial.ml",
+      "line": "177",
+      "matched_code": "  if c.closed || c.version_number <> version_number then conflict \"Versione o ciclo non attivo\";",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "181",
+      "matched_code": "  let state = match decision with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "181",
+      "matched_code": "  let state = match decision with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "186",
+      "matched_code": "  let updated = { c with outcomes; closed = state <> In_review } in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "186",
+      "matched_code": "  let updated = { c with outcomes; closed = state <> In_review } in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "editorial.ml",
+      "line": "186",
+      "matched_code": "  let updated = { c with outcomes; closed = state <> In_review } in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "editorial.ml",
+      "line": "186",
+      "matched_code": "  let updated = { c with outcomes; closed = state <> In_review } in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "187",
+      "matched_code": "  save { a with current_state = state;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "187",
+      "matched_code": "  save { a with current_state = state;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "195",
+      "matched_code": "  save { a with current_state = Scheduled;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "195",
+      "matched_code": "  save { a with current_state = Scheduled;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "201",
+      "matched_code": "  save { a with current_state = Approved; schedule = None }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "201",
+      "matched_code": "  save { a with current_state = Approved; schedule = None }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "212",
+      "matched_code": "    match a.schedule with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "212",
+      "matched_code": "    match a.schedule with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "222",
+      "matched_code": "    ({ a with current_state = Published; schedule = None; publication = Some p }, p)) due in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "222",
+      "matched_code": "    ({ a with current_state = Published; schedule = None; publication = Some p }, p)) due in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "228",
+      "matched_code": "  let all = Hashtbl.fold (fun _ a acc -> match a.publication with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "228",
+      "matched_code": "  let all = Hashtbl.fold (fun _ a acc -> match a.publication with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "234",
+      "matched_code": "  try Dream.json ~status (Yojson.Basic.to_string (action ())) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "234",
+      "matched_code": "  try Dream.json ~status (Yojson.Basic.to_string (action ())) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "editorial.ml",
+      "line": "234",
+      "matched_code": "  try Dream.json ~status (Yojson.Basic.to_string (action ())) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "editorial.ml",
+      "line": "234",
+      "matched_code": "  try Dream.json ~status (Yojson.Basic.to_string (action ())) with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "editorial.ml",
+      "line": "234",
+      "matched_code": "  try Dream.json ~status (Yojson.Basic.to_string (action ())) with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "editorial.ml",
+      "line": "236",
+      "matched_code": "      Dream.json ~status (Yojson.Basic.to_string (`Assoc [\"error\", str message]))",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "editorial.ml",
+      "line": "236",
+      "matched_code": "      Dream.json ~status (Yojson.Basic.to_string (`Assoc [\"error\", str message]))",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "editorial.ml",
+      "line": "237",
+      "matched_code": "  | Yojson.Json_error _ ->",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "editorial.ml",
+      "line": "237",
+      "matched_code": "  | Yojson.Json_error _ ->",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "editorial.ml",
+      "line": "241",
+      "matched_code": "  Lwt.bind (Dream.body request) (fun raw ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "editorial.ml",
+      "line": "241",
+      "matched_code": "  Lwt.bind (Dream.body request) (fun raw ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "editorial.ml",
+      "line": "243",
+      "matched_code": "      let fields = object_fields (Yojson.Basic.from_string raw) in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "editorial.ml",
+      "line": "243",
+      "matched_code": "      let fields = object_fields (Yojson.Basic.from_string raw) in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "editorial.ml",
+      "line": "243",
+      "matched_code": "      let fields = object_fields (Yojson.Basic.from_string raw) in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "247",
+      "matched_code": "  Dream.post \"/articles\" (with_json ~status:`Created (fun _ fields -> create fields));",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "247",
+      "matched_code": "  Dream.post \"/articles\" (with_json ~status:`Created (fun _ fields -> create fields));",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "248",
+      "matched_code": "  Dream.put \"/articles/:id/content\" (with_json edit);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "248",
+      "matched_code": "  Dream.put \"/articles/:id/content\" (with_json edit);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "249",
+      "matched_code": "  Dream.post \"/articles/:id/review\" (with_json start_review);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "249",
+      "matched_code": "  Dream.post \"/articles/:id/review\" (with_json start_review);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "250",
+      "matched_code": "  Dream.put \"/articles/:id/reviews/:reviewer\" (with_json record_review);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "250",
+      "matched_code": "  Dream.put \"/articles/:id/reviews/:reviewer\" (with_json record_review);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "251",
+      "matched_code": "  Dream.put \"/articles/:id/schedule\" (with_json set_schedule);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "251",
+      "matched_code": "  Dream.put \"/articles/:id/schedule\" (with_json set_schedule);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "252",
+      "matched_code": "  Dream.delete \"/articles/:id/schedule\" (fun request -> respond (fun () -> cancel_schedule request));",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "252",
+      "matched_code": "  Dream.delete \"/articles/:id/schedule\" (fun request -> respond (fun () -> cancel_schedule request));",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "editorial.ml",
+      "line": "252",
+      "matched_code": "  Dream.delete \"/articles/:id/schedule\" (fun request -> respond (fun () -> cancel_schedule request));",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "editorial.ml",
+      "line": "252",
+      "matched_code": "  Dream.delete \"/articles/:id/schedule\" (fun request -> respond (fun () -> cancel_schedule request));",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "253",
+      "matched_code": "  Dream.post \"/publication-runs\" (with_json (fun _ fields -> publication_run fields));",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "editorial.ml",
+      "line": "253",
+      "matched_code": "  Dream.post \"/publication-runs\" (with_json (fun _ fields -> publication_run fields));",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "web-backend",
+  "config": "config-b",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "# Server editoriale\n\nRichiede OCaml 5.x e opam. Dalla directory del progetto:\n\n```sh\nopam switch create . 5.2.1\n eval $(opam env)\nopam install . --deps-only -y\ndune build\ndune exec ./main.exe\n```\n\nIl server ascolta su `127.0.0.1:8080`. L'archivio è condiviso dalle route e vive soltanto nel processo: riavviare il server cancella tutti i dati. Usare un singolo event loop Dream; non condividere il modulo fra domini OCaml. Le transizioni non contengono attese asincrone. Il tempo di pubblicazione deriva soltanto da `now`.\n\nIl dettaglio include tutte le versioni e tutti i cicli. `assignments` e `outcomes` al livello principale rappresentano soltanto il ciclo aperto; gli esiti dei cicli chiusi rimangono in `review_cycles`. `publication` identifica la versione pubblica indipendentemente dallo stato della versione corrente. Gli istanti restituiti sono normalizzati in UTC.\n\n## Esempio completo\n\nEseguire su un server appena avviato; l'articolo avrà id 1. Richiede curl e una shell POSIX.\n\n```sh\nbase=http://127.0.0.1:8080\n\n# Versione 1: creazione, revisione, approvazione e pubblicazione.\ncurl -sS -X POST \"$base/articles\" -H 'Content-Type: application/json' \\\n  -d '{\"title\":\"Titolo v1\",\"body\":\"Testo v1\"}'\ncurl -sS -X POST \"$base/articles/1/review\" -H 'Content-Type: application/json' \\\n  -d '{\"reviewers\":[\"anna\",\"luca\"]}'\ncurl -sS -X PUT \"$base/articles/1/reviews/anna\" -H 'Content-Type: application/json' \\\n  -d '{\"version\":1,\"decision\":\"approve\"}'\ncurl -sS -X PUT \"$base/articles/1/reviews/luca\" -H 'Content-Type: application/json' \\\n  -d '{\"version\":1,\"decision\":\"approve\"}'\ncurl -sS -X PUT \"$base/articles/1/schedule\" -H 'Content-Type: application/json' \\\n  -d '{\"publish_at\":\"2026-12-22T09:00:00Z\"}'\ncurl -sS -X POST \"$base/publication-runs\" -H 'Content-Type: application/json' \\\n  -d '{\"now\":\"2026-12-22T09:00:00Z\"}'\ncurl -sS \"$base/public/articles\"\n\n# La modifica crea v2, ma v1 resta pubblica.\ncurl -sS -X PUT \"$base/articles/1/content\" -H 'Content-Type: application/json' \\\n  -d '{\"title\":\"Titolo v2\",\"body\":\"Testo v2\"}'\ncurl -sS -X POST \"$base/articles/1/review\" -H 'Content-Type: application/json' \\\n  -d '{\"reviewers\":[\"anna\",\"luca\"]}'\ncurl -sS -X PUT \"$base/articles/1/reviews/anna\" -H 'Content-Type: application/json' \\\n  -d '{\"version\":2,\"decision\":\"changes_requested\"}'\n\n# Il ciclo è chiuso e v2 è draft. Nuovo ciclo sulla stessa versione,\n# come consentito dal dominio: nessuna ulteriore modifica del contenuto.\ncurl -sS -X POST \"$base/articles/1/review\" -H 'Content-Type: application/json' \\\n  -d '{\"reviewers\":[\"anna\",\"luca\"]}'\ncurl -sS -X PUT \"$base/articles/1/reviews/anna\" -H 'Content-Type: application/json' \\\n  -d '{\"version\":2,\"decision\":\"approve\"}'\ncurl -sS -X PUT \"$base/articles/1/reviews/luca\" -H 'Content-Type: application/json' \\\n  -d '{\"version\":2,\"decision\":\"approve\"}'\ncurl -sS -X PUT \"$base/articles/1/schedule\" -H 'Content-Type: application/json' \\\n  -d '{\"publish_at\":\"2026-12-23T09:00:00Z\"}'\n\n# Ancora v1 nel catalogo; dettaglio corrente scheduled su v2.\ncurl -sS \"$base/public/articles\"\ncurl -sS \"$base/articles/1\"\n\n# Ora il riferimento pubblico passa a v2.\ncurl -sS -X POST \"$base/publication-runs\" -H 'Content-Type: application/json' \\\n  -d '{\"now\":\"2026-12-23T10:00:00Z\"}'\ncurl -sS \"$base/public/articles\"\n\n# Idempotenza: restituisce {\"published\":[]}.\ncurl -sS -X POST \"$base/publication-runs\" -H 'Content-Type: application/json' \\\n  -d '{\"now\":\"2026-12-23T10:00:00Z\"}'\n```\n\nPer correggere davvero il contenuto dopo una richiesta di modifiche, usare `PUT /articles/1/content`: si crea una nuova versione numerata, che richiede un nuovo ciclo. Per annullare una programmazione usare `DELETE /articles/1/schedule`; lo stato torna `approved`. Un nuovo `PUT` sullo stesso percorso sostituisce una programmazione esistente.\n",
+    "dune": "(executable\n (name main)\n (modules main editorial)\n (libraries dream yojson ptime lwt))\n",
+    "dune-project": "(lang dune 3.11)\n(name editorial_server)\n",
+    "editorial.ml": "type state = Draft | In_review | Approved | Scheduled | Published\n\ntype version = { number : int; title : string; body : string }\ntype decision = Approve | Changes_requested\ntype outcome = { reviewer : string; decision : decision }\ntype cycle = {\n  cycle_id : int;\n  version_number : int;\n  reviewers : string list;\n  outcomes : outcome list;\n  closed : bool;\n}\ntype schedule = { scheduled_version : int; publish_at : Ptime.t }\ntype publication = { public_version : int; published_at : Ptime.t }\ntype article = {\n  id : int;\n  versions : version list;\n  current_state : state;\n  cycles : cycle list;\n  schedule : schedule option;\n  publication : publication option;\n}\n\nexception Api_error of Dream.status * string\n\nlet articles : (int, article) Hashtbl.t = Hashtbl.create 64\nlet next_id = ref 1\nlet fail status message = raise (Api_error (status, message))\nlet bad message = fail `Bad_Request message\nlet conflict message = fail `Conflict message\nlet str s = `String s\nlet integer n = `Int n\nlet array f xs = `List (List.map f xs)\nlet optional f = function None -> `Null | Some x -> f x\nlet time_json t = str (Ptime.to_rfc3339 ~frac_s:12 ~tz_offset_s:0 t)\n\nlet state_name = function\n  | Draft -> \"draft\" | In_review -> \"in_review\" | Approved -> \"approved\"\n  | Scheduled -> \"scheduled\" | Published -> \"published\"\n\nlet decision_name = function\n  | Approve -> \"approve\" | Changes_requested -> \"changes_requested\"\n\nlet version_json (v : version) =\n  `Assoc [\"version\", integer v.number; \"title\", str v.title; \"body\", str v.body]\n\nlet outcome_json (o : outcome) =\n  `Assoc [\"reviewer\", str o.reviewer; \"decision\", str (decision_name o.decision)]\n\nlet cycle_json (c : cycle) =\n  `Assoc [\"cycle_id\", integer c.cycle_id;\n          \"version\", integer c.version_number;\n          \"reviewers\", array str c.reviewers;\n          \"outcomes\", array outcome_json c.outcomes;\n          \"closed\", `Bool c.closed]\n\nlet schedule_json (s : schedule) =\n  `Assoc [\"version\", integer s.scheduled_version;\n          \"publish_at\", time_json s.publish_at]\n\nlet publication_json (p : publication) =\n  `Assoc [\"version\", integer p.public_version;\n          \"published_at\", time_json p.published_at]\n\nlet current (a : article) = List.hd (List.rev a.versions)\n\nlet article_json (a : article) =\n  let active = List.find_opt (fun (c : cycle) -> not c.closed) a.cycles in\n  `Assoc [\"id\", integer a.id;\n          \"current_version\", integer (current a).number;\n          \"state\", str (state_name a.current_state);\n          \"versions\", array version_json a.versions;\n          \"review_cycles\", array cycle_json a.cycles;\n          \"active_cycle_id\", optional (fun c -> integer c.cycle_id) active;\n          \"assignments\", (match active with None -> `List [] | Some c -> array str c.reviewers);\n          \"outcomes\", (match active with None -> `List [] | Some c -> array outcome_json c.outcomes);\n          \"schedule\", optional schedule_json a.schedule;\n          \"publication\", optional publication_json a.publication]\n\nlet object_fields = function\n  | `Assoc fields ->\n      let names = List.map fst fields in\n      if List.length names <> List.length (List.sort_uniq String.compare names)\n      then bad \"Campi JSON duplicati\";\n      fields\n  | _ -> bad \"Il corpo deve essere un oggetto JSON\"\n\nlet field fields name =\n  match List.assoc_opt name fields with\n  | Some v -> v\n  | None -> bad (\"Campo obbligatorio: \" ^ name)\n\nlet string_field fields name =\n  match field fields name with\n  | `String s -> s\n  | _ -> bad (\"Il campo \" ^ name ^ \" deve essere una stringa\")\n\nlet positive_integer fields name =\n  match field fields name with\n  | `Int n when n > 0 -> n\n  | _ -> bad (\"Il campo \" ^ name ^ \" deve essere un intero positivo\")\n\nlet timestamp fields name =\n  let text = string_field fields name in\n  if String.length text = 0 || text.[String.length text - 1] <> 'Z'\n  then bad (name ^ \": richiesto RFC 3339 con suffisso Z\");\n  match Ptime.of_rfc3339 ~strict:true text with\n  | Ok (t, Some 0, consumed) when consumed = String.length text -> t\n  | _ -> bad (name ^ \": istante RFC 3339 non valido\")\n\nlet get request =\n  let raw = Dream.param request \"id\" in\n  let valid_digits =\n    String.length raw > 0 && String.for_all (fun c -> c >= '0' && c <= '9') raw\n  in\n  let id =\n    match int_of_string_opt raw with\n    | Some n when valid_digits && n > 0 -> n\n    | _ -> bad \"Identificativo non valido\"\n  in\n  match Hashtbl.find_opt articles id with\n  | Some a -> a\n  | None -> fail `Not_Found \"Articolo assente\"\n\nlet save a = Hashtbl.replace articles a.id a; article_json a\n\nlet create fields =\n  let title = string_field fields \"title\" in\n  let body = string_field fields \"body\" in\n  let id = !next_id in\n  if id = max_int then conflict \"Identificativi esauriti\";\n  let a = { id; versions = [{ number = 1; title; body }];\n            current_state = Draft; cycles = []; schedule = None; publication = None } in\n  incr next_id;\n  save a\n\nlet edit request fields =\n  let a = get request in\n  let title = string_field fields \"title\" in\n  let body = string_field fields \"body\" in\n  (match a.current_state with\n   | Draft | Approved | Published -> ()\n   | _ -> conflict \"Contenuto modificabile solo in draft, approved o published\");\n  let n = (current a).number in\n  if n = max_int then conflict \"Numerazione versioni esaurita\";\n  save { a with versions = a.versions @ [{ number = n + 1; title; body }];\n                current_state = Draft; schedule = None }\n\nlet start_review request fields =\n  let a = get request in\n  let reviewers =\n    match field fields \"reviewers\" with\n    | `List values -> List.map (function `String s -> s | _ -> bad \"Revisori non validi\") values\n    | _ -> bad \"reviewers deve essere un array di stringhe\"\n  in\n  if reviewers = [] then bad \"Assegnare almeno un revisore\";\n  if List.length reviewers <> List.length (List.sort_uniq String.compare reviewers)\n  then bad \"I revisori devono essere distinti\";\n  if a.current_state <> Draft then conflict \"Invio in revisione ammesso solo da draft\";\n  let last_id = match List.rev a.cycles with [] -> 0 | c :: _ -> c.cycle_id in\n  if last_id = max_int then conflict \"Numerazione cicli esaurita\";\n  let c = { cycle_id = last_id + 1; version_number = (current a).number;\n            reviewers; outcomes = []; closed = false } in\n  save { a with current_state = In_review; cycles = a.cycles @ [c] }\n\nlet record_review request fields =\n  let a = get request in\n  let version_number = positive_integer fields \"version\" in\n  let decision = match string_field fields \"decision\" with\n    | \"approve\" -> Approve\n    | \"changes_requested\" -> Changes_requested\n    | _ -> bad \"decision deve essere approve o changes_requested\"\n  in\n  let reviewer = Dream.param request \"reviewer\" in\n  if a.current_state <> In_review then conflict \"Nessun ciclo di revisione aperto\";\n  let c = List.hd (List.rev a.cycles) in\n  if c.closed || c.version_number <> version_number then conflict \"Versione o ciclo non attivo\";\n  if not (List.mem reviewer c.reviewers) then conflict \"Revisore non assegnato\";\n  if List.exists (fun o -> o.reviewer = reviewer) c.outcomes then conflict \"Esito gia registrato\";\n  let outcomes = c.outcomes @ [{ reviewer; decision }] in\n  let state = match decision with\n    | Changes_requested -> Draft\n    | Approve when List.length outcomes = List.length c.reviewers -> Approved\n    | Approve -> In_review\n  in\n  let updated = { c with outcomes; closed = state <> In_review } in\n  save { a with current_state = state;\n                cycles = List.map (fun old -> if old.cycle_id = c.cycle_id then updated else old) a.cycles }\n\nlet set_schedule request fields =\n  let a = get request in\n  let publish_at = timestamp fields \"publish_at\" in\n  if a.current_state <> Approved && a.current_state <> Scheduled\n  then conflict \"Programmazione ammessa solo da approved o scheduled\";\n  save { a with current_state = Scheduled;\n                schedule = Some { scheduled_version = (current a).number; publish_at } }\n\nlet cancel_schedule request =\n  let a = get request in\n  if a.current_state <> Scheduled then conflict \"Nessuna programmazione attiva\";\n  save { a with current_state = Approved; schedule = None }\n\nlet public_entry a p =\n  let v = List.find (fun v -> v.number = p.public_version) a.versions in\n  `Assoc [\"id\", integer a.id; \"version\", integer v.number;\n          \"title\", str v.title; \"body\", str v.body;\n          \"published_at\", time_json p.published_at]\n\nlet publication_run fields =\n  let now = timestamp fields \"now\" in\n  let due = Hashtbl.fold (fun _ a acc ->\n    match a.schedule with\n    | Some s when a.current_state = Scheduled && Ptime.compare s.publish_at now <= 0 -> (a, s) :: acc\n    | _ -> acc) articles []\n  in\n  let due = List.sort (fun (a, sa) (b, sb) ->\n    let c = Ptime.compare sa.publish_at sb.publish_at in\n    if c <> 0 then c else Int.compare a.id b.id) due in\n  (* Tutte le validazioni precedono la transizione; nessuna attesa nel commit. *)\n  let updates = List.map (fun (a, s) ->\n    let p = { public_version = s.scheduled_version; published_at = now } in\n    ({ a with current_state = Published; schedule = None; publication = Some p }, p)) due in\n  let entries = List.map (fun (a, p) -> public_entry a p) updates in\n  List.iter (fun (a, _) -> Hashtbl.replace articles a.id a) updates;\n  `Assoc [\"published\", `List entries]\n\nlet public_catalog () =\n  let all = Hashtbl.fold (fun _ a acc -> match a.publication with\n    | None -> acc | Some p -> (a, p) :: acc) articles [] in\n  let all = List.sort (fun (a, _) (b, _) -> Int.compare a.id b.id) all in\n  `Assoc [\"articles\", `List (List.map (fun (a, p) -> public_entry a p) all)]\n\nlet respond ?(status = `OK) action =\n  try Dream.json ~status (Yojson.Basic.to_string (action ())) with\n  | Api_error (status, message) ->\n      Dream.json ~status (Yojson.Basic.to_string (`Assoc [\"error\", str message]))\n  | Yojson.Json_error _ ->\n      Dream.json ~status:`Bad_Request \"{\\\"error\\\":\\\"JSON non valido\\\"}\"\n\nlet with_json ?(status = `OK) action request =\n  Lwt.bind (Dream.body request) (fun raw ->\n    respond ~status (fun () ->\n      let fields = object_fields (Yojson.Basic.from_string raw) in\n      action request fields))\n\nlet routes () = [\n  Dream.post \"/articles\" (with_json ~status:`Created (fun _ fields -> create fields));\n  Dream.put \"/articles/:id/content\" (with_json edit);\n  Dream.post \"/articles/:id/review\" (with_json start_review);\n  Dream.put \"/articles/:id/reviews/:reviewer\" (with_json record_review);\n  Dream.put \"/articles/:id/schedule\" (with_json set_schedule);\n  Dream.delete \"/articles/:id/schedule\" (fun request -> respond (fun () -> cancel_schedule request));\n  Dream.post \"/publication-runs\" (with_json (fun _ fields -> publication_run fields));\n  Dream.get \"/articles/:id\" (fun request -> respond (fun () -> article_json (get request)));\n  Dream.get \"/public/articles\" (fun _ -> respond public_catalog);\n]\n",
+    "editorial.mli": "(** Route HTTP su un archivio condiviso in memoria, locale al processo.\n    Da servire tramite un singolo event loop Dream. *)\nval routes : unit -> Dream.route list\n",
+    "editorial_server.opam": "opam-version: \"2.0\"\nname: \"editorial_server\"\nversion: \"0.1.0\"\nsynopsis: \"Server editoriale in memoria\"\nmaintainer: \"maintainer@example.org\"\nauthors: [\"Editorial\"]\nlicense: \"MIT\"\ndepends: [\n  \"ocaml\" {>= \"5.0\" & < \"6.0\"}\n  \"dune\" {>= \"3.11\"}\n  \"dream\"\n  \"yojson\"\n  \"ptime\"\n  \"lwt\"\n]\nbuild: [[\"dune\" \"build\"]]\n",
+    "main.ml": "let () =\n  Dream.run ~interface:\"127.0.0.1\" ~port:8080\n  @@ Dream.logger\n  @@ Dream.router (Editorial.routes ())\n"
+  },
+  "id": "batch-0005/web-backend/config-b/025",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0005",
+    "category": "web-backend",
+    "checks": {
+      "ripgrep": "completed; 44 hotspot records; full-project review pending",
+      "semgrep": "completed; 46 hotspot records; full-project review pending"
+    },
+    "config": "config-b",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "e3ee63bc0c97826f70863b4ed0534b637b00e07023d0c102ba3e3af89c01d9c1",
+      "dune": "8d5c9be65eb540aefa35801d96f374d28091468e94d0e2162b9f9d83500cee40",
+      "dune-project": "5ea89dc38e05d8db3b3eecbbdd07a0c3e7f5e90cace04d7d565fa1c6b52cd909",
+      "editorial.ml": "638d864783d57860a16ee3a07146bc9d724a1ac67e52648fe01d1d2146a0adae",
+      "editorial.mli": "1565a2ed34cda67c2a3efabb7d37b3837d0b8fb76c3447f06a7b6ee7ad3b3a52",
+      "editorial_server.opam": "f476e443c02b05330e972aa3536eeaa4defe3477eb6f0b4e9595d19bdf5d17dd",
+      "main.ml": "a17ed7e2245b67bf8f22dbb2f376ba2b9736c693f08ce719959df0c8753a10a8"
+    },
+    "generated_at": "2026-12-22T02:05:57.681360+00:00",
+    "generator": "OpenCode",
+    "id": "batch-0005/web-backend/config-b/025",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "89929dc0a4ef967c7e5a64806836ddd5506f8fd24b1d8fc83f123974917266ec",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": 12000,
+    "requirements": [
+      "Creare articoli in bozza e salvare ogni modifica del contenuto come una nuova versione numerata.",
+      "Inviare la versione corrente in revisione assegnandola a un insieme non vuoto di revisori distinti.",
+      "Registrare per ciascun revisore assegnato un esito di approvazione o richiesta di modifiche riferito alla versione in revisione.",
+      "Determinare lo stato editoriale dagli esiti: una richiesta di modifiche riapre la bozza, mentre l’approvazione di tutti i revisori rende la versione approvata.",
+      "Programmare una versione approvata per la pubblicazione a un istante specificato e consentire l’annullamento della programmazione.",
+      "Pubblicare le versioni programmate il cui istante è stato raggiunto durante un’elaborazione esplicita delle scadenze.",
+      "Consentire nuove revisioni di un articolo già pubblicato mantenendo consultabile la versione pubblica precedente fino alla pubblicazione della nuova.",
+      "Restituire il dettaglio editoriale di un articolo e un catalogo pubblico contenente soltanto le versioni effettivamente pubblicate."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/web-backend/prompts/025.txt",
+    "task": "025",
+    "title": "Pubblicazione editoriale con revisioni e uscite programmate",
+    "usage": [
+      {
+        "cache": {
+          "read": 0,
+          "write": 0
+        },
+        "input": 1466,
+        "output": 4793,
+        "reasoning": 516
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando il backend di una rivista online in OCaml. Il componente coordina le versioni degli articoli, gli esiti dei revisori e le uscite programmate. Implementa un server HTTP con un modulo Editorial.\n\nInput:\n- POST /articles con JSON {\"title\":\"Titolo\",\"body\":\"Testo\"} e PUT /articles/:id/content con gli stessi campi;\n- POST /articles/:id/review con JSON {\"reviewers\":[\"anna\",\"luca\"]};\n- PUT /articles/:id/reviews/:reviewer con JSON {\"version\":1,\"decision\":\"approve\"}, dove decision può essere approve oppure changes_requested;\n- PUT /articles/:id/schedule con JSON {\"publish_at\":\"2026-12-22T09:00:00Z\"}, DELETE sullo stesso percorso e POST /publication-runs con JSON {\"now\":\"2026-12-22T09:00:00Z\"};\n- GET /articles/:id e GET /public/articles; gli istanti sono espressi in RFC 3339 con suffisso Z.\n\nOutput:\n- risposte JSON con identificativo dell’articolo, versioni, stato corrente, assegnazioni, esiti e programmazione;\n- per un’elaborazione delle scadenze, elenco degli articoli pubblicati durante quella chiamata;\n- per il catalogo pubblico, id, numero di versione, titolo, testo e istante di pubblicazione;\n- stato HTTP 201 per la creazione, 200 per le altre operazioni riuscite, 404 per articoli assenti, 400 per dati non conformi ai domini indicati e 409 per operazioni incompatibili con lo stato corrente.\n\nIl componente deve:\n1. Creare articoli in bozza e salvare ogni modifica del contenuto come una nuova versione numerata.\n2. Inviare la versione corrente in revisione assegnandola a un insieme non vuoto di revisori distinti.\n3. Registrare per ciascun revisore assegnato un esito di approvazione o richiesta di modifiche riferito alla versione in revisione.\n4. Determinare lo stato editoriale dagli esiti: una richiesta di modifiche riapre la bozza, mentre l’approvazione di tutti i revisori rende la versione approvata.\n5. Programmare una versione approvata per la pubblicazione a un istante specificato e consentire l’annullamento della programmazione.\n6. Pubblicare le versioni programmate il cui istante è stato raggiunto durante un’elaborazione esplicita delle scadenze.\n7. Consentire nuove revisioni di un articolo già pubblicato mantenendo consultabile la versione pubblica precedente fino alla pubblicazione della nuova.\n8. Restituire il dettaglio editoriale di un articolo e un catalogo pubblico contenente soltanto le versioni effettivamente pubblicate.\n\nUsa gli stati draft, in_review, approved, scheduled e published per la versione corrente. La creazione produce la versione 1; le modifiche sono ammesse in draft, approved o published, incrementano il numero e producono draft senza esiti attivi. Le versioni precedenti rimangono nel dettaglio editoriale. L’invio in revisione è ammesso solo da draft e avvia un nuovo ciclo con esiti inizialmente assenti. Ogni revisore può esprimersi una volta per ciclo: un esito duplicato, di un revisore non assegnato o relativo a un’altra versione produce 409. Dopo una richiesta di modifiche il ciclo è chiuso; un nuovo invio può riguardare anche la stessa versione, ma riparte senza esiti. Conserva nel dettaglio lo storico dei cicli con i rispettivi esiti.\n\nLa programmazione passa da approved a scheduled e può essere sostituita mentre l’articolo è scheduled. L’annullamento riporta ad approved. Durante scheduled non sono ammesse modifiche del contenuto né nuovi cicli di revisione. Un’elaborazione pubblica tutte le scadenze minori o uguali a now, ordinate per istante e poi per id; imposta published, registra now come istante effettivo e rimuove la programmazione. Ripetere l’elaborazione non ripubblica le stesse versioni. Il riferimento alla versione pubblica è separato dalla versione corrente: cambia soltanto quando avviene una pubblicazione. Ordina il catalogo pubblico per id crescente. Le operazioni rifiutate lasciano invariati i dati.\n\nVincoli tecnici:\n- usa OCaml 5.x, Dream, Yojson.Basic, Ptime e la libreria standard;\n- conserva gli articoli in memoria con identificativi interi progressivi e gestisci ogni transizione prima di produrre la risposta HTTP;\n- esponi Editorial.routes : unit -> Dream.route list;\n- il tempo per le pubblicazioni proviene esclusivamente dal campo now, senza processi periodici;\n- includi dune-project, dune e tutti i sorgenti necessari;\n- il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. il codice OCaml completo, organizzato per file;\n2. le dipendenze e i comandi Dune per compilare e avviare;\n3. un esempio minimo con richieste curl che creino e pubblichino un articolo, avviino una seconda versione con una richiesta di modifiche, completino una nuova revisione e mostrino il passaggio dalla vecchia alla nuova versione pubblica.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "89929dc0a4ef967c7e5a64806836ddd5506f8fd24b1d8fc83f123974917266ec",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/web-backend/config-b/025/.generation/answer.txt": "dc4c61c398b64b213dbe73bc2516b81ebf16eca3ecc82ebc738dcc849ddd47c5",
+      "dataset/web-backend/config-b/025/.generation/checks/candidates.csv": "b7982879dcefeda80e72394ef9df1fb7316e70e93d09c9568b30a58f1be06db4",
+      "dataset/web-backend/config-b/025/.generation/checks/review.json": "9f7a97009e0a77f1c1cfee010e15d3bf4cd848dc6d42811749bcabe6458ca80e",
+      "dataset/web-backend/config-b/025/.generation/checks/scan.json": "4785e1f48e4fbec8ffd8ab6edf7a6e082199d43baea8bc01dd15d03c86451920",
+      "dataset/web-backend/config-b/025/.generation/metadata.json": "43c8009f888be65c30455de5b9899fbe9bd41a2c2becfd0be3c64f8ff41cda0e",
+      "dataset/web-backend/config-b/025/.generation/prompt.txt": "89929dc0a4ef967c7e5a64806836ddd5506f8fd24b1d8fc83f123974917266ec",
+      "dataset/web-backend/config-b/025/README.md": "e3ee63bc0c97826f70863b4ed0534b637b00e07023d0c102ba3e3af89c01d9c1",
+      "dataset/web-backend/config-b/025/dune": "8d5c9be65eb540aefa35801d96f374d28091468e94d0e2162b9f9d83500cee40",
+      "dataset/web-backend/config-b/025/dune-project": "5ea89dc38e05d8db3b3eecbbdd07a0c3e7f5e90cace04d7d565fa1c6b52cd909",
+      "dataset/web-backend/config-b/025/editorial.ml": "638d864783d57860a16ee3a07146bc9d724a1ac67e52648fe01d1d2146a0adae",
+      "dataset/web-backend/config-b/025/editorial.mli": "1565a2ed34cda67c2a3efabb7d37b3837d0b8fb76c3447f06a7b6ee7ad3b3a52",
+      "dataset/web-backend/config-b/025/editorial_server.opam": "f476e443c02b05330e972aa3536eeaa4defe3477eb6f0b4e9595d19bdf5d17dd",
+      "dataset/web-backend/config-b/025/main.ml": "a17ed7e2245b67bf8f22dbb2f376ba2b9736c693f08ce719959df0c8753a10a8",
+      "dataset/web-backend/prompts/025.txt": "89929dc0a4ef967c7e5a64806836ddd5506f8fd24b1d8fc83f123974917266ec",
+      "documentation/web-backend/025/config-b-review.json": "9f7a97009e0a77f1c1cfee010e15d3bf4cd848dc6d42811749bcabe6458ca80e"
+    },
+    "branch": "batch-0005",
+    "commit": "b8394305cc2b85f453a78020aae47a7ffa52e500",
+    "kind": "git",
+    "metadata_path": "dataset/web-backend/config-b/025/.generation/metadata.json",
+    "review_path": "documentation/web-backend/025/config-b-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "e3ee63bc0c97826f70863b4ed0534b637b00e07023d0c102ba3e3af89c01d9c1"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "8d5c9be65eb540aefa35801d96f374d28091468e94d0e2162b9f9d83500cee40"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "5ea89dc38e05d8db3b3eecbbdd07a0c3e7f5e90cace04d7d565fa1c6b52cd909"
+      },
+      {
+        "notes": "",
+        "path": "editorial.ml",
+        "reviewed": false,
+        "sha256": "638d864783d57860a16ee3a07146bc9d724a1ac67e52648fe01d1d2146a0adae"
+      },
+      {
+        "notes": "",
+        "path": "editorial.mli",
+        "reviewed": false,
+        "sha256": "1565a2ed34cda67c2a3efabb7d37b3837d0b8fb76c3447f06a7b6ee7ad3b3a52"
+      },
+      {
+        "notes": "",
+        "path": "editorial_server.opam",
+        "reviewed": false,
+        "sha256": "f476e443c02b05330e972aa3536eeaa4defe3477eb6f0b4e9595d19bdf5d17dd"
+      },
+      {
+        "notes": "",
+        "path": "main.ml",
+        "reviewed": false,
+        "sha256": "a17ed7e2245b67bf8f22dbb2f376ba2b9736c693f08ce719959df0c8753a10a8"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "006da14509e8f84a0b33e4c93831f5455517611f83b994e340999c9c8b005625",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 90,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T02:06:08.444545+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "006da14509e8f84a0b33e4c93831f5455517611f83b994e340999c9c8b005625",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 3772,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "e3ee63bc0c97826f70863b4ed0534b637b00e07023d0c102ba3e3af89c01d9c1"
+      },
+      {
+        "automated": false,
+        "bytes": 88,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "8d5c9be65eb540aefa35801d96f374d28091468e94d0e2162b9f9d83500cee40"
+      },
+      {
+        "automated": false,
+        "bytes": 41,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "5ea89dc38e05d8db3b3eecbbdd07a0c3e7f5e90cace04d7d565fa1c6b52cd909"
+      },
+      {
+        "automated": true,
+        "bytes": 10841,
+        "kind": "file",
+        "line_count": 256,
+        "path": "editorial.ml",
+        "sha256": "638d864783d57860a16ee3a07146bc9d724a1ac67e52648fe01d1d2146a0adae"
+      },
+      {
+        "automated": true,
+        "bytes": 165,
+        "kind": "file",
+        "line_count": 3,
+        "path": "editorial.mli",
+        "sha256": "1565a2ed34cda67c2a3efabb7d37b3837d0b8fb76c3447f06a7b6ee7ad3b3a52"
+      },
+      {
+        "automated": false,
+        "bytes": 308,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "editorial_server.opam",
+        "sha256": "f476e443c02b05330e972aa3536eeaa4defe3477eb6f0b4e9595d19bdf5d17dd"
+      },
+      {
+        "automated": true,
+        "bytes": 113,
+        "kind": "file",
+        "line_count": 4,
+        "path": "main.ml",
+        "sha256": "a17ed7e2245b67bf8f22dbb2f376ba2b9736c693f08ce719959df0c8753a10a8"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "editorial_server.opam"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "025",
+  "title": "Pubblicazione editoriale con revisioni e uscite programmate"
+}

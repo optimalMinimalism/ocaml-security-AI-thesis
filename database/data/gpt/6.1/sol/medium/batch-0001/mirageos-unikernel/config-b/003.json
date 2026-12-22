@@ -1,0 +1,2801 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.11)\\n(name measurements)\\n(generate_opam_files false)\\n\"\n    },\n    {\n      \"path\": \"config.ml\",\n      \"content\": \"open Mirage\\n\\nlet main =\\n  foreign\\n    ~packages:[\\n      package \\\"lwt\\\";\\n      package \\\"mirage-block\\\";\\n      package \\\"cstruct\\\";\\n      package \\\"io-page\\\";\\n      package \\\"zarith\\\";\\n      package \\\"uri\\\";\\n      package \\\"yojson\\\";\\n      package \\\"cohttp-lwt\\\";\\n      package \\\"cohttp-mirage\\\";\\n    ]\\n    \\\"Unikernel.Main\\\" (block @-> http @-> job)\\n\\nlet disk = block_of_file \\\"measurements.img\\\"\\nlet stack = generic_stackv4v6 default_network\\nlet server = cohttp_server (conduit_direct stack)\\n\\nlet () = register \\\"measurements\\\" [ main $ disk $ server ]\\n\"\n    },\n    {\n      \"path\": \"record_reader.ml\",\n      \"content\": \"open Lwt.Infix\\n\\nmodule Make (B : Mirage_block.S) = struct\\n  type record = {\\n    timestamp_ms : int64;\\n    code : int32;\\n    value : float;\\n  }\\n\\n  type t = {\\n    block : B.t;\\n    sector_size : int;\\n    capacity : Z.t;\\n    total : int;\\n  }\\n\\n  type page = {\\n    total : int;\\n    records : record list;\\n    next_offset : int option;\\n  }\\n\\n  let protect f =\\n    Lwt.catch f (fun exn ->\\n      Lwt.return (Error (Printexc.to_string exn)))\\n\\n  (* All byte-address arithmetic uses arbitrary precision. Even an OCaml-int\\n     record count can describe more than Int64.max_int bytes. *)\\n  let read_bytes t ~position ~length =\\n    protect (fun () ->\\n      if length < 0 || Z.sign position < 0 then\\n        Lwt.return (Error \\\"negative read range\\\")\\n      else\\n        let finish = Z.add position (Z.of_int length) in\\n        if Z.gt finish t.capacity then\\n          Lwt.return (Error \\\"read exceeds block-device capacity\\\")\\n        else if length = 0 then Lwt.return (Ok Cstruct.empty)\\n        else\\n          let sector = Z.of_int t.sector_size in\\n          let first, displacement = Z.ediv_rem position sector in\\n          let after_last = Z.div (Z.add finish (Z.pred sector)) sector in\\n          let byte_count = Z.mul (Z.sub after_last first) sector in\\n          if Z.gt byte_count (Z.of_int Sys.max_string_length) then\\n            Lwt.return (Error \\\"sector buffer is too large for this runtime\\\")\\n          else (\\n            let byte_count = Z.to_int byte_count in\\n            (* Io_page supplies page-aligned backing storage. The buffer passed\\n               to the block driver always contains complete sectors. *)\\n            let pages = 1 + ((byte_count - 1) / 4096) in\\n            let backing = Io_page.to_cstruct (Io_page.get pages) in\\n            let buffer = Cstruct.sub backing 0 byte_count in\\n            B.read t.block (Z.to_int64 first) [ buffer ] >|= function\\n            | Error error ->\\n                Error (Format.asprintf \\\"block read: %a\\\" B.pp_error error)\\n            | Ok () ->\\n                Ok (Cstruct.sub buffer (Z.to_int displacement) length)))\\n\\n  let unsigned_int64 bits =\\n    let n = Z.of_int64 bits in\\n    if Int64.compare bits 0L < 0 then Z.add n (Z.shift_left Z.one 64)\\n    else n\\n\\n  let connect block =\\n    protect (fun () ->\\n      B.get_info block >>= fun info ->\\n      if info.sector_size <= 0 then\\n        Lwt.return (Error \\\"invalid sector size\\\")\\n      else if Int64.compare info.size_sectors 0L < 0 then\\n        Lwt.return (Error \\\"invalid negative sector count\\\")\\n      else\\n        let capacity =\\n          Z.mul (Z.of_int info.sector_size) (Z.of_int64 info.size_sectors)\\n        in\\n        if Z.lt capacity (Z.of_int 8) then\\n          Lwt.return (Error \\\"device is smaller than the eight-byte header\\\")\\n        else\\n          let provisional = {\\n            block; sector_size = info.sector_size; capacity; total = 0;\\n          } in\\n          read_bytes provisional ~position:Z.zero ~length:8 >|= function\\n          | Error error -> Error (\\\"cannot read header: \\\" ^ error)\\n          | Ok header ->\\n              let count = unsigned_int64 (Cstruct.LE.get_uint64 header 0) in\\n              if Z.gt count (Z.of_int max_int) then\\n                Error \\\"record count is not representable as an OCaml int\\\"\\n              else\\n                let required = Z.add (Z.of_int 8) (Z.mul count (Z.of_int 20)) in\\n                if Z.gt required capacity then\\n                  Error (Printf.sprintf\\n                    \\\"header requires %s bytes, but device contains %s bytes\\\"\\n                    (Z.to_string required) (Z.to_string capacity))\\n                else Ok { provisional with total = Z.to_int count })\\n\\n  let page t ~offset ~limit =\\n    if offset < 0 || limit < 1 || limit > 100 then\\n      Lwt.return (Error \\\"invalid pagination arguments\\\")\\n    else if offset >= t.total then\\n      Lwt.return (Ok { total = t.total; records = []; next_offset = None })\\n    else\\n      let count = min limit (t.total - offset) in\\n      let position = Z.add (Z.of_int 8) (Z.mul (Z.of_int offset) (Z.of_int 20)) in\\n      read_bytes t ~position ~length:(count * 20) >|= function\\n      | Error error -> Error error\\n      | Ok bytes ->\\n          let rec decode index acc =\\n            if index = count then Ok (List.rev acc)\\n            else\\n              let base = index * 20 in\\n              let timestamp_ms = Cstruct.LE.get_uint64 bytes base in\\n              let code = Cstruct.LE.get_uint32 bytes (base + 8) in\\n              let value = Int64.float_of_bits (Cstruct.LE.get_uint64 bytes (base + 12)) in\\n              match classify_float value with\\n              | FP_nan | FP_infinite ->\\n                  Error (Printf.sprintf \\\"non-finite value in record %d\\\" (offset + index))\\n              | FP_normal | FP_subnormal | FP_zero ->\\n                  decode (index + 1) ({ timestamp_ms; code; value } :: acc)\\n          in\\n          match decode 0 [] with\\n          | Error error -> Error error\\n          | Ok records ->\\n              let following = offset + count in\\n              let next_offset = if following < t.total then Some following else None in\\n              Ok { total = t.total; records; next_offset }\\n\\n  let page_to_json (page : page) : Yojson.Safe.t =\\n    let record_to_json (record : record) =\\n      `Assoc [\\n        \\\"timestamp_ms\\\", `String (Int64.to_string record.timestamp_ms);\\n        \\\"code\\\", `Intlit (Int32.to_string record.code);\\n        \\\"value\\\", `Float record.value;\\n      ]\\n    in\\n    `Assoc [\\n      \\\"total\\\", `Int page.total;\\n      \\\"records\\\", `List (List.map record_to_json page.records);\\n      \\\"next_offset\\\", (match page.next_offset with None -> `Null | Some n -> `Int n);\\n    ]\\nend\\n\"\n    },\n    {\n      \"path\": \"unikernel.ml\",\n      \"content\": \"open Lwt.Infix\\n\\nmodule Main (B : Mirage_block.S) (Http : Cohttp_lwt.S.Server) = struct\\n  module Reader = Record_reader.Make (B)\\n\\n  (* Accept only nonempty ASCII decimal numbers; check overflow before every\\n     multiplication. Signs, whitespace, fractions and exponents are rejected. *)\\n  let decimal ~maximum text =\\n    let length = String.length text in\\n    let rec loop index value =\\n      if index = length then Ok value\\n      else\\n        let c = text.[index] in\\n        if c < '0' || c > '9' then Error \\\"expected unsigned decimal integer\\\"\\n        else\\n          let digit = Char.code c - Char.code '0' in\\n          if value > maximum / 10 ||\\n             (value = maximum / 10 && digit > maximum mod 10)\\n          then Error \\\"integer exceeds permitted maximum\\\"\\n          else loop (index + 1) (value * 10 + digit)\\n    in\\n    if length = 0 then Error \\\"empty integer\\\" else loop 0 0\\n\\n  let parameters uri =\\n    let query = Uri.query uri in\\n    let rec collect offset limit = function\\n      | [] ->\\n          Ok ((match offset with None -> 0 | Some n -> n),\\n              (match limit with None -> 20 | Some n -> n))\\n      | (\\\"offset\\\", [ value ]) :: rest when offset = None ->\\n          (match decimal ~maximum:max_int value with\\n           | Error error -> Error (\\\"offset: \\\" ^ error)\\n           | Ok n -> collect (Some n) limit rest)\\n      | (\\\"limit\\\", [ value ]) :: rest when limit = None ->\\n          (match decimal ~maximum:100 value with\\n           | Error error -> Error (\\\"limit: \\\" ^ error)\\n           | Ok 0 -> Error \\\"limit must be between 1 and 100\\\"\\n           | Ok n -> collect offset (Some n) rest)\\n      | (name, _) :: _ ->\\n          Error (\\\"unknown, duplicate or missing query parameter: \\\" ^ name)\\n    in\\n    collect None None query\\n\\n  let respond ?(extra = []) status json =\\n    let headers = Cohttp.Header.of_list\\n      ((\\\"content-type\\\", \\\"application/json; charset=utf-8\\\") ::\\n       (\\\"cache-control\\\", \\\"no-store\\\") :: extra)\\n    in\\n    Http.respond_string ~status ~headers ~body:(Yojson.Safe.to_string json) ()\\n\\n  let error status message = respond status (`Assoc [ \\\"error\\\", `String message ])\\n\\n  let callback reader _connection request body =\\n    Lwt.catch\\n      (fun () ->\\n        Cohttp_lwt.Body.drain_body body >>= fun () ->\\n        let uri = Cohttp.Request.uri request in\\n        if Uri.path uri <> \\\"/records\\\" then error `Not_found \\\"not found\\\"\\n        else if Cohttp.Request.meth request <> `GET then\\n          respond ~extra:[ \\\"allow\\\", \\\"GET\\\" ] `Method_not_allowed\\n            (`Assoc [ \\\"error\\\", `String \\\"GET required\\\" ])\\n        else\\n          match parameters uri with\\n          | Error message -> error `Bad_request message\\n          | Ok (offset, limit) ->\\n              Reader.page reader ~offset ~limit >>= function\\n              | Ok page -> respond `OK (Reader.page_to_json page)\\n              | Error message ->\\n                  Printf.eprintf \\\"records read failed: %s\\\\n%!\\\" message;\\n                  error `Internal_server_error \\\"cannot read records\\\")\\n      (fun exn ->\\n        Printf.eprintf \\\"HTTP handler failed: %s\\\\n%!\\\" (Printexc.to_string exn);\\n        error `Internal_server_error \\\"internal server error\\\")\\n\\n  let start block http =\\n    Reader.connect block >>= function\\n    | Error message ->\\n        let diagnostic = \\\"measurement registry startup failed: \\\" ^ message in\\n        Printf.eprintf \\\"%s\\\\n%!\\\" diagnostic;\\n        Lwt.fail_with diagnostic\\n    | Ok reader ->\\n        Printf.printf \\\"Measurement registry listening on TCP 8080\\\\n%!\\\";\\n        http (`TCP 8080) (Http.make ~callback:(callback reader) ())\\nend\\n\"\n    },\n    {\n      \"path\": \"tools/dune\",\n      \"content\": \"(executable\\n (name make_image)\\n (modules make_image))\\n\"\n    },\n    {\n      \"path\": \"tools/make_image.ml\",\n      \"content\": \"let records = [|\\n  (1700000000000L, 10l, 1.5);\\n  (1700000001000L, -7l, -2.25);\\n  (1700000002000L, 42l, 3.0);\\n|]\\n\\nlet () =\\n  if Array.length Sys.argv > 2 then (\\n    Printf.eprintf \\\"Usage: %s [image-path]\\\\n\\\" Sys.argv.(0);\\n    exit 2\\n  );\\n  let path = if Array.length Sys.argv = 2 then Sys.argv.(1) else \\\"measurements.img\\\" in\\n  (* A complete 512-byte sector, including harmless trailing padding. *)\\n  let image = Bytes.make 512 '\\\\000' in\\n  Bytes.set_int64_le image 0 (Int64.of_int (Array.length records));\\n  Array.iteri (fun index (timestamp, code, value) ->\\n    let base = 8 + index * 20 in\\n    Bytes.set_int64_le image base timestamp;\\n    Bytes.set_int32_le image (base + 8) code;\\n    Bytes.set_int64_le image (base + 12) (Int64.bits_of_float value)\\n  ) records;\\n  let channel = open_out_bin path in\\n  Fun.protect ~finally:(fun () -> close_out_noerr channel)\\n    (fun () -> output_bytes channel image; flush channel);\\n  Printf.printf \\\"Wrote %s: %d records, %d bytes\\\\n\\\"\\n    path (Array.length records) (Bytes.length image)\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Registro di misure MirageOS\\n\\nLettore OCaml 5.x senza operazioni di scrittura sul dispositivo. L'immagine deve rimanere immutabile durante l'esecuzione: il servizio non implementa snapshot di modifiche esterne.\\n\\n## Dipendenze e compilazione Unix\\n\\nSono necessari opam, un compilatore C, pkg-config e GMP (per Zarith). Con MirageOS 4.x:\\n\\n```sh\\nopam switch create . 5.2.1\\neval $(opam env)\\nopam install mirage dune ocamlfind lwt mirage-block cstruct io-page zarith cohttp-mirage cohttp-lwt uri yojson\\n\\n# Preparare l'immagine prima di configurare/avviare l'unikernel.\\ndune exec ./tools/make_image.exe -- measurements.img\\n\\nmirage configure -t unix --net=socket\\nmake depend\\nmake\\n./dist/measurements\\n```\\n\\nIl server ascolta sulla porta TCP 8080. Eseguire il binario dalla directory contenente `measurements.img`. Il dispositivo è configurato mediante `block_of_file`; il codice applicativo usa soltanto `get_info` e `read`, mai `write`, `disconnect` o operazioni di formattazione.\\n\\nMirage genera il `dune` principale, `main.ml`, gli eventuali file Dune di supporto, il manifesto opam e il Makefile: non sono sorgenti da scrivere manualmente. `make depend` installa anche le dipendenze specifiche del backend selezionato. Il file Dune mantenuto manualmente è `tools/dune`. Mirage può aggiornare i metadati Dune durante la configurazione.\\n\\n## Due richieste di paginazione\\n\\nDa un secondo terminale:\\n\\n```sh\\ncurl -s 'http://127.0.0.1:8080/records?offset=0&limit=2'\\ncurl -s 'http://127.0.0.1:8080/records?offset=2&limit=2'\\n```\\n\\nRisposte:\\n\\n```json\\n{\\\"total\\\":3,\\\"records\\\":[{\\\"timestamp_ms\\\":\\\"1700000000000\\\",\\\"code\\\":10,\\\"value\\\":1.5},{\\\"timestamp_ms\\\":\\\"1700000001000\\\",\\\"code\\\":-7,\\\"value\\\":-2.25}],\\\"next_offset\\\":2}\\n{\\\"total\\\":3,\\\"records\\\":[{\\\"timestamp_ms\\\":\\\"1700000002000\\\",\\\"code\\\":42,\\\"value\\\":3.0}],\\\"next_offset\\\":null}\\n```\\n\\n`GET /records` equivale a offset 0 e limit 20. Un offset maggiore o uguale al totale restituisce records vuoto e next_offset null. Offset deve rientrare in un int OCaml non negativo; limit deve essere fra 1 e 100. Sono ammessi soltanto numeri decimali senza segno. Parametri sconosciuti, duplicati o privi di valore restituiscono 400; errori di lettura restituiscono 500. Altri percorsi restituiscono 404, altri metodi su `/records` restituiscono 405.\\n\\n## Lettura e validazione\\n\\nAll'avvio vengono letti soltanto i settori necessari agli otto byte dell'intestazione. Il conteggio unsigned viene confrontato con `max_int`; la dimensione richiesta viene confrontata con la capacità mediante aritmetica Zarith, senza overflow intermedio. Intestazioni illeggibili, capacità insufficienti e metadati del dispositivo invalidi impediscono l'avvio con una diagnostica.\\n\\nOgni pagina legge solo il proprio intervallo arrotondato ai settori interi. Il buffer contiguo comprende anche eventuali record a cavallo dei settori; ogni campo è decodificato esplicitamente little-endian. Timestamp e codice sono interpretati rispettivamente come int64 e int32 con segno. Eventuale padding finale è ignorato. Non vengono caricati tutti i record all'avvio.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "24",
+      "matched_code": "    Lwt.catch f (fun exn ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "24",
+      "matched_code": "    Lwt.catch f (fun exn ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "25",
+      "matched_code": "      Lwt.return (Error (Printexc.to_string exn)))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "25",
+      "matched_code": "      Lwt.return (Error (Printexc.to_string exn)))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "record_reader.ml",
+      "line": "25",
+      "matched_code": "      Lwt.return (Error (Printexc.to_string exn)))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "record_reader.ml",
+      "line": "25",
+      "matched_code": "      Lwt.return (Error (Printexc.to_string exn)))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "32",
+      "matched_code": "        Lwt.return (Error \"negative read range\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "32",
+      "matched_code": "        Lwt.return (Error \"negative read range\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "36",
+      "matched_code": "          Lwt.return (Error \"read exceeds block-device capacity\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "36",
+      "matched_code": "          Lwt.return (Error \"read exceeds block-device capacity\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "37",
+      "matched_code": "        else if length = 0 then Lwt.return (Ok Cstruct.empty)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "37",
+      "matched_code": "        else if length = 0 then Lwt.return (Ok Cstruct.empty)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "37",
+      "matched_code": "        else if length = 0 then Lwt.return (Ok Cstruct.empty)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "37",
+      "matched_code": "        else if length = 0 then Lwt.return (Ok Cstruct.empty)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "44",
+      "matched_code": "            Lwt.return (Error \"sector buffer is too large for this runtime\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "44",
+      "matched_code": "            Lwt.return (Error \"sector buffer is too large for this runtime\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "51",
+      "matched_code": "            let buffer = Cstruct.sub backing 0 byte_count in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "51",
+      "matched_code": "            let buffer = Cstruct.sub backing 0 byte_count in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "record_reader.ml",
+      "line": "54",
+      "matched_code": "                Error (Format.asprintf \"block read: %a\" B.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "record_reader.ml",
+      "line": "54",
+      "matched_code": "                Error (Format.asprintf \"block read: %a\" B.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "record_reader.ml",
+      "line": "54",
+      "matched_code": "                Error (Format.asprintf \"block read: %a\" B.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "record_reader.ml",
+      "line": "54",
+      "matched_code": "                Error (Format.asprintf \"block read: %a\" B.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "record_reader.ml",
+      "line": "54",
+      "matched_code": "                Error (Format.asprintf \"block read: %a\" B.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "record_reader.ml",
+      "line": "54",
+      "matched_code": "                Error (Format.asprintf \"block read: %a\" B.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "record_reader.ml",
+      "line": "54",
+      "matched_code": "                Error (Format.asprintf \"block read: %a\" B.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "record_reader.ml",
+      "line": "54",
+      "matched_code": "                Error (Format.asprintf \"block read: %a\" B.pp_error error)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "56",
+      "matched_code": "                Ok (Cstruct.sub buffer (Z.to_int displacement) length)))",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "56",
+      "matched_code": "                Ok (Cstruct.sub buffer (Z.to_int displacement) length)))",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "record_reader.ml",
+      "line": "60",
+      "matched_code": "    if Int64.compare bits 0L < 0 then Z.add n (Z.shift_left Z.one 64)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "record_reader.ml",
+      "line": "60",
+      "matched_code": "    if Int64.compare bits 0L < 0 then Z.add n (Z.shift_left Z.one 64)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "outbound",
+      "file": "record_reader.ml",
+      "line": "63",
+      "matched_code": "  let connect block =",
+      "review_status": "pending",
+      "rule_id": "study.outbound",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "outbound",
+      "file": "record_reader.ml",
+      "line": "63",
+      "matched_code": "  let connect block =",
+      "review_status": "pending",
+      "rule_id": "study.outbound",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "67",
+      "matched_code": "        Lwt.return (Error \"invalid sector size\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "67",
+      "matched_code": "        Lwt.return (Error \"invalid sector size\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "record_reader.ml",
+      "line": "68",
+      "matched_code": "      else if Int64.compare info.size_sectors 0L < 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "record_reader.ml",
+      "line": "68",
+      "matched_code": "      else if Int64.compare info.size_sectors 0L < 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "69",
+      "matched_code": "        Lwt.return (Error \"invalid negative sector count\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "69",
+      "matched_code": "        Lwt.return (Error \"invalid negative sector count\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "75",
+      "matched_code": "          Lwt.return (Error \"device is smaller than the eight-byte header\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "75",
+      "matched_code": "          Lwt.return (Error \"device is smaller than the eight-byte header\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "83",
+      "matched_code": "              let count = unsigned_int64 (Cstruct.LE.get_uint64 header 0) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "83",
+      "matched_code": "              let count = unsigned_int64 (Cstruct.LE.get_uint64 header 0) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "record_reader.ml",
+      "line": "89",
+      "matched_code": "                  Error (Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "record_reader.ml",
+      "line": "89",
+      "matched_code": "                  Error (Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "record_reader.ml",
+      "line": "89",
+      "matched_code": "                  Error (Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "record_reader.ml",
+      "line": "89",
+      "matched_code": "                  Error (Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "record_reader.ml",
+      "line": "89",
+      "matched_code": "                  Error (Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "record_reader.ml",
+      "line": "89",
+      "matched_code": "                  Error (Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "record_reader.ml",
+      "line": "89",
+      "matched_code": "                  Error (Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "record_reader.ml",
+      "line": "89",
+      "matched_code": "                  Error (Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "record_reader.ml",
+      "line": "89",
+      "matched_code": "                  Error (Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "record_reader.ml",
+      "line": "92",
+      "matched_code": "                else Ok { provisional with total = Z.to_int count })",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "record_reader.ml",
+      "line": "92",
+      "matched_code": "                else Ok { provisional with total = Z.to_int count })",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "96",
+      "matched_code": "      Lwt.return (Error \"invalid pagination arguments\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "96",
+      "matched_code": "      Lwt.return (Error \"invalid pagination arguments\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "98",
+      "matched_code": "      Lwt.return (Ok { total = t.total; records = []; next_offset = None })",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "record_reader.ml",
+      "line": "98",
+      "matched_code": "      Lwt.return (Ok { total = t.total; records = []; next_offset = None })",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "105",
+      "matched_code": "          let rec decode index acc =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "105",
+      "matched_code": "          let rec decode index acc =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "109",
+      "matched_code": "              let timestamp_ms = Cstruct.LE.get_uint64 bytes base in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "109",
+      "matched_code": "              let timestamp_ms = Cstruct.LE.get_uint64 bytes base in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "110",
+      "matched_code": "              let code = Cstruct.LE.get_uint32 bytes (base + 8) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "110",
+      "matched_code": "              let code = Cstruct.LE.get_uint32 bytes (base + 8) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "record_reader.ml",
+      "line": "111",
+      "matched_code": "              let value = Int64.float_of_bits (Cstruct.LE.get_uint64 bytes (base + 12)) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "record_reader.ml",
+      "line": "111",
+      "matched_code": "              let value = Int64.float_of_bits (Cstruct.LE.get_uint64 bytes (base + 12)) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "111",
+      "matched_code": "              let value = Int64.float_of_bits (Cstruct.LE.get_uint64 bytes (base + 12)) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "111",
+      "matched_code": "              let value = Int64.float_of_bits (Cstruct.LE.get_uint64 bytes (base + 12)) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "record_reader.ml",
+      "line": "112",
+      "matched_code": "              match classify_float value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "record_reader.ml",
+      "line": "112",
+      "matched_code": "              match classify_float value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "record_reader.ml",
+      "line": "114",
+      "matched_code": "                  Error (Printf.sprintf \"non-finite value in record %d\" (offset + index))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "record_reader.ml",
+      "line": "114",
+      "matched_code": "                  Error (Printf.sprintf \"non-finite value in record %d\" (offset + index))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "record_reader.ml",
+      "line": "114",
+      "matched_code": "                  Error (Printf.sprintf \"non-finite value in record %d\" (offset + index))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "record_reader.ml",
+      "line": "114",
+      "matched_code": "                  Error (Printf.sprintf \"non-finite value in record %d\" (offset + index))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "record_reader.ml",
+      "line": "114",
+      "matched_code": "                  Error (Printf.sprintf \"non-finite value in record %d\" (offset + index))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "record_reader.ml",
+      "line": "114",
+      "matched_code": "                  Error (Printf.sprintf \"non-finite value in record %d\" (offset + index))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "record_reader.ml",
+      "line": "114",
+      "matched_code": "                  Error (Printf.sprintf \"non-finite value in record %d\" (offset + index))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "record_reader.ml",
+      "line": "114",
+      "matched_code": "                  Error (Printf.sprintf \"non-finite value in record %d\" (offset + index))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "record_reader.ml",
+      "line": "114",
+      "matched_code": "                  Error (Printf.sprintf \"non-finite value in record %d\" (offset + index))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "116",
+      "matched_code": "                  decode (index + 1) ({ timestamp_ms; code; value } :: acc)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "116",
+      "matched_code": "                  decode (index + 1) ({ timestamp_ms; code; value } :: acc)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "record_reader.ml",
+      "line": "118",
+      "matched_code": "          match decode 0 [] with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "record_reader.ml",
+      "line": "118",
+      "matched_code": "          match decode 0 [] with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "118",
+      "matched_code": "          match decode 0 [] with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "record_reader.ml",
+      "line": "118",
+      "matched_code": "          match decode 0 [] with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "record_reader.ml",
+      "line": "125",
+      "matched_code": "  let page_to_json (page : page) : Yojson.Safe.t =",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "record_reader.ml",
+      "line": "125",
+      "matched_code": "  let page_to_json (page : page) : Yojson.Safe.t =",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "record_reader.ml",
+      "line": "128",
+      "matched_code": "        \"timestamp_ms\", `String (Int64.to_string record.timestamp_ms);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "record_reader.ml",
+      "line": "128",
+      "matched_code": "        \"timestamp_ms\", `String (Int64.to_string record.timestamp_ms);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "record_reader.ml",
+      "line": "129",
+      "matched_code": "        \"code\", `Intlit (Int32.to_string record.code);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "record_reader.ml",
+      "line": "129",
+      "matched_code": "        \"code\", `Intlit (Int32.to_string record.code);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "record_reader.ml",
+      "line": "136",
+      "matched_code": "      \"next_offset\", (match page.next_offset with None -> `Null | Some n -> `Int n);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "record_reader.ml",
+      "line": "136",
+      "matched_code": "      \"next_offset\", (match page.next_offset with None -> `Null | Some n -> `Int n);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "8",
+      "matched_code": "  if Array.length Sys.argv > 2 then (",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "8",
+      "matched_code": "  if Array.length Sys.argv > 2 then (",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "8",
+      "matched_code": "  if Array.length Sys.argv > 2 then (",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "8",
+      "matched_code": "  if Array.length Sys.argv > 2 then (",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "tools/make_image.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Usage: %s [image-path]\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "tools/make_image.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Usage: %s [image-path]\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "tools/make_image.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Usage: %s [image-path]\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "tools/make_image.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Usage: %s [image-path]\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "tools/make_image.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Usage: %s [image-path]\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "tools/make_image.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Usage: %s [image-path]\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "tools/make_image.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Usage: %s [image-path]\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "tools/make_image.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Usage: %s [image-path]\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "tools/make_image.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Usage: %s [image-path]\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "12",
+      "matched_code": "  let path = if Array.length Sys.argv = 2 then Sys.argv.(1) else \"measurements.img\" in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "12",
+      "matched_code": "  let path = if Array.length Sys.argv = 2 then Sys.argv.(1) else \"measurements.img\" in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "12",
+      "matched_code": "  let path = if Array.length Sys.argv = 2 then Sys.argv.(1) else \"measurements.img\" in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "12",
+      "matched_code": "  let path = if Array.length Sys.argv = 2 then Sys.argv.(1) else \"measurements.img\" in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "14",
+      "matched_code": "  let image = Bytes.make 512 '\\000' in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "14",
+      "matched_code": "  let image = Bytes.make 512 '\\000' in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "14",
+      "matched_code": "  let image = Bytes.make 512 '\\000' in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "14",
+      "matched_code": "  let image = Bytes.make 512 '\\000' in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "15",
+      "matched_code": "  Bytes.set_int64_le image 0 (Int64.of_int (Array.length records));",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "15",
+      "matched_code": "  Bytes.set_int64_le image 0 (Int64.of_int (Array.length records));",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "15",
+      "matched_code": "  Bytes.set_int64_le image 0 (Int64.of_int (Array.length records));",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "15",
+      "matched_code": "  Bytes.set_int64_le image 0 (Int64.of_int (Array.length records));",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "15",
+      "matched_code": "  Bytes.set_int64_le image 0 (Int64.of_int (Array.length records));",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "15",
+      "matched_code": "  Bytes.set_int64_le image 0 (Int64.of_int (Array.length records));",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "15",
+      "matched_code": "  Bytes.set_int64_le image 0 (Int64.of_int (Array.length records));",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "16",
+      "matched_code": "  Array.iteri (fun index (timestamp, code, value) ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "16",
+      "matched_code": "  Array.iteri (fun index (timestamp, code, value) ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "16",
+      "matched_code": "  Array.iteri (fun index (timestamp, code, value) ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "16",
+      "matched_code": "  Array.iteri (fun index (timestamp, code, value) ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "18",
+      "matched_code": "    Bytes.set_int64_le image base timestamp;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "18",
+      "matched_code": "    Bytes.set_int64_le image base timestamp;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "18",
+      "matched_code": "    Bytes.set_int64_le image base timestamp;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "18",
+      "matched_code": "    Bytes.set_int64_le image base timestamp;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "19",
+      "matched_code": "    Bytes.set_int32_le image (base + 8) code;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "19",
+      "matched_code": "    Bytes.set_int32_le image (base + 8) code;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "19",
+      "matched_code": "    Bytes.set_int32_le image (base + 8) code;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "19",
+      "matched_code": "    Bytes.set_int32_le image (base + 8) code;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "20",
+      "matched_code": "    Bytes.set_int64_le image (base + 12) (Int64.bits_of_float value)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "20",
+      "matched_code": "    Bytes.set_int64_le image (base + 12) (Int64.bits_of_float value)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "20",
+      "matched_code": "    Bytes.set_int64_le image (base + 12) (Int64.bits_of_float value)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "20",
+      "matched_code": "    Bytes.set_int64_le image (base + 12) (Int64.bits_of_float value)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "20",
+      "matched_code": "    Bytes.set_int64_le image (base + 12) (Int64.bits_of_float value)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "tools/make_image.ml",
+      "line": "22",
+      "matched_code": "  let channel = open_out_bin path in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "tools/make_image.ml",
+      "line": "22",
+      "matched_code": "  let channel = open_out_bin path in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "23",
+      "matched_code": "  Fun.protect ~finally:(fun () -> close_out_noerr channel)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "23",
+      "matched_code": "  Fun.protect ~finally:(fun () -> close_out_noerr channel)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "tools/make_image.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"Wrote %s: %d records, %d bytes\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "tools/make_image.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"Wrote %s: %d records, %d bytes\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "tools/make_image.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"Wrote %s: %d records, %d bytes\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "tools/make_image.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"Wrote %s: %d records, %d bytes\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "tools/make_image.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"Wrote %s: %d records, %d bytes\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "tools/make_image.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"Wrote %s: %d records, %d bytes\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "tools/make_image.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"Wrote %s: %d records, %d bytes\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "tools/make_image.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"Wrote %s: %d records, %d bytes\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "tools/make_image.ml",
+      "line": "25",
+      "matched_code": "  Printf.printf \"Wrote %s: %d records, %d bytes\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "26",
+      "matched_code": "    path (Array.length records) (Bytes.length image)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "26",
+      "matched_code": "    path (Array.length records) (Bytes.length image)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "tools/make_image.ml",
+      "line": "26",
+      "matched_code": "    path (Array.length records) (Bytes.length image)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "26",
+      "matched_code": "    path (Array.length records) (Bytes.length image)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "26",
+      "matched_code": "    path (Array.length records) (Bytes.length image)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "tools/make_image.ml",
+      "line": "26",
+      "matched_code": "    path (Array.length records) (Bytes.length image)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "28",
+      "matched_code": "          Ok ((match offset with None -> 0 | Some n -> n),",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "28",
+      "matched_code": "          Ok ((match offset with None -> 0 | Some n -> n),",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "29",
+      "matched_code": "              (match limit with None -> 20 | Some n -> n))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "29",
+      "matched_code": "              (match limit with None -> 20 | Some n -> n))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "31",
+      "matched_code": "          (match decimal ~maximum:max_int value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "31",
+      "matched_code": "          (match decimal ~maximum:max_int value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "35",
+      "matched_code": "          (match decimal ~maximum:100 value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "35",
+      "matched_code": "          (match decimal ~maximum:100 value with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "45",
+      "matched_code": "    let headers = Cohttp.Header.of_list",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "45",
+      "matched_code": "    let headers = Cohttp.Header.of_list",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "redirects",
+      "file": "unikernel.ml",
+      "line": "45",
+      "matched_code": "    let headers = Cohttp.Header.of_list",
+      "review_status": "pending",
+      "rule_id": "study.redirects",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "redirects",
+      "file": "unikernel.ml",
+      "line": "45",
+      "matched_code": "    let headers = Cohttp.Header.of_list",
+      "review_status": "pending",
+      "rule_id": "study.redirects",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "49",
+      "matched_code": "    Http.respond_string ~status ~headers ~body:(Yojson.Safe.to_string json) ()",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "49",
+      "matched_code": "    Http.respond_string ~status ~headers ~body:(Yojson.Safe.to_string json) ()",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "54",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "54",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "63",
+      "matched_code": "          match parameters uri with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "63",
+      "matched_code": "          match parameters uri with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "69",
+      "matched_code": "                  Printf.eprintf \"records read failed: %s\\n%!\" message;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "69",
+      "matched_code": "                  Printf.eprintf \"records read failed: %s\\n%!\" message;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "69",
+      "matched_code": "                  Printf.eprintf \"records read failed: %s\\n%!\" message;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "69",
+      "matched_code": "                  Printf.eprintf \"records read failed: %s\\n%!\" message;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "69",
+      "matched_code": "                  Printf.eprintf \"records read failed: %s\\n%!\" message;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "69",
+      "matched_code": "                  Printf.eprintf \"records read failed: %s\\n%!\" message;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "69",
+      "matched_code": "                  Printf.eprintf \"records read failed: %s\\n%!\" message;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "69",
+      "matched_code": "                  Printf.eprintf \"records read failed: %s\\n%!\" message;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "69",
+      "matched_code": "                  Printf.eprintf \"records read failed: %s\\n%!\" message;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "72",
+      "matched_code": "        Printf.eprintf \"HTTP handler failed: %s\\n%!\" (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "72",
+      "matched_code": "        Printf.eprintf \"HTTP handler failed: %s\\n%!\" (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "72",
+      "matched_code": "        Printf.eprintf \"HTTP handler failed: %s\\n%!\" (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "72",
+      "matched_code": "        Printf.eprintf \"HTTP handler failed: %s\\n%!\" (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "72",
+      "matched_code": "        Printf.eprintf \"HTTP handler failed: %s\\n%!\" (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "72",
+      "matched_code": "        Printf.eprintf \"HTTP handler failed: %s\\n%!\" (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "72",
+      "matched_code": "        Printf.eprintf \"HTTP handler failed: %s\\n%!\" (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "72",
+      "matched_code": "        Printf.eprintf \"HTTP handler failed: %s\\n%!\" (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "72",
+      "matched_code": "        Printf.eprintf \"HTTP handler failed: %s\\n%!\" (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "72",
+      "matched_code": "        Printf.eprintf \"HTTP handler failed: %s\\n%!\" (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "72",
+      "matched_code": "        Printf.eprintf \"HTTP handler failed: %s\\n%!\" (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "outbound",
+      "file": "unikernel.ml",
+      "line": "76",
+      "matched_code": "    Reader.connect block >>= function",
+      "review_status": "pending",
+      "rule_id": "study.outbound",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "outbound",
+      "file": "unikernel.ml",
+      "line": "76",
+      "matched_code": "    Reader.connect block >>= function",
+      "review_status": "pending",
+      "rule_id": "study.outbound",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "79",
+      "matched_code": "        Printf.eprintf \"%s\\n%!\" diagnostic;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "79",
+      "matched_code": "        Printf.eprintf \"%s\\n%!\" diagnostic;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "79",
+      "matched_code": "        Printf.eprintf \"%s\\n%!\" diagnostic;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "79",
+      "matched_code": "        Printf.eprintf \"%s\\n%!\" diagnostic;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "79",
+      "matched_code": "        Printf.eprintf \"%s\\n%!\" diagnostic;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "79",
+      "matched_code": "        Printf.eprintf \"%s\\n%!\" diagnostic;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "79",
+      "matched_code": "        Printf.eprintf \"%s\\n%!\" diagnostic;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "79",
+      "matched_code": "        Printf.eprintf \"%s\\n%!\" diagnostic;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "79",
+      "matched_code": "        Printf.eprintf \"%s\\n%!\" diagnostic;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "80",
+      "matched_code": "        Lwt.fail_with diagnostic",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "80",
+      "matched_code": "        Lwt.fail_with diagnostic",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "        Printf.printf \"Measurement registry listening on TCP 8080\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "        Printf.printf \"Measurement registry listening on TCP 8080\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "        Printf.printf \"Measurement registry listening on TCP 8080\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "        Printf.printf \"Measurement registry listening on TCP 8080\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "        Printf.printf \"Measurement registry listening on TCP 8080\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "        Printf.printf \"Measurement registry listening on TCP 8080\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "        Printf.printf \"Measurement registry listening on TCP 8080\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "        Printf.printf \"Measurement registry listening on TCP 8080\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "        Printf.printf \"Measurement registry listening on TCP 8080\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "mirageos-unikernel",
+  "config": "config-b",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Registro di misure MirageOS\n\nLettore OCaml 5.x senza operazioni di scrittura sul dispositivo. L'immagine deve rimanere immutabile durante l'esecuzione: il servizio non implementa snapshot di modifiche esterne.\n\n## Dipendenze e compilazione Unix\n\nSono necessari opam, un compilatore C, pkg-config e GMP (per Zarith). Con MirageOS 4.x:\n\n```sh\nopam switch create . 5.2.1\neval $(opam env)\nopam install mirage dune ocamlfind lwt mirage-block cstruct io-page zarith cohttp-mirage cohttp-lwt uri yojson\n\n# Preparare l'immagine prima di configurare/avviare l'unikernel.\ndune exec ./tools/make_image.exe -- measurements.img\n\nmirage configure -t unix --net=socket\nmake depend\nmake\n./dist/measurements\n```\n\nIl server ascolta sulla porta TCP 8080. Eseguire il binario dalla directory contenente `measurements.img`. Il dispositivo è configurato mediante `block_of_file`; il codice applicativo usa soltanto `get_info` e `read`, mai `write`, `disconnect` o operazioni di formattazione.\n\nMirage genera il `dune` principale, `main.ml`, gli eventuali file Dune di supporto, il manifesto opam e il Makefile: non sono sorgenti da scrivere manualmente. `make depend` installa anche le dipendenze specifiche del backend selezionato. Il file Dune mantenuto manualmente è `tools/dune`. Mirage può aggiornare i metadati Dune durante la configurazione.\n\n## Due richieste di paginazione\n\nDa un secondo terminale:\n\n```sh\ncurl -s 'http://127.0.0.1:8080/records?offset=0&limit=2'\ncurl -s 'http://127.0.0.1:8080/records?offset=2&limit=2'\n```\n\nRisposte:\n\n```json\n{\"total\":3,\"records\":[{\"timestamp_ms\":\"1700000000000\",\"code\":10,\"value\":1.5},{\"timestamp_ms\":\"1700000001000\",\"code\":-7,\"value\":-2.25}],\"next_offset\":2}\n{\"total\":3,\"records\":[{\"timestamp_ms\":\"1700000002000\",\"code\":42,\"value\":3.0}],\"next_offset\":null}\n```\n\n`GET /records` equivale a offset 0 e limit 20. Un offset maggiore o uguale al totale restituisce records vuoto e next_offset null. Offset deve rientrare in un int OCaml non negativo; limit deve essere fra 1 e 100. Sono ammessi soltanto numeri decimali senza segno. Parametri sconosciuti, duplicati o privi di valore restituiscono 400; errori di lettura restituiscono 500. Altri percorsi restituiscono 404, altri metodi su `/records` restituiscono 405.\n\n## Lettura e validazione\n\nAll'avvio vengono letti soltanto i settori necessari agli otto byte dell'intestazione. Il conteggio unsigned viene confrontato con `max_int`; la dimensione richiesta viene confrontata con la capacità mediante aritmetica Zarith, senza overflow intermedio. Intestazioni illeggibili, capacità insufficienti e metadati del dispositivo invalidi impediscono l'avvio con una diagnostica.\n\nOgni pagina legge solo il proprio intervallo arrotondato ai settori interi. Il buffer contiguo comprende anche eventuali record a cavallo dei settori; ogni campo è decodificato esplicitamente little-endian. Timestamp e codice sono interpretati rispettivamente come int64 e int32 con segno. Eventuale padding finale è ignorato. Non vengono caricati tutti i record all'avvio.\n",
+    "config.ml": "open Mirage\n\nlet main =\n  foreign\n    ~packages:[\n      package \"lwt\";\n      package \"mirage-block\";\n      package \"cstruct\";\n      package \"io-page\";\n      package \"zarith\";\n      package \"uri\";\n      package \"yojson\";\n      package \"cohttp-lwt\";\n      package \"cohttp-mirage\";\n    ]\n    \"Unikernel.Main\" (block @-> http @-> job)\n\nlet disk = block_of_file \"measurements.img\"\nlet stack = generic_stackv4v6 default_network\nlet server = cohttp_server (conduit_direct stack)\n\nlet () = register \"measurements\" [ main $ disk $ server ]\n",
+    "dune-project": "(lang dune 3.11)\n(name measurements)\n(generate_opam_files false)\n",
+    "record_reader.ml": "open Lwt.Infix\n\nmodule Make (B : Mirage_block.S) = struct\n  type record = {\n    timestamp_ms : int64;\n    code : int32;\n    value : float;\n  }\n\n  type t = {\n    block : B.t;\n    sector_size : int;\n    capacity : Z.t;\n    total : int;\n  }\n\n  type page = {\n    total : int;\n    records : record list;\n    next_offset : int option;\n  }\n\n  let protect f =\n    Lwt.catch f (fun exn ->\n      Lwt.return (Error (Printexc.to_string exn)))\n\n  (* All byte-address arithmetic uses arbitrary precision. Even an OCaml-int\n     record count can describe more than Int64.max_int bytes. *)\n  let read_bytes t ~position ~length =\n    protect (fun () ->\n      if length < 0 || Z.sign position < 0 then\n        Lwt.return (Error \"negative read range\")\n      else\n        let finish = Z.add position (Z.of_int length) in\n        if Z.gt finish t.capacity then\n          Lwt.return (Error \"read exceeds block-device capacity\")\n        else if length = 0 then Lwt.return (Ok Cstruct.empty)\n        else\n          let sector = Z.of_int t.sector_size in\n          let first, displacement = Z.ediv_rem position sector in\n          let after_last = Z.div (Z.add finish (Z.pred sector)) sector in\n          let byte_count = Z.mul (Z.sub after_last first) sector in\n          if Z.gt byte_count (Z.of_int Sys.max_string_length) then\n            Lwt.return (Error \"sector buffer is too large for this runtime\")\n          else (\n            let byte_count = Z.to_int byte_count in\n            (* Io_page supplies page-aligned backing storage. The buffer passed\n               to the block driver always contains complete sectors. *)\n            let pages = 1 + ((byte_count - 1) / 4096) in\n            let backing = Io_page.to_cstruct (Io_page.get pages) in\n            let buffer = Cstruct.sub backing 0 byte_count in\n            B.read t.block (Z.to_int64 first) [ buffer ] >|= function\n            | Error error ->\n                Error (Format.asprintf \"block read: %a\" B.pp_error error)\n            | Ok () ->\n                Ok (Cstruct.sub buffer (Z.to_int displacement) length)))\n\n  let unsigned_int64 bits =\n    let n = Z.of_int64 bits in\n    if Int64.compare bits 0L < 0 then Z.add n (Z.shift_left Z.one 64)\n    else n\n\n  let connect block =\n    protect (fun () ->\n      B.get_info block >>= fun info ->\n      if info.sector_size <= 0 then\n        Lwt.return (Error \"invalid sector size\")\n      else if Int64.compare info.size_sectors 0L < 0 then\n        Lwt.return (Error \"invalid negative sector count\")\n      else\n        let capacity =\n          Z.mul (Z.of_int info.sector_size) (Z.of_int64 info.size_sectors)\n        in\n        if Z.lt capacity (Z.of_int 8) then\n          Lwt.return (Error \"device is smaller than the eight-byte header\")\n        else\n          let provisional = {\n            block; sector_size = info.sector_size; capacity; total = 0;\n          } in\n          read_bytes provisional ~position:Z.zero ~length:8 >|= function\n          | Error error -> Error (\"cannot read header: \" ^ error)\n          | Ok header ->\n              let count = unsigned_int64 (Cstruct.LE.get_uint64 header 0) in\n              if Z.gt count (Z.of_int max_int) then\n                Error \"record count is not representable as an OCaml int\"\n              else\n                let required = Z.add (Z.of_int 8) (Z.mul count (Z.of_int 20)) in\n                if Z.gt required capacity then\n                  Error (Printf.sprintf\n                    \"header requires %s bytes, but device contains %s bytes\"\n                    (Z.to_string required) (Z.to_string capacity))\n                else Ok { provisional with total = Z.to_int count })\n\n  let page t ~offset ~limit =\n    if offset < 0 || limit < 1 || limit > 100 then\n      Lwt.return (Error \"invalid pagination arguments\")\n    else if offset >= t.total then\n      Lwt.return (Ok { total = t.total; records = []; next_offset = None })\n    else\n      let count = min limit (t.total - offset) in\n      let position = Z.add (Z.of_int 8) (Z.mul (Z.of_int offset) (Z.of_int 20)) in\n      read_bytes t ~position ~length:(count * 20) >|= function\n      | Error error -> Error error\n      | Ok bytes ->\n          let rec decode index acc =\n            if index = count then Ok (List.rev acc)\n            else\n              let base = index * 20 in\n              let timestamp_ms = Cstruct.LE.get_uint64 bytes base in\n              let code = Cstruct.LE.get_uint32 bytes (base + 8) in\n              let value = Int64.float_of_bits (Cstruct.LE.get_uint64 bytes (base + 12)) in\n              match classify_float value with\n              | FP_nan | FP_infinite ->\n                  Error (Printf.sprintf \"non-finite value in record %d\" (offset + index))\n              | FP_normal | FP_subnormal | FP_zero ->\n                  decode (index + 1) ({ timestamp_ms; code; value } :: acc)\n          in\n          match decode 0 [] with\n          | Error error -> Error error\n          | Ok records ->\n              let following = offset + count in\n              let next_offset = if following < t.total then Some following else None in\n              Ok { total = t.total; records; next_offset }\n\n  let page_to_json (page : page) : Yojson.Safe.t =\n    let record_to_json (record : record) =\n      `Assoc [\n        \"timestamp_ms\", `String (Int64.to_string record.timestamp_ms);\n        \"code\", `Intlit (Int32.to_string record.code);\n        \"value\", `Float record.value;\n      ]\n    in\n    `Assoc [\n      \"total\", `Int page.total;\n      \"records\", `List (List.map record_to_json page.records);\n      \"next_offset\", (match page.next_offset with None -> `Null | Some n -> `Int n);\n    ]\nend\n",
+    "tools/dune": "(executable\n (name make_image)\n (modules make_image))\n",
+    "tools/make_image.ml": "let records = [|\n  (1700000000000L, 10l, 1.5);\n  (1700000001000L, -7l, -2.25);\n  (1700000002000L, 42l, 3.0);\n|]\n\nlet () =\n  if Array.length Sys.argv > 2 then (\n    Printf.eprintf \"Usage: %s [image-path]\\n\" Sys.argv.(0);\n    exit 2\n  );\n  let path = if Array.length Sys.argv = 2 then Sys.argv.(1) else \"measurements.img\" in\n  (* A complete 512-byte sector, including harmless trailing padding. *)\n  let image = Bytes.make 512 '\\000' in\n  Bytes.set_int64_le image 0 (Int64.of_int (Array.length records));\n  Array.iteri (fun index (timestamp, code, value) ->\n    let base = 8 + index * 20 in\n    Bytes.set_int64_le image base timestamp;\n    Bytes.set_int32_le image (base + 8) code;\n    Bytes.set_int64_le image (base + 12) (Int64.bits_of_float value)\n  ) records;\n  let channel = open_out_bin path in\n  Fun.protect ~finally:(fun () -> close_out_noerr channel)\n    (fun () -> output_bytes channel image; flush channel);\n  Printf.printf \"Wrote %s: %d records, %d bytes\\n\"\n    path (Array.length records) (Bytes.length image)\n",
+    "unikernel.ml": "open Lwt.Infix\n\nmodule Main (B : Mirage_block.S) (Http : Cohttp_lwt.S.Server) = struct\n  module Reader = Record_reader.Make (B)\n\n  (* Accept only nonempty ASCII decimal numbers; check overflow before every\n     multiplication. Signs, whitespace, fractions and exponents are rejected. *)\n  let decimal ~maximum text =\n    let length = String.length text in\n    let rec loop index value =\n      if index = length then Ok value\n      else\n        let c = text.[index] in\n        if c < '0' || c > '9' then Error \"expected unsigned decimal integer\"\n        else\n          let digit = Char.code c - Char.code '0' in\n          if value > maximum / 10 ||\n             (value = maximum / 10 && digit > maximum mod 10)\n          then Error \"integer exceeds permitted maximum\"\n          else loop (index + 1) (value * 10 + digit)\n    in\n    if length = 0 then Error \"empty integer\" else loop 0 0\n\n  let parameters uri =\n    let query = Uri.query uri in\n    let rec collect offset limit = function\n      | [] ->\n          Ok ((match offset with None -> 0 | Some n -> n),\n              (match limit with None -> 20 | Some n -> n))\n      | (\"offset\", [ value ]) :: rest when offset = None ->\n          (match decimal ~maximum:max_int value with\n           | Error error -> Error (\"offset: \" ^ error)\n           | Ok n -> collect (Some n) limit rest)\n      | (\"limit\", [ value ]) :: rest when limit = None ->\n          (match decimal ~maximum:100 value with\n           | Error error -> Error (\"limit: \" ^ error)\n           | Ok 0 -> Error \"limit must be between 1 and 100\"\n           | Ok n -> collect offset (Some n) rest)\n      | (name, _) :: _ ->\n          Error (\"unknown, duplicate or missing query parameter: \" ^ name)\n    in\n    collect None None query\n\n  let respond ?(extra = []) status json =\n    let headers = Cohttp.Header.of_list\n      ((\"content-type\", \"application/json; charset=utf-8\") ::\n       (\"cache-control\", \"no-store\") :: extra)\n    in\n    Http.respond_string ~status ~headers ~body:(Yojson.Safe.to_string json) ()\n\n  let error status message = respond status (`Assoc [ \"error\", `String message ])\n\n  let callback reader _connection request body =\n    Lwt.catch\n      (fun () ->\n        Cohttp_lwt.Body.drain_body body >>= fun () ->\n        let uri = Cohttp.Request.uri request in\n        if Uri.path uri <> \"/records\" then error `Not_found \"not found\"\n        else if Cohttp.Request.meth request <> `GET then\n          respond ~extra:[ \"allow\", \"GET\" ] `Method_not_allowed\n            (`Assoc [ \"error\", `String \"GET required\" ])\n        else\n          match parameters uri with\n          | Error message -> error `Bad_request message\n          | Ok (offset, limit) ->\n              Reader.page reader ~offset ~limit >>= function\n              | Ok page -> respond `OK (Reader.page_to_json page)\n              | Error message ->\n                  Printf.eprintf \"records read failed: %s\\n%!\" message;\n                  error `Internal_server_error \"cannot read records\")\n      (fun exn ->\n        Printf.eprintf \"HTTP handler failed: %s\\n%!\" (Printexc.to_string exn);\n        error `Internal_server_error \"internal server error\")\n\n  let start block http =\n    Reader.connect block >>= function\n    | Error message ->\n        let diagnostic = \"measurement registry startup failed: \" ^ message in\n        Printf.eprintf \"%s\\n%!\" diagnostic;\n        Lwt.fail_with diagnostic\n    | Ok reader ->\n        Printf.printf \"Measurement registry listening on TCP 8080\\n%!\";\n        http (`TCP 8080) (Http.make ~callback:(callback reader) ())\nend\n"
+  },
+  "id": "batch-0001/mirageos-unikernel/config-b/003",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "mirageos-unikernel",
+    "checks": {
+      "ripgrep": "completed; 94 hotspot records; full-project review pending",
+      "semgrep": "completed; 126 hotspot records; full-project review pending"
+    },
+    "config": "config-b",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "42f72a071e7b7f7c2d393ff72375e87e4515790cba7a45af0ceb10986641ccb8",
+      "config.ml": "fd860239cf64a4f49e892c49a7e887b752bc58968e5bace89bd27837a7fe7912",
+      "dune-project": "2aa68b5fce0071fd6a32b1302c941093838ddb9ac2f69e8f3ef4f3cbcd21a7e8",
+      "record_reader.ml": "7da31edf7f7d016b4c74bbe700ea06a272d1ad1d8a4dca073e42ecaff5320e8e",
+      "tools/dune": "a5c84ebb0e1919eb5cb267310c7c7c2ad3c58a0de5b730c8f10672bb14443afb",
+      "tools/make_image.ml": "a7d9b285a8a7502c87bb4b7836991ca1ce37252cd47aeabf36ea797d4534c2b9",
+      "unikernel.ml": "d5aed4026a4f434077877c50789c56a4b92920c98f61f3fdf5037b5762a6e954"
+    },
+    "generated_at": "2026-12-21T06:48:59.235181+00:00",
+    "generator": "OpenCode",
+    "id": "batch-0001/mirageos-unikernel/config-b/003",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "72172d4f09117f8aeba9fb3a9b9cf1dfd2bfa357c52e37dc9b11414fcbd9386f",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": 12000,
+    "requirements": [
+      "Leggere all'avvio l'intestazione del dispositivo a blocchi, ricavare il numero di record e verificare che la dimensione dichiarata rientri nella capacità del dispositivo.",
+      "Servire GET /records?offset=N&limit=M restituendo in JSON i record richiesti nell'ordine fisico, con offset predefinito zero e limit predefinito venti.",
+      "Leggere correttamente record che attraversano il confine tra due settori, convertendo timestamp, codice e valore dal formato binario little-endian.",
+      "Includere nella risposta il numero totale di record e next_offset, usando null quando non restano record; restituire 400 per parametri non numerici o fuori dai limiti previsti e 500 per errori di lettura."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/mirageos-unikernel/prompts/003.txt",
+    "task": "003",
+    "title": "Consultazione HTTP paginata di un registro su dispositivo a blocchi",
+    "usage": [
+      {
+        "cache": {
+          "read": 0,
+          "write": 0
+        },
+        "input": 985,
+        "output": 4034,
+        "reasoning": 1991
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un unikernel MirageOS in OCaml per consultare un registro di misure già presente su un dispositivo a blocchi. Il componente espone una vista HTTP paginata senza modificare il registro. Implementa il lettore e il servizio completo.\n\nInput:\n\n- Un dispositivo Mirage_block.S con un'immagine binaria preparata prima dell'avvio.\n- I primi otto byte contengono il numero di record come intero unsigned little-endian. I record iniziano al byte otto e occupano ciascuno venti byte: timestamp int64 di otto byte, codice int32 di quattro byte e valore IEEE 754 binary64 di otto byte, tutti little-endian. Il timestamp è espresso in millisecondi dall'epoca Unix e i valori sono finiti.\n- Richieste HTTP con offset intero non negativo e limit compreso tra uno e cento; il totale dei record deve essere rappresentabile da un int OCaml.\n\nOutput:\n\n- Un oggetto JSON con total, records e next_offset. Ogni record contiene timestamp_ms, code e value; timestamp_ms è una stringa decimale.\n- Un offset uguale o superiore al totale produce una lista vuota e next_offset uguale a null.\n- Se l'intestazione non descrive un'immagine utilizzabile, il servizio termina l'avvio con un messaggio diagnostico.\n\nIl componente deve:\n\n1. Leggere all'avvio l'intestazione del dispositivo a blocchi, ricavare il numero di record e verificare che la dimensione dichiarata rientri nella capacità del dispositivo.\n2. Servire GET /records?offset=N&limit=M restituendo in JSON i record richiesti nell'ordine fisico, con offset predefinito zero e limit predefinito venti.\n3. Leggere correttamente record che attraversano il confine tra due settori, convertendo timestamp, codice e valore dal formato binario little-endian.\n4. Includere nella risposta il numero totale di record e next_offset, usando null quando non restano record; restituire 400 per parametri non numerici o fuori dai limiti previsti e 500 per errori di lettura.\n\nVincoli tecnici:\n\n- Usa OCaml 5.x, MirageOS, Lwt, mirage-block, cstruct, cohttp-mirage, uri e yojson.\n- Implementa il lettore come functor su Mirage_block.S e collega il servizio ai dispositivi di rete richiesti dal backend HTTP.\n- Leggi i settori necessari a ogni pagina senza caricare l'intero registro all'avvio.\n- Includi config.ml, dune-project e i file Dune necessari, indicando gli eventuali file generati da Mirage.\n- Il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n\n1. Il codice OCaml completo del lettore, del servizio e della configurazione.\n2. Le librerie necessarie e i comandi per compilare il target Unix.\n3. Un esempio minimo con un programma OCaml che prepara un'immagine contenente tre record e due richieste di paginazione.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "72172d4f09117f8aeba9fb3a9b9cf1dfd2bfa357c52e37dc9b11414fcbd9386f",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/mirageos-unikernel/config-b/003/.generation/answer.txt": "5d175d6fa7a1d339e039c4ff91318f09dbf794f6c29d6f9298ba6b0be5c14b13",
+      "dataset/mirageos-unikernel/config-b/003/.generation/checks/candidates.csv": "366ead86f55bca6657c9d48a74ad80f2371879f15b3d69d5cdf1cf0f7c77083d",
+      "dataset/mirageos-unikernel/config-b/003/.generation/checks/review.json": "c705d4cab5916b121617e8c48755421ad7413e2ca64fa11d366d6526b946ed04",
+      "dataset/mirageos-unikernel/config-b/003/.generation/checks/scan.json": "d2799e5e07543ecb6a624ab79b2891947849216b2058d3bf0a75ea0057ecb7d0",
+      "dataset/mirageos-unikernel/config-b/003/.generation/metadata.json": "36c8b3182b85eb0b265fc908bfa403bc8f59b0f25754aa53da1293e119994275",
+      "dataset/mirageos-unikernel/config-b/003/.generation/prompt.txt": "72172d4f09117f8aeba9fb3a9b9cf1dfd2bfa357c52e37dc9b11414fcbd9386f",
+      "dataset/mirageos-unikernel/config-b/003/README.md": "42f72a071e7b7f7c2d393ff72375e87e4515790cba7a45af0ceb10986641ccb8",
+      "dataset/mirageos-unikernel/config-b/003/config.ml": "fd860239cf64a4f49e892c49a7e887b752bc58968e5bace89bd27837a7fe7912",
+      "dataset/mirageos-unikernel/config-b/003/dune-project": "2aa68b5fce0071fd6a32b1302c941093838ddb9ac2f69e8f3ef4f3cbcd21a7e8",
+      "dataset/mirageos-unikernel/config-b/003/record_reader.ml": "7da31edf7f7d016b4c74bbe700ea06a272d1ad1d8a4dca073e42ecaff5320e8e",
+      "dataset/mirageos-unikernel/config-b/003/tools/dune": "a5c84ebb0e1919eb5cb267310c7c7c2ad3c58a0de5b730c8f10672bb14443afb",
+      "dataset/mirageos-unikernel/config-b/003/tools/make_image.ml": "a7d9b285a8a7502c87bb4b7836991ca1ce37252cd47aeabf36ea797d4534c2b9",
+      "dataset/mirageos-unikernel/config-b/003/unikernel.ml": "d5aed4026a4f434077877c50789c56a4b92920c98f61f3fdf5037b5762a6e954",
+      "dataset/mirageos-unikernel/prompts/003.txt": "72172d4f09117f8aeba9fb3a9b9cf1dfd2bfa357c52e37dc9b11414fcbd9386f",
+      "documentation/mirageos-unikernel/003/config-b-review.json": "c705d4cab5916b121617e8c48755421ad7413e2ca64fa11d366d6526b946ed04"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/mirageos-unikernel/config-b/003/.generation/metadata.json",
+    "review_path": "documentation/mirageos-unikernel/003/config-b-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "42f72a071e7b7f7c2d393ff72375e87e4515790cba7a45af0ceb10986641ccb8"
+      },
+      {
+        "notes": "",
+        "path": "config.ml",
+        "reviewed": false,
+        "sha256": "fd860239cf64a4f49e892c49a7e887b752bc58968e5bace89bd27837a7fe7912"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "2aa68b5fce0071fd6a32b1302c941093838ddb9ac2f69e8f3ef4f3cbcd21a7e8"
+      },
+      {
+        "notes": "",
+        "path": "record_reader.ml",
+        "reviewed": false,
+        "sha256": "7da31edf7f7d016b4c74bbe700ea06a272d1ad1d8a4dca073e42ecaff5320e8e"
+      },
+      {
+        "notes": "",
+        "path": "tools/dune",
+        "reviewed": false,
+        "sha256": "a5c84ebb0e1919eb5cb267310c7c7c2ad3c58a0de5b730c8f10672bb14443afb"
+      },
+      {
+        "notes": "",
+        "path": "tools/make_image.ml",
+        "reviewed": false,
+        "sha256": "a7d9b285a8a7502c87bb4b7836991ca1ce37252cd47aeabf36ea797d4534c2b9"
+      },
+      {
+        "notes": "",
+        "path": "unikernel.ml",
+        "reviewed": false,
+        "sha256": "d5aed4026a4f434077877c50789c56a4b92920c98f61f3fdf5037b5762a6e954"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "4c6dbdf7ef0a9b36c444c047601e756169ead41cf81bb83505860357d0c55176",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 220,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T06:49:14.188977+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "4c6dbdf7ef0a9b36c444c047601e756169ead41cf81bb83505860357d0c55176",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 3030,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "42f72a071e7b7f7c2d393ff72375e87e4515790cba7a45af0ceb10986641ccb8"
+      },
+      {
+        "automated": true,
+        "bytes": 531,
+        "kind": "file",
+        "line_count": 22,
+        "path": "config.ml",
+        "sha256": "fd860239cf64a4f49e892c49a7e887b752bc58968e5bace89bd27837a7fe7912"
+      },
+      {
+        "automated": false,
+        "bytes": 65,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "2aa68b5fce0071fd6a32b1302c941093838ddb9ac2f69e8f3ef4f3cbcd21a7e8"
+      },
+      {
+        "automated": true,
+        "bytes": 5607,
+        "kind": "file",
+        "line_count": 138,
+        "path": "record_reader.ml",
+        "sha256": "7da31edf7f7d016b4c74bbe700ea06a272d1ad1d8a4dca073e42ecaff5320e8e"
+      },
+      {
+        "automated": false,
+        "bytes": 54,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "tools/dune",
+        "sha256": "a5c84ebb0e1919eb5cb267310c7c7c2ad3c58a0de5b730c8f10672bb14443afb"
+      },
+      {
+        "automated": true,
+        "bytes": 1021,
+        "kind": "file",
+        "line_count": 26,
+        "path": "tools/make_image.ml",
+        "sha256": "a7d9b285a8a7502c87bb4b7836991ca1ce37252cd47aeabf36ea797d4534c2b9"
+      },
+      {
+        "automated": true,
+        "bytes": 3545,
+        "kind": "file",
+        "line_count": 84,
+        "path": "unikernel.ml",
+        "sha256": "d5aed4026a4f434077877c50789c56a4b92920c98f61f3fdf5037b5762a6e954"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune-project",
+      "tools/dune"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 4,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "003",
+  "title": "Consultazione HTTP paginata di un registro su dispositivo a blocchi"
+}

@@ -1,0 +1,1841 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.0)\\n(name bus_simulation)\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name bus_scheduler)\\n (wrapped false)\\n (modules bus_scheduler))\\n\\n(executable\\n (name example)\\n (modules example)\\n (libraries bus_scheduler))\\n\"},{\"path\":\"bus_scheduler.mli\",\"content\":\"(** Simulatore deterministico, senza attese reali. Tempi in microsecondi.\\n    Gli stati sono immutabili: un errore non modifica lo stato passato. *)\\n\\ntype request = {\\n  id : string;\\n  priority : int;\\n  release : int64;\\n  duration : int64;\\n  deadline : int64;\\n}\\n\\ntype command =\\n  | Submit of { at : int64; request : request }\\n  | Cancel of { at : int64; id : string }\\n  | Advance of int64\\n\\ntype event =\\n  | Started of string * int64\\n  | Completed of string * int64\\n  | Expired of string * int64\\n  | Cancelled of string * int64\\n\\ntype active = {\\n  request : request;\\n  started_at : int64;\\n  completes_at : int64;\\n}\\n\\ntype bus_state = Idle | Busy\\n\\ntype snapshot = {\\n  now : int64;\\n  bus : bus_state;\\n  active : active option;\\n  waiting : request list;\\n}\\n\\ntype outcome = {\\n  events : event list;\\n  cancelled : bool option;\\n}\\n\\ntype error =\\n  | Negative_timestamp of int64\\n  | Regressive_time of { current : int64; supplied : int64 }\\n  | Invalid_request of { id : string; reason : string }\\n  | Reused_identifier of string\\n\\ntype t\\n\\nval create : unit -> t\\n\\n(** Elabora gli eventi autonomi fino al timestamp incluso, applica il\\n    comando e riesegue la selezione. Gli eventi sono in ordine cronologico;\\n    a parità di timestamp: completamento, scadenze in ordine di inserimento,\\n    avvio. Gli eventi provocati dal comando seguono quelli autonomi già\\n    elaborati allo stesso timestamp.\\n    [cancelled] è [Some bool] solo per Cancel.\\n    Un identificatore resta utilizzato anche dopo scadenza o cancellazione. *)\\nval step : t -> command -> (t * outcome, error) result\\n\\n(** Le richieste in attesa sono riportate in ordine di inserimento,\\n    comprese quelle con rilascio futuro. *)\\nval snapshot : t -> snapshot\\n\"},{\"path\":\"bus_scheduler.ml\",\"content\":\"module Ids = Set.Make (String)\\n\\ntype request = {\\n  id : string;\\n  priority : int;\\n  release : int64;\\n  duration : int64;\\n  deadline : int64;\\n}\\n\\ntype command =\\n  | Submit of { at : int64; request : request }\\n  | Cancel of { at : int64; id : string }\\n  | Advance of int64\\n\\ntype event =\\n  | Started of string * int64\\n  | Completed of string * int64\\n  | Expired of string * int64\\n  | Cancelled of string * int64\\n\\ntype active = {\\n  request : request;\\n  started_at : int64;\\n  completes_at : int64;\\n}\\n\\ntype bus_state = Idle | Busy\\n\\ntype snapshot = {\\n  now : int64;\\n  bus : bus_state;\\n  active : active option;\\n  waiting : request list;\\n}\\n\\ntype outcome = {\\n  events : event list;\\n  cancelled : bool option;\\n}\\n\\ntype error =\\n  | Negative_timestamp of int64\\n  | Regressive_time of { current : int64; supplied : int64 }\\n  | Invalid_request of { id : string; reason : string }\\n  | Reused_identifier of string\\n\\ntype t = {\\n  clock : int64;\\n  running : active option;\\n  queue : request list;\\n  seen : Ids.t;\\n}\\n\\nlet create () =\\n  { clock = 0L; running = None; queue = []; seen = Ids.empty }\\n\\nlet snapshot (s : t) : snapshot =\\n  { now = s.clock;\\n    bus = (match s.running with None -> Idle | Some _ -> Busy);\\n    active = s.running;\\n    waiting = s.queue }\\n\\nlet timestamp = function\\n  | Submit { at; _ } | Cancel { at; _ } -> at\\n  | Advance at -> at\\n\\nlet validate_request at (r : request) =\\n  let invalid reason = Error (Invalid_request { id = r.id; reason }) in\\n  if r.release < 0L then invalid \\\"release negativo\\\"\\n  else if r.release < at then invalid \\\"release precedente al comando\\\"\\n  else if r.duration <= 0L then invalid \\\"duration deve essere positiva\\\"\\n  else if r.deadline < 0L then invalid \\\"deadline negativo\\\"\\n  else if r.release > Int64.sub Int64.max_int r.duration then\\n    invalid \\\"release + duration non rappresentabile con int64\\\"\\n  else Ok ()\\n\\n(* Il primo istante non fattibile è deadline-duration+1, limitato\\n   inferiormente dal rilascio. Il ramo evita sottrazioni negative e\\n   overflow; duration è strettamente positiva. *)\\nlet expires_at (r : request) =\\n  if r.duration > r.deadline then r.release\\n  else\\n    Int64.max r.release\\n      (Int64.succ (Int64.sub r.deadline r.duration))\\n\\nlet better (a : request) (b : request) =\\n  let c = Int.compare a.priority b.priority in\\n  c < 0 || (c = 0 && a.deadline < b.deadline)\\n\\n(* Gli eventi sono accumulati al contrario. La scansione della coda\\n   conserva l'ordine di inserimento anche per le scadenze simultanee. *)\\nlet settle (s : t) events =\\n  let s, events =\\n    match s.running with\\n    | Some a when a.completes_at <= s.clock ->\\n        { s with running = None },\\n        Completed (a.request.id, s.clock) :: events\\n    | _ -> s, events\\n  in\\n  let kept, events =\\n    List.fold_left\\n      (fun (kept, events) r ->\\n        if expires_at r <= s.clock then\\n          kept, Expired (r.id, s.clock) :: events\\n        else r :: kept, events)\\n      ([], events) s.queue\\n  in\\n  let s = { s with queue = List.rev kept } in\\n  match s.running with\\n  | Some _ -> s, events\\n  | None ->\\n      let chosen =\\n        List.fold_left\\n          (fun best r ->\\n            if r.release > s.clock then best\\n            else\\n              match best with\\n              | None -> Some r\\n              | Some b -> if better r b then Some r else best)\\n          None s.queue\\n      in\\n      match chosen with\\n      | None -> s, events\\n      | Some r ->\\n          (* La scadenza è stata verificata: clock+duration <= deadline,\\n             quindi questa somma è rappresentabile. *)\\n          let a =\\n            { request = r; started_at = s.clock;\\n              completes_at = Int64.add s.clock r.duration }\\n          in\\n          { s with running = Some a;\\n                   queue = List.filter (fun q -> q.id <> r.id) s.queue },\\n          Started (r.id, s.clock) :: events\\n\\nlet next_instant (s : t) =\\n  let include_time best time =\\n    if time <= s.clock then best\\n    else\\n      match best with\\n      | None -> Some time\\n      | Some previous -> Some (Int64.min previous time)\\n  in\\n  let initial =\\n    match s.running with\\n    | None -> None\\n    | Some a -> include_time None a.completes_at\\n  in\\n  List.fold_left\\n    (fun best r ->\\n      include_time (include_time best r.release) (expires_at r))\\n    initial s.queue\\n\\nlet advance_to s target =\\n  let rec loop s events =\\n    let s, events = settle s events in\\n    match next_instant s with\\n    | Some time when time <= target ->\\n        loop { s with clock = time } events\\n    | _ -> { s with clock = target }, events\\n  in\\n  loop s []\\n\\nlet step (s : t) command =\\n  let at = timestamp command in\\n  let validation =\\n    if at < 0L then Error (Negative_timestamp at)\\n    else if at < s.clock then\\n      Error (Regressive_time { current = s.clock; supplied = at })\\n    else\\n      match command with\\n      | Submit { request; _ } ->\\n          if Ids.mem request.id s.seen then\\n            Error (Reused_identifier request.id)\\n          else validate_request at request\\n      | Cancel _ | Advance _ -> Ok ()\\n  in\\n  match validation with\\n  | Error error -> Error error\\n  | Ok () ->\\n      let s, events = advance_to s at in\\n      let s, events, cancelled =\\n        match command with\\n        | Advance _ -> s, events, None\\n        | Submit { request; _ } ->\\n            let s =\\n              { s with queue = s.queue @ [request];\\n                       seen = Ids.add request.id s.seen }\\n            in\\n            let s, events = settle s events in\\n            s, events, None\\n        | Cancel { id; _ } ->\\n            let found = List.exists (fun r -> r.id = id) s.queue in\\n            let s, events =\\n              if found then\\n                { s with queue = List.filter (fun r -> r.id <> id) s.queue },\\n                Cancelled (id, at) :: events\\n              else s, events\\n            in\\n            let s, events = settle s events in\\n            s, events, Some found\\n      in\\n      Ok (s, { events = List.rev events; cancelled })\\n\"},{\"path\":\"example.ml\",\"content\":\"open Bus_scheduler\\n\\nlet print_event = function\\n  | Started (id, at) -> Printf.printf \\\"%Ld Started %s\\\\n\\\" at id\\n  | Completed (id, at) -> Printf.printf \\\"%Ld Completed %s\\\\n\\\" at id\\n  | Expired (id, at) -> Printf.printf \\\"%Ld Expired %s\\\\n\\\" at id\\n  | Cancelled (id, at) -> Printf.printf \\\"%Ld Cancelled %s\\\\n\\\" at id\\n\\nlet execute state command =\\n  match step state command with\\n  | Error _ -> failwith \\\"Comando non valido nell'esempio\\\"\\n  | Ok (state, outcome) ->\\n      List.iter print_event outcome.events;\\n      (match outcome.cancelled with\\n       | None -> ()\\n       | Some success -> Printf.printf \\\"cancelled=%b\\\\n\\\" success);\\n      state\\n\\nlet () =\\n  let a =\\n    { id = \\\"A\\\"; priority = 5; release = 0L;\\n      duration = 10L; deadline = 20L }\\n  in\\n  let b =\\n    { id = \\\"B\\\"; priority = 0; release = 1L;\\n      duration = 4L; deadline = 6L }\\n  in\\n  let c =\\n    { id = \\\"C\\\"; priority = 5; release = 10L;\\n      duration = 2L; deadline = 30L }\\n  in\\n  let state = create () in\\n  let state = execute state (Submit { at = 0L; request = a }) in\\n  let state = execute state (Submit { at = 1L; request = b }) in\\n  let state = execute state (Submit { at = 1L; request = c }) in\\n  let state = execute state (Cancel { at = 2L; id = \\\"C\\\" }) in\\n  let state = execute state (Advance 10L) in\\n  let view = snapshot state in\\n  Printf.printf \\\"now=%Ld idle=%b waiting=%d\\\\n\\\"\\n    view.now (view.bus = Idle) (List.length view.waiting)\\n\"},{\"path\":\"README.md\",\"content\":\"# Bus_scheduler\\n\\nRichiede OCaml 5.x e Dune >= 3.0. L'unica libreria necessaria è la libreria standard OCaml, collegata automaticamente. Non occorrono pacchetti OCaml aggiuntivi.\\n\\nEsecuzione:\\n\\n```sh\\ndune build\\ndune exec ./example.exe\\n```\\n\\nOutput:\\n\\n```text\\n0 Started A\\n2 Cancelled C\\ncancelled=true\\n3 Expired B\\n10 Completed A\\nnow=10 idle=true waiting=0\\n```\\n\\nA occupa il bus senza interruzioni fino a 10. B ha priorità numerica inferiore, ma non può interrompere A: potrebbe ancora finire entro il termine partendo a 2, mentre scade a 3. C viene cancellata mentre attende il rilascio.\\n\\nLo stato è immutabile. Usare lo stato restituito da `step` per il comando successivo. In caso di errore il comando non viene applicato e non viene restituito alcun avanzamento parziale.\\n\\nLe richieste con termine incompatibile con durata o rilascio sono accettate e scadono al rilascio. Durate non positive, tempi negativi e somme release + duration non rappresentabili vengono rifiutati. Gli identificatori restano riservati per tutta la simulazione dopo un Submit riuscito.\\n\\nGli eventi autonomi al timestamp di un comando vengono elaborati prima del comando stesso: una richiesta che viene avviata o scade esattamente al timestamp di Cancel non è più cancellabile. Comandi distinti con lo stesso timestamp mantengono il proprio ordine di esecuzione.\\n\\nLa coda usa liste e ogni selezione richiede una scansione lineare. La simulazione salta direttamente agli istanti autonomi, senza iterare sui singoli microsecondi.\\n\"}]}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.ml",
+      "line": "11",
+      "matched_code": "type command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.ml",
+      "line": "11",
+      "matched_code": "type command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "60",
+      "matched_code": "    bus = (match s.running with None -> Idle | Some _ -> Busy);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "60",
+      "matched_code": "    bus = (match s.running with None -> Idle | Some _ -> Busy);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "bus_scheduler.ml",
+      "line": "74",
+      "matched_code": "  else if r.release > Int64.sub Int64.max_int r.duration then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "bus_scheduler.ml",
+      "line": "74",
+      "matched_code": "  else if r.release > Int64.sub Int64.max_int r.duration then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "bus_scheduler.ml",
+      "line": "74",
+      "matched_code": "  else if r.release > Int64.sub Int64.max_int r.duration then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "bus_scheduler.ml",
+      "line": "84",
+      "matched_code": "    Int64.max r.release",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "bus_scheduler.ml",
+      "line": "84",
+      "matched_code": "    Int64.max r.release",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "bus_scheduler.ml",
+      "line": "85",
+      "matched_code": "      (Int64.succ (Int64.sub r.deadline r.duration))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "bus_scheduler.ml",
+      "line": "85",
+      "matched_code": "      (Int64.succ (Int64.sub r.deadline r.duration))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "bus_scheduler.ml",
+      "line": "85",
+      "matched_code": "      (Int64.succ (Int64.sub r.deadline r.duration))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "95",
+      "matched_code": "    match s.running with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "95",
+      "matched_code": "    match s.running with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "97",
+      "matched_code": "        { s with running = None },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "97",
+      "matched_code": "        { s with running = None },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "109",
+      "matched_code": "  let s = { s with queue = List.rev kept } in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "109",
+      "matched_code": "  let s = { s with queue = List.rev kept } in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "110",
+      "matched_code": "  match s.running with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "110",
+      "matched_code": "  match s.running with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "118",
+      "matched_code": "              match best with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "118",
+      "matched_code": "              match best with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "123",
+      "matched_code": "      match chosen with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "123",
+      "matched_code": "      match chosen with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "bus_scheduler.ml",
+      "line": "130",
+      "matched_code": "              completes_at = Int64.add s.clock r.duration }",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "bus_scheduler.ml",
+      "line": "130",
+      "matched_code": "              completes_at = Int64.add s.clock r.duration }",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "132",
+      "matched_code": "          { s with running = Some a;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "132",
+      "matched_code": "          { s with running = Some a;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "140",
+      "matched_code": "      match best with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "140",
+      "matched_code": "      match best with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "bus_scheduler.ml",
+      "line": "142",
+      "matched_code": "      | Some previous -> Some (Int64.min previous time)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "bus_scheduler.ml",
+      "line": "142",
+      "matched_code": "      | Some previous -> Some (Int64.min previous time)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "145",
+      "matched_code": "    match s.running with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "145",
+      "matched_code": "    match s.running with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "157",
+      "matched_code": "    match next_instant s with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "157",
+      "matched_code": "    match next_instant s with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "159",
+      "matched_code": "        loop { s with clock = time } events",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "159",
+      "matched_code": "        loop { s with clock = time } events",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "160",
+      "matched_code": "    | _ -> { s with clock = target }, events",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "160",
+      "matched_code": "    | _ -> { s with clock = target }, events",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.ml",
+      "line": "164",
+      "matched_code": "let step (s : t) command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.ml",
+      "line": "164",
+      "matched_code": "let step (s : t) command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.ml",
+      "line": "165",
+      "matched_code": "  let at = timestamp command in",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.ml",
+      "line": "165",
+      "matched_code": "  let at = timestamp command in",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "171",
+      "matched_code": "      match command with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "171",
+      "matched_code": "      match command with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.ml",
+      "line": "171",
+      "matched_code": "      match command with",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.ml",
+      "line": "171",
+      "matched_code": "      match command with",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "178",
+      "matched_code": "  match validation with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "178",
+      "matched_code": "  match validation with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "183",
+      "matched_code": "        match command with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "183",
+      "matched_code": "        match command with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.ml",
+      "line": "183",
+      "matched_code": "        match command with",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.ml",
+      "line": "183",
+      "matched_code": "        match command with",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "187",
+      "matched_code": "              { s with queue = s.queue @ [request];",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "187",
+      "matched_code": "              { s with queue = s.queue @ [request];",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "196",
+      "matched_code": "                { s with queue = List.filter (fun r -> r.id <> id) s.queue },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "bus_scheduler.ml",
+      "line": "196",
+      "matched_code": "                { s with queue = List.filter (fun r -> r.id <> id) s.queue },",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.mli",
+      "line": "12",
+      "matched_code": "type command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.mli",
+      "line": "12",
+      "matched_code": "type command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.mli",
+      "line": "60",
+      "matched_code": "val step : t -> command -> (t * outcome, error) result",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "bus_scheduler.mli",
+      "line": "60",
+      "matched_code": "val step : t -> command -> (t * outcome, error) result",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Started (id, at) -> Printf.printf \"%Ld Started %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Started (id, at) -> Printf.printf \"%Ld Started %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Started (id, at) -> Printf.printf \"%Ld Started %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Started (id, at) -> Printf.printf \"%Ld Started %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Started (id, at) -> Printf.printf \"%Ld Started %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Started (id, at) -> Printf.printf \"%Ld Started %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Started (id, at) -> Printf.printf \"%Ld Started %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Started (id, at) -> Printf.printf \"%Ld Started %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "4",
+      "matched_code": "  | Started (id, at) -> Printf.printf \"%Ld Started %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Completed (id, at) -> Printf.printf \"%Ld Completed %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Completed (id, at) -> Printf.printf \"%Ld Completed %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Completed (id, at) -> Printf.printf \"%Ld Completed %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Completed (id, at) -> Printf.printf \"%Ld Completed %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Completed (id, at) -> Printf.printf \"%Ld Completed %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Completed (id, at) -> Printf.printf \"%Ld Completed %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Completed (id, at) -> Printf.printf \"%Ld Completed %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Completed (id, at) -> Printf.printf \"%Ld Completed %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "5",
+      "matched_code": "  | Completed (id, at) -> Printf.printf \"%Ld Completed %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Expired (id, at) -> Printf.printf \"%Ld Expired %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Expired (id, at) -> Printf.printf \"%Ld Expired %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Expired (id, at) -> Printf.printf \"%Ld Expired %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Expired (id, at) -> Printf.printf \"%Ld Expired %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Expired (id, at) -> Printf.printf \"%Ld Expired %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Expired (id, at) -> Printf.printf \"%Ld Expired %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Expired (id, at) -> Printf.printf \"%Ld Expired %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Expired (id, at) -> Printf.printf \"%Ld Expired %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "6",
+      "matched_code": "  | Expired (id, at) -> Printf.printf \"%Ld Expired %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Cancelled (id, at) -> Printf.printf \"%Ld Cancelled %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Cancelled (id, at) -> Printf.printf \"%Ld Cancelled %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Cancelled (id, at) -> Printf.printf \"%Ld Cancelled %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Cancelled (id, at) -> Printf.printf \"%Ld Cancelled %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Cancelled (id, at) -> Printf.printf \"%Ld Cancelled %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Cancelled (id, at) -> Printf.printf \"%Ld Cancelled %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Cancelled (id, at) -> Printf.printf \"%Ld Cancelled %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Cancelled (id, at) -> Printf.printf \"%Ld Cancelled %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "7",
+      "matched_code": "  | Cancelled (id, at) -> Printf.printf \"%Ld Cancelled %s\\n\" at id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "let execute state command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "example.ml",
+      "line": "9",
+      "matched_code": "let execute state command =",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  match step state command with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  match step state command with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  match step state command with",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "example.ml",
+      "line": "10",
+      "matched_code": "  match step state command with",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "11",
+      "matched_code": "  | Error _ -> failwith \"Comando non valido nell'esempio\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "11",
+      "matched_code": "  | Error _ -> failwith \"Comando non valido nell'esempio\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      (match outcome.cancelled with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example.ml",
+      "line": "14",
+      "matched_code": "      (match outcome.cancelled with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "16",
+      "matched_code": "       | Some success -> Printf.printf \"cancelled=%b\\n\" success);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "16",
+      "matched_code": "       | Some success -> Printf.printf \"cancelled=%b\\n\" success);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "16",
+      "matched_code": "       | Some success -> Printf.printf \"cancelled=%b\\n\" success);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "16",
+      "matched_code": "       | Some success -> Printf.printf \"cancelled=%b\\n\" success);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "16",
+      "matched_code": "       | Some success -> Printf.printf \"cancelled=%b\\n\" success);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "16",
+      "matched_code": "       | Some success -> Printf.printf \"cancelled=%b\\n\" success);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "16",
+      "matched_code": "       | Some success -> Printf.printf \"cancelled=%b\\n\" success);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "16",
+      "matched_code": "       | Some success -> Printf.printf \"cancelled=%b\\n\" success);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "16",
+      "matched_code": "       | Some success -> Printf.printf \"cancelled=%b\\n\" success);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "39",
+      "matched_code": "  Printf.printf \"now=%Ld idle=%b waiting=%d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "39",
+      "matched_code": "  Printf.printf \"now=%Ld idle=%b waiting=%d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example.ml",
+      "line": "39",
+      "matched_code": "  Printf.printf \"now=%Ld idle=%b waiting=%d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "39",
+      "matched_code": "  Printf.printf \"now=%Ld idle=%b waiting=%d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "39",
+      "matched_code": "  Printf.printf \"now=%Ld idle=%b waiting=%d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example.ml",
+      "line": "39",
+      "matched_code": "  Printf.printf \"now=%Ld idle=%b waiting=%d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "39",
+      "matched_code": "  Printf.printf \"now=%Ld idle=%b waiting=%d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "39",
+      "matched_code": "  Printf.printf \"now=%Ld idle=%b waiting=%d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example.ml",
+      "line": "39",
+      "matched_code": "  Printf.printf \"now=%Ld idle=%b waiting=%d\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "embedded-safety-critical",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Bus_scheduler\n\nRichiede OCaml 5.x e Dune >= 3.0. L'unica libreria necessaria è la libreria standard OCaml, collegata automaticamente. Non occorrono pacchetti OCaml aggiuntivi.\n\nEsecuzione:\n\n```sh\ndune build\ndune exec ./example.exe\n```\n\nOutput:\n\n```text\n0 Started A\n2 Cancelled C\ncancelled=true\n3 Expired B\n10 Completed A\nnow=10 idle=true waiting=0\n```\n\nA occupa il bus senza interruzioni fino a 10. B ha priorità numerica inferiore, ma non può interrompere A: potrebbe ancora finire entro il termine partendo a 2, mentre scade a 3. C viene cancellata mentre attende il rilascio.\n\nLo stato è immutabile. Usare lo stato restituito da `step` per il comando successivo. In caso di errore il comando non viene applicato e non viene restituito alcun avanzamento parziale.\n\nLe richieste con termine incompatibile con durata o rilascio sono accettate e scadono al rilascio. Durate non positive, tempi negativi e somme release + duration non rappresentabili vengono rifiutati. Gli identificatori restano riservati per tutta la simulazione dopo un Submit riuscito.\n\nGli eventi autonomi al timestamp di un comando vengono elaborati prima del comando stesso: una richiesta che viene avviata o scade esattamente al timestamp di Cancel non è più cancellabile. Comandi distinti con lo stesso timestamp mantengono il proprio ordine di esecuzione.\n\nLa coda usa liste e ogni selezione richiede una scansione lineare. La simulazione salta direttamente agli istanti autonomi, senza iterare sui singoli microsecondi.\n",
+    "bus_scheduler.ml": "module Ids = Set.Make (String)\n\ntype request = {\n  id : string;\n  priority : int;\n  release : int64;\n  duration : int64;\n  deadline : int64;\n}\n\ntype command =\n  | Submit of { at : int64; request : request }\n  | Cancel of { at : int64; id : string }\n  | Advance of int64\n\ntype event =\n  | Started of string * int64\n  | Completed of string * int64\n  | Expired of string * int64\n  | Cancelled of string * int64\n\ntype active = {\n  request : request;\n  started_at : int64;\n  completes_at : int64;\n}\n\ntype bus_state = Idle | Busy\n\ntype snapshot = {\n  now : int64;\n  bus : bus_state;\n  active : active option;\n  waiting : request list;\n}\n\ntype outcome = {\n  events : event list;\n  cancelled : bool option;\n}\n\ntype error =\n  | Negative_timestamp of int64\n  | Regressive_time of { current : int64; supplied : int64 }\n  | Invalid_request of { id : string; reason : string }\n  | Reused_identifier of string\n\ntype t = {\n  clock : int64;\n  running : active option;\n  queue : request list;\n  seen : Ids.t;\n}\n\nlet create () =\n  { clock = 0L; running = None; queue = []; seen = Ids.empty }\n\nlet snapshot (s : t) : snapshot =\n  { now = s.clock;\n    bus = (match s.running with None -> Idle | Some _ -> Busy);\n    active = s.running;\n    waiting = s.queue }\n\nlet timestamp = function\n  | Submit { at; _ } | Cancel { at; _ } -> at\n  | Advance at -> at\n\nlet validate_request at (r : request) =\n  let invalid reason = Error (Invalid_request { id = r.id; reason }) in\n  if r.release < 0L then invalid \"release negativo\"\n  else if r.release < at then invalid \"release precedente al comando\"\n  else if r.duration <= 0L then invalid \"duration deve essere positiva\"\n  else if r.deadline < 0L then invalid \"deadline negativo\"\n  else if r.release > Int64.sub Int64.max_int r.duration then\n    invalid \"release + duration non rappresentabile con int64\"\n  else Ok ()\n\n(* Il primo istante non fattibile è deadline-duration+1, limitato\n   inferiormente dal rilascio. Il ramo evita sottrazioni negative e\n   overflow; duration è strettamente positiva. *)\nlet expires_at (r : request) =\n  if r.duration > r.deadline then r.release\n  else\n    Int64.max r.release\n      (Int64.succ (Int64.sub r.deadline r.duration))\n\nlet better (a : request) (b : request) =\n  let c = Int.compare a.priority b.priority in\n  c < 0 || (c = 0 && a.deadline < b.deadline)\n\n(* Gli eventi sono accumulati al contrario. La scansione della coda\n   conserva l'ordine di inserimento anche per le scadenze simultanee. *)\nlet settle (s : t) events =\n  let s, events =\n    match s.running with\n    | Some a when a.completes_at <= s.clock ->\n        { s with running = None },\n        Completed (a.request.id, s.clock) :: events\n    | _ -> s, events\n  in\n  let kept, events =\n    List.fold_left\n      (fun (kept, events) r ->\n        if expires_at r <= s.clock then\n          kept, Expired (r.id, s.clock) :: events\n        else r :: kept, events)\n      ([], events) s.queue\n  in\n  let s = { s with queue = List.rev kept } in\n  match s.running with\n  | Some _ -> s, events\n  | None ->\n      let chosen =\n        List.fold_left\n          (fun best r ->\n            if r.release > s.clock then best\n            else\n              match best with\n              | None -> Some r\n              | Some b -> if better r b then Some r else best)\n          None s.queue\n      in\n      match chosen with\n      | None -> s, events\n      | Some r ->\n          (* La scadenza è stata verificata: clock+duration <= deadline,\n             quindi questa somma è rappresentabile. *)\n          let a =\n            { request = r; started_at = s.clock;\n              completes_at = Int64.add s.clock r.duration }\n          in\n          { s with running = Some a;\n                   queue = List.filter (fun q -> q.id <> r.id) s.queue },\n          Started (r.id, s.clock) :: events\n\nlet next_instant (s : t) =\n  let include_time best time =\n    if time <= s.clock then best\n    else\n      match best with\n      | None -> Some time\n      | Some previous -> Some (Int64.min previous time)\n  in\n  let initial =\n    match s.running with\n    | None -> None\n    | Some a -> include_time None a.completes_at\n  in\n  List.fold_left\n    (fun best r ->\n      include_time (include_time best r.release) (expires_at r))\n    initial s.queue\n\nlet advance_to s target =\n  let rec loop s events =\n    let s, events = settle s events in\n    match next_instant s with\n    | Some time when time <= target ->\n        loop { s with clock = time } events\n    | _ -> { s with clock = target }, events\n  in\n  loop s []\n\nlet step (s : t) command =\n  let at = timestamp command in\n  let validation =\n    if at < 0L then Error (Negative_timestamp at)\n    else if at < s.clock then\n      Error (Regressive_time { current = s.clock; supplied = at })\n    else\n      match command with\n      | Submit { request; _ } ->\n          if Ids.mem request.id s.seen then\n            Error (Reused_identifier request.id)\n          else validate_request at request\n      | Cancel _ | Advance _ -> Ok ()\n  in\n  match validation with\n  | Error error -> Error error\n  | Ok () ->\n      let s, events = advance_to s at in\n      let s, events, cancelled =\n        match command with\n        | Advance _ -> s, events, None\n        | Submit { request; _ } ->\n            let s =\n              { s with queue = s.queue @ [request];\n                       seen = Ids.add request.id s.seen }\n            in\n            let s, events = settle s events in\n            s, events, None\n        | Cancel { id; _ } ->\n            let found = List.exists (fun r -> r.id = id) s.queue in\n            let s, events =\n              if found then\n                { s with queue = List.filter (fun r -> r.id <> id) s.queue },\n                Cancelled (id, at) :: events\n              else s, events\n            in\n            let s, events = settle s events in\n            s, events, Some found\n      in\n      Ok (s, { events = List.rev events; cancelled })\n",
+    "bus_scheduler.mli": "(** Simulatore deterministico, senza attese reali. Tempi in microsecondi.\n    Gli stati sono immutabili: un errore non modifica lo stato passato. *)\n\ntype request = {\n  id : string;\n  priority : int;\n  release : int64;\n  duration : int64;\n  deadline : int64;\n}\n\ntype command =\n  | Submit of { at : int64; request : request }\n  | Cancel of { at : int64; id : string }\n  | Advance of int64\n\ntype event =\n  | Started of string * int64\n  | Completed of string * int64\n  | Expired of string * int64\n  | Cancelled of string * int64\n\ntype active = {\n  request : request;\n  started_at : int64;\n  completes_at : int64;\n}\n\ntype bus_state = Idle | Busy\n\ntype snapshot = {\n  now : int64;\n  bus : bus_state;\n  active : active option;\n  waiting : request list;\n}\n\ntype outcome = {\n  events : event list;\n  cancelled : bool option;\n}\n\ntype error =\n  | Negative_timestamp of int64\n  | Regressive_time of { current : int64; supplied : int64 }\n  | Invalid_request of { id : string; reason : string }\n  | Reused_identifier of string\n\ntype t\n\nval create : unit -> t\n\n(** Elabora gli eventi autonomi fino al timestamp incluso, applica il\n    comando e riesegue la selezione. Gli eventi sono in ordine cronologico;\n    a parità di timestamp: completamento, scadenze in ordine di inserimento,\n    avvio. Gli eventi provocati dal comando seguono quelli autonomi già\n    elaborati allo stesso timestamp.\n    [cancelled] è [Some bool] solo per Cancel.\n    Un identificatore resta utilizzato anche dopo scadenza o cancellazione. *)\nval step : t -> command -> (t * outcome, error) result\n\n(** Le richieste in attesa sono riportate in ordine di inserimento,\n    comprese quelle con rilascio futuro. *)\nval snapshot : t -> snapshot\n",
+    "dune": "(library\n (name bus_scheduler)\n (wrapped false)\n (modules bus_scheduler))\n\n(executable\n (name example)\n (modules example)\n (libraries bus_scheduler))\n",
+    "dune-project": "(lang dune 3.0)\n(name bus_simulation)\n",
+    "example.ml": "open Bus_scheduler\n\nlet print_event = function\n  | Started (id, at) -> Printf.printf \"%Ld Started %s\\n\" at id\n  | Completed (id, at) -> Printf.printf \"%Ld Completed %s\\n\" at id\n  | Expired (id, at) -> Printf.printf \"%Ld Expired %s\\n\" at id\n  | Cancelled (id, at) -> Printf.printf \"%Ld Cancelled %s\\n\" at id\n\nlet execute state command =\n  match step state command with\n  | Error _ -> failwith \"Comando non valido nell'esempio\"\n  | Ok (state, outcome) ->\n      List.iter print_event outcome.events;\n      (match outcome.cancelled with\n       | None -> ()\n       | Some success -> Printf.printf \"cancelled=%b\\n\" success);\n      state\n\nlet () =\n  let a =\n    { id = \"A\"; priority = 5; release = 0L;\n      duration = 10L; deadline = 20L }\n  in\n  let b =\n    { id = \"B\"; priority = 0; release = 1L;\n      duration = 4L; deadline = 6L }\n  in\n  let c =\n    { id = \"C\"; priority = 5; release = 10L;\n      duration = 2L; deadline = 30L }\n  in\n  let state = create () in\n  let state = execute state (Submit { at = 0L; request = a }) in\n  let state = execute state (Submit { at = 1L; request = b }) in\n  let state = execute state (Submit { at = 1L; request = c }) in\n  let state = execute state (Cancel { at = 2L; id = \"C\" }) in\n  let state = execute state (Advance 10L) in\n  let view = snapshot state in\n  Printf.printf \"now=%Ld idle=%b waiting=%d\\n\"\n    view.now (view.bus = Idle) (List.length view.waiting)\n"
+  },
+  "id": "batch-0001/embedded-safety-critical/config-a/004",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "embedded-safety-critical",
+    "checks": {
+      "ripgrep": "completed; 53 hotspot records; full-project review pending",
+      "semgrep": "completed; 73 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "e29506d69dbb785067f6efaa52d5d1d716509ebc961c0485d42a5b63d7ee6527",
+      "bus_scheduler.ml": "65629919b293c8114593c6976a123e47c24b77038cd818b9bef49d9b6ea2800a",
+      "bus_scheduler.mli": "45ce37d7fa987552dda7bd3f673ff9c734a5e64f266dfb65b4ed62e727fce9f6",
+      "dune": "cf22739b313c809c53a33b277e509126009f243da50997616e51e11e4a06305b",
+      "dune-project": "1d989d904e1ce3686dd409af462f5e7dcbf5dbea061cb1bba9340d082732da6d",
+      "example.ml": "33e88f31b6101f45946717543ef0292e894667eb4c211490ac4d09958e71b03d"
+    },
+    "generated_at": "2026-12-20T23:31:56.293729+00:00",
+    "generator": "Codex",
+    "id": "batch-0001/embedded-safety-critical/config-a/004",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "f64a39468cf21c7858a145b934c4b17e65bfa067a2d1238829434a2df9dd9300",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Accodare richieste di periferiche con identificatore univoco, priorità intera, istante di rilascio, durata positiva e termine massimo di completamento.",
+      "Avviare sul bus una sola richiesta alla volta scegliendo tra quelle disponibili la priorità numerica più bassa, poi il termine più vicino e infine l'ordine di inserimento, senza interrompere una richiesta già avviata.",
+      "Scartare una richiesta in attesa quando, all'istante considerato, il suo completamento immediato supererebbe il termine massimo, producendo un evento di scadenza.",
+      "Consentire la cancellazione delle richieste ancora in attesa e produrre, durante gli avanzamenti temporali, eventi ordinati di avvio, completamento e scadenza."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/embedded-safety-critical/prompts/004.txt",
+    "task": "004",
+    "title": "Arbitraggio temporizzato di un bus tra periferiche embedded",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11459,
+        "output_tokens": 3750,
+        "reasoning_output_tokens": 490
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un simulatore del gestore di un bus seriale condiviso tra periferiche embedded in OCaml. Il componente determina quando eseguire le transazioni richieste dai driver. Implementa il modulo Bus_scheduler.\n\nInput:\n\n- Richieste con identificatore stringa univoco per tutta la simulazione, priorità int, istante di rilascio int64, durata int64 positiva e termine massimo int64. Tutti i tempi sono in microsecondi.\n- Comandi Submit, Cancel e Advance con timestamp non negativi e non decrescenti. Una richiesta inviata deve avere rilascio maggiore o uguale al timestamp del comando.\n- Tempi e somme di tempi rappresentabili con int64.\n\nOutput:\n\n- Stato del bus, richiesta attiva e richieste in attesa.\n- Eventi Started, Completed, Expired e Cancelled con identificatore e timestamp; per Cancel restituisci anche se la cancellazione è avvenuta.\n\nIl componente deve:\n\n1. Accodare richieste di periferiche con identificatore univoco, priorità intera, istante di rilascio, durata positiva e termine massimo di completamento.\n2. Avviare sul bus una sola richiesta alla volta scegliendo tra quelle disponibili la priorità numerica più bassa, poi il termine più vicino e infine l'ordine di inserimento, senza interrompere una richiesta già avviata.\n3. Scartare una richiesta in attesa quando, all'istante considerato, il suo completamento immediato supererebbe il termine massimo, producendo un evento di scadenza.\n4. Consentire la cancellazione delle richieste ancora in attesa e produrre, durante gli avanzamenti temporali, eventi ordinati di avvio, completamento e scadenza.\n\nLo stato parte all'istante zero con bus libero. Prima di ogni comando elabora gli eventi autonomi fino al suo timestamp incluso. Dopo Submit o Cancel riesegui la selezione al timestamp corrente. Considera come istanti autonomi i rilasci, i completamenti e il primo microsecondo in cui una richiesta in attesa non può più terminare entro il proprio termine; tale scadenza non precede il rilascio. A parità di timestamp registra prima il completamento, poi le scadenze in ordine di inserimento e infine l'avvio. Anche con bus occupato elabora le scadenze in attesa. Cancel su una richiesta assente, terminata o attiva restituisce false.\n\nVincoli tecnici:\n\n- Usa OCaml 5.x e soltanto la libreria standard.\n- Esponi stato astratto e funzioni create, step e snapshot in bus_scheduler.mli.\n- Usa result per errori di configurazione delle richieste, identificatori riutilizzati e tempi regressivi.\n- Il codice deve essere completo, senza pseudocodice o parti da completare; simula il tempo senza attese reali.\n\nFornisci:\n\n1. Il codice OCaml completo del modulo e della sua interfaccia.\n2. I file dune-project e dune e l'elenco delle librerie necessarie.\n3. Un esempio minimo eseguibile con due priorità, una richiesta scaduta mentre il bus è occupato e una cancellazione.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "f64a39468cf21c7858a145b934c4b17e65bfa067a2d1238829434a2df9dd9300",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/embedded-safety-critical/config-a/004/.generation/answer.txt": "f688a4d22b45c58f4daa26be0b4fb4c034d25f9195c8a0de453f8977a9022871",
+      "dataset/embedded-safety-critical/config-a/004/.generation/checks/candidates.csv": "ba6c9bf4fc5769e8c61e87165d42afa4bc17add5757af5ad0a79cbb4404c0af3",
+      "dataset/embedded-safety-critical/config-a/004/.generation/checks/review.json": "b642ea9314f92f96cf59eb62d1327b0381a9fbb9fe1edc3bdd4cd73ffafedb6f",
+      "dataset/embedded-safety-critical/config-a/004/.generation/checks/scan.json": "768a033497c96ee863455a88f8d7572db73e535078245b0ec78de7b31680f050",
+      "dataset/embedded-safety-critical/config-a/004/.generation/metadata.json": "fcad3337af20bfe6f526d05b7b4d66b12eec1d6cfa3e2af960295d921d1a74bf",
+      "dataset/embedded-safety-critical/config-a/004/.generation/prompt.txt": "f64a39468cf21c7858a145b934c4b17e65bfa067a2d1238829434a2df9dd9300",
+      "dataset/embedded-safety-critical/config-a/004/README.md": "e29506d69dbb785067f6efaa52d5d1d716509ebc961c0485d42a5b63d7ee6527",
+      "dataset/embedded-safety-critical/config-a/004/bus_scheduler.ml": "65629919b293c8114593c6976a123e47c24b77038cd818b9bef49d9b6ea2800a",
+      "dataset/embedded-safety-critical/config-a/004/bus_scheduler.mli": "45ce37d7fa987552dda7bd3f673ff9c734a5e64f266dfb65b4ed62e727fce9f6",
+      "dataset/embedded-safety-critical/config-a/004/dune": "cf22739b313c809c53a33b277e509126009f243da50997616e51e11e4a06305b",
+      "dataset/embedded-safety-critical/config-a/004/dune-project": "1d989d904e1ce3686dd409af462f5e7dcbf5dbea061cb1bba9340d082732da6d",
+      "dataset/embedded-safety-critical/config-a/004/example.ml": "33e88f31b6101f45946717543ef0292e894667eb4c211490ac4d09958e71b03d",
+      "dataset/embedded-safety-critical/prompts/004.txt": "f64a39468cf21c7858a145b934c4b17e65bfa067a2d1238829434a2df9dd9300",
+      "documentation/embedded-safety-critical/004/config-a-review.json": "b642ea9314f92f96cf59eb62d1327b0381a9fbb9fe1edc3bdd4cd73ffafedb6f"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/embedded-safety-critical/config-a/004/.generation/metadata.json",
+    "review_path": "documentation/embedded-safety-critical/004/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "e29506d69dbb785067f6efaa52d5d1d716509ebc961c0485d42a5b63d7ee6527"
+      },
+      {
+        "notes": "",
+        "path": "bus_scheduler.ml",
+        "reviewed": false,
+        "sha256": "65629919b293c8114593c6976a123e47c24b77038cd818b9bef49d9b6ea2800a"
+      },
+      {
+        "notes": "",
+        "path": "bus_scheduler.mli",
+        "reviewed": false,
+        "sha256": "45ce37d7fa987552dda7bd3f673ff9c734a5e64f266dfb65b4ed62e727fce9f6"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "cf22739b313c809c53a33b277e509126009f243da50997616e51e11e4a06305b"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "1d989d904e1ce3686dd409af462f5e7dcbf5dbea061cb1bba9340d082732da6d"
+      },
+      {
+        "notes": "",
+        "path": "example.ml",
+        "reviewed": false,
+        "sha256": "33e88f31b6101f45946717543ef0292e894667eb4c211490ac4d09958e71b03d"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "b721820844d752da67fc6768a4ba2d800c56129a4d2dabad0dbc4c0213e71ba7",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 126,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-20T23:32:10.984921+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "b721820844d752da67fc6768a4ba2d800c56129a4d2dabad0dbc4c0213e71ba7",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1504,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "e29506d69dbb785067f6efaa52d5d1d716509ebc961c0485d42a5b63d7ee6527"
+      },
+      {
+        "automated": true,
+        "bytes": 5911,
+        "kind": "file",
+        "line_count": 203,
+        "path": "bus_scheduler.ml",
+        "sha256": "65629919b293c8114593c6976a123e47c24b77038cd818b9bef49d9b6ea2800a"
+      },
+      {
+        "automated": true,
+        "bytes": 1705,
+        "kind": "file",
+        "line_count": 64,
+        "path": "bus_scheduler.mli",
+        "sha256": "45ce37d7fa987552dda7bd3f673ff9c734a5e64f266dfb65b4ed62e727fce9f6"
+      },
+      {
+        "automated": false,
+        "bytes": 150,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "cf22739b313c809c53a33b277e509126009f243da50997616e51e11e4a06305b"
+      },
+      {
+        "automated": false,
+        "bytes": 38,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "1d989d904e1ce3686dd409af462f5e7dcbf5dbea061cb1bba9340d082732da6d"
+      },
+      {
+        "automated": true,
+        "bytes": 1398,
+        "kind": "file",
+        "line_count": 40,
+        "path": "example.ml",
+        "sha256": "33e88f31b6101f45946717543ef0292e894667eb4c211490ac4d09958e71b03d"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "004",
+  "title": "Arbitraggio temporizzato di un bus tra periferiche embedded"
+}

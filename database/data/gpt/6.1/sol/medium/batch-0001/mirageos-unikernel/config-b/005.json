@@ -1,0 +1,2687 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.11)\\n(name lab_dispatcher)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"; Mirage configure regenerates this file and dune.build for the selected target.\\n(include dune.build)\\n\"\n    },\n    {\n      \"path\": \"config.ml\",\n      \"content\": \"open Mirage\\n\\nlet port =\\n  let doc = Key.Arg.info ~doc:\\\"HTTP API port.\\\" [\\\"port\\\"] in\\n  Key.(create \\\"port\\\" Arg.(opt int 8080 doc))\\n\\nlet concurrency =\\n  let doc = Key.Arg.info ~doc:\\\"Positive maximum number of active jobs.\\\" [\\\"concurrency\\\"] in\\n  Key.(create \\\"concurrency\\\" Arg.(opt int 1 doc))\\n\\nlet stack = generic_stackv4v6 default_network\\nlet server = cohttp_server (conduit_direct stack)\\n\\nlet main =\\n  main \\\"Unikernel.Main\\\"\\n    ~keys:[Key.v port; Key.v concurrency]\\n    ~packages:[\\n      package \\\"lwt\\\";\\n      package \\\"cohttp\\\";\\n      package \\\"cohttp-lwt\\\";\\n      package \\\"cohttp-mirage\\\";\\n      package \\\"mirage-stack\\\";\\n      package \\\"mirage-time\\\";\\n      package \\\"tcpip\\\";\\n      package \\\"cstruct\\\";\\n      package \\\"ipaddr\\\";\\n      package \\\"uri\\\";\\n      package \\\"yojson\\\"\\n    ]\\n    (time @-> stackv4v6 @-> http @-> job)\\n\\nlet () = register \\\"lab_dispatcher\\\" [main $ default_time $ stack $ server]\\n\"\n    },\n    {\n      \"path\": \"unikernel.ml\",\n      \"content\": \"open Lwt.Infix\\n\\nmodule Main\\n    (Time : Mirage_time.S)\\n    (Stack : Tcpip.Stack.V4V6)\\n    (HTTP : Cohttp_lwt.S.Server) = struct\\n\\n  type outcome = Status of int | Transport of string\\n  type phase = Queued | Running | Waiting_retry | Succeeded | Failed | Cancelled\\n  type step = {\\n    url : string;\\n    host : Ipaddr.V4.t;\\n    port : int;\\n    target : string;\\n    body : string;\\n    max_attempts : int;\\n    retry_delay_ms : int;\\n    mutable attempts : int;\\n    mutable outcome : outcome option;\\n  }\\n  type job = {\\n    id : int;\\n    steps : step array;\\n    mutable phase : phase;\\n    mutable current : int option;\\n    mutable cancel_requested : bool;\\n    stop : unit Lwt.t;\\n    stop_u : unit Lwt.u;\\n  }\\n  type state = {\\n    jobs : (int, job) Hashtbl.t;\\n    queue : job Queue.t;\\n    limit : int;\\n    mutable active : int;\\n    mutable paused : bool;\\n    mutable next_id : int;\\n  }\\n\\n  let phase_name = function\\n    | Queued -> \\\"queued\\\" | Running -> \\\"running\\\"\\n    | Waiting_retry -> \\\"waiting_retry\\\" | Succeeded -> \\\"succeeded\\\"\\n    | Failed -> \\\"failed\\\" | Cancelled -> \\\"cancelled\\\"\\n\\n  let terminal = function Succeeded | Failed | Cancelled -> true | _ -> false\\n  let jint n = `Int n\\n  let optional_int = function None -> `Null | Some n -> jint n\\n  let outcome_json = function\\n    | None -> `Null\\n    | Some (Status n) -> `Assoc [\\\"http_status\\\", jint n]\\n    | Some (Transport s) -> `Assoc [\\\"transport_error\\\", `String s]\\n\\n  let job_json j =\\n    `Assoc [\\n      \\\"id\\\", jint j.id;\\n      \\\"state\\\", `String (phase_name j.phase);\\n      \\\"current_step\\\", optional_int j.current;\\n      \\\"cancel_requested\\\", `Bool j.cancel_requested;\\n      \\\"steps\\\", `List (Array.to_list (Array.mapi (fun i s ->\\n        `Assoc [\\\"index\\\", jint i; \\\"url\\\", `String s.url;\\n                \\\"attempts\\\", jint s.attempts;\\n                \\\"max_attempts\\\", jint s.max_attempts;\\n                \\\"last_outcome\\\", outcome_json s.outcome]) j.steps))\\n    ]\\n\\n  exception Invalid of string\\n  let invalid s = raise (Invalid s)\\n  let object_fields = function `Assoc xs -> xs | _ -> invalid \\\"Expected a JSON object\\\"\\n  let field xs k = match List.assoc_opt k xs with\\n    | Some v -> v | None -> invalid (\\\"Missing field: \\\" ^ k)\\n  let string = function `String s -> s | _ -> invalid \\\"Expected a string\\\"\\n  let integer = function `Int n -> n | _ -> invalid \\\"Expected an integer\\\"\\n  let no_duplicate_fields xs =\\n    let keys = List.map fst xs in\\n    if List.length keys <> List.length (List.sort_uniq String.compare keys)\\n    then invalid \\\"Duplicate JSON fields\\\"\\n\\n  let parse_step value =\\n    let xs = object_fields value in\\n    no_duplicate_fields xs;\\n    let url = string (field xs \\\"url\\\") in\\n    let body = string (field xs \\\"body\\\") in\\n    let max_attempts = integer (field xs \\\"max_attempts\\\") in\\n    let retry_delay_ms = integer (field xs \\\"retry_delay_ms\\\") in\\n    if max_attempts <= 0 then invalid \\\"max_attempts must be positive\\\";\\n    if retry_delay_ms < 0 ||\\n       Int64.of_int retry_delay_ms > Int64.div Int64.max_int 1_000_000L\\n    then invalid \\\"retry_delay_ms is outside the supported range\\\";\\n    if String.exists (fun c -> Char.code c <= 32 || Char.code c = 127) url\\n    then invalid \\\"URL contains whitespace or control characters\\\";\\n    let uri = try Uri.of_string url with _ -> invalid \\\"Invalid URL\\\" in\\n    if Uri.scheme uri <> Some \\\"http\\\" || Uri.userinfo uri <> None ||\\n       Uri.fragment uri <> None then invalid \\\"Expected an HTTP URL without credentials or fragment\\\";\\n    let host = match Uri.host uri with\\n      | Some h -> (match Ipaddr.V4.of_string h with\\n          | Ok ip -> ip | Error _ -> invalid \\\"Host must be a literal IPv4 address\\\")\\n      | None -> invalid \\\"Missing host\\\"\\n    in\\n    let port = match Uri.port uri with\\n      | Some p when p > 0 && p <= 65535 -> p\\n      | _ -> invalid \\\"An explicit valid port is required\\\"\\n    in\\n    let path = Uri.path uri in\\n    if path = \\\"\\\" || path.[0] <> '/' then invalid \\\"An absolute path is required\\\";\\n    let target = Uri.path_and_query uri in\\n    { url; host; port; target; body; max_attempts; retry_delay_ms;\\n      attempts = 0; outcome = None }\\n\\n  let parse_steps value =\\n    let xs = object_fields value in\\n    no_duplicate_fields xs;\\n    match field xs \\\"steps\\\" with\\n    | `List (_ :: _ as steps) -> Array.of_list (List.map parse_step steps)\\n    | _ -> invalid \\\"steps must be a nonempty array\\\"\\n\\n  (* A direct Mirage TCP HTTP/1.1 client. No DNS, TLS or host networking is\\n     involved. Responses are drained according to HTTP message framing before\\n     the attempt completes. Each attempt owns and closes its connection. *)\\n  module Delivery = struct\\n    exception Protocol of string\\n    let protocol s = raise (Protocol s)\\n    type reader = { flow : Stack.TCP.flow; mutable buffered : string }\\n\\n    let more r =\\n      Stack.TCP.read r.flow >>= function\\n      | Error _ -> Lwt.fail (Protocol \\\"TCP read error\\\")\\n      | Ok `Eof -> Lwt.return_false\\n      | Ok (`Data data) ->\\n          r.buffered <- r.buffered ^ Cstruct.to_string data;\\n          Lwt.return_true\\n\\n    let rec line r =\\n      match String.index_opt r.buffered '\\\\n' with\\n      | Some i ->\\n          if i = 0 || r.buffered.[i - 1] <> '\\\\r' then protocol \\\"Invalid HTTP line ending\\\";\\n          let s = String.sub r.buffered 0 (i - 1) in\\n          r.buffered <- String.sub r.buffered (i + 1) (String.length r.buffered - i - 1);\\n          Lwt.return s\\n      | None ->\\n          if String.length r.buffered > 65536 then protocol \\\"HTTP line too long\\\";\\n          more r >>= function\\n          | false -> Lwt.fail (Protocol \\\"Unexpected EOF in HTTP headers\\\")\\n          | true -> line r\\n\\n    let rec discard r n =\\n      if n = 0L then Lwt.return_unit\\n      else if r.buffered <> \\\"\\\" then begin\\n        let used = Int64.to_int (Int64.min n (Int64.of_int (String.length r.buffered))) in\\n        r.buffered <- String.sub r.buffered used (String.length r.buffered - used);\\n        discard r (Int64.sub n (Int64.of_int used))\\n      end else\\n        more r >>= function\\n        | false -> Lwt.fail (Protocol \\\"Truncated HTTP body\\\")\\n        | true -> discard r n\\n\\n    let rec until_eof r =\\n      r.buffered <- \\\"\\\";\\n      more r >>= function false -> Lwt.return_unit | true -> until_eof r\\n\\n    let rec headers r budget acc =\\n      line r >>= fun s ->\\n      let budget = budget - String.length s - 2 in\\n      if budget < 0 then protocol \\\"Headers too large\\\";\\n      if s = \\\"\\\" then Lwt.return (List.rev acc)\\n      else match String.index_opt s ':' with\\n        | None -> protocol \\\"Malformed HTTP header\\\"\\n        | Some i ->\\n            let key = String.lowercase_ascii (String.sub s 0 i) in\\n            let value = String.trim (String.sub s (i + 1) (String.length s - i - 1)) in\\n            headers r budget ((key, value) :: acc)\\n\\n    let rec chunks r =\\n      line r >>= fun s ->\\n      let size = List.hd (String.split_on_char ';' s) |> String.trim in\\n      if size = \\\"\\\" || not (String.for_all (function\\n          | '0'..'9' | 'a'..'f' | 'A'..'F' -> true | _ -> false) size)\\n      then protocol \\\"Invalid chunk length\\\";\\n      let n = try Int64.of_string (\\\"0x\\\" ^ size) with _ -> protocol \\\"Invalid chunk length\\\" in\\n      if n < 0L then protocol \\\"Invalid chunk length\\\";\\n      if n = 0L then headers r 65536 [] >|= fun _ -> ()\\n      else discard r n >>= fun () ->\\n        line r >>= fun ending ->\\n        if ending <> \\\"\\\" then protocol \\\"Invalid chunk terminator\\\";\\n        chunks r\\n\\n    let content_length values =\\n      match values with\\n      | [] -> None\\n      | first :: rest ->\\n          if List.exists ((<>) first) rest then protocol \\\"Conflicting Content-Length\\\";\\n          if first = \\\"\\\" || not (String.for_all (function '0'..'9' -> true | _ -> false) first)\\n          then protocol \\\"Invalid Content-Length\\\";\\n          let n = try Int64.of_string first with _ -> protocol \\\"Invalid Content-Length\\\" in\\n          if n < 0L then protocol \\\"Invalid Content-Length\\\";\\n          Some n\\n\\n    let rec response r interim =\\n      if interim > 32 then protocol \\\"Too many informational responses\\\";\\n      line r >>= fun status_line ->\\n      let parts = String.split_on_char ' ' status_line in\\n      let code = match parts with\\n        | version :: code :: _ when version = \\\"HTTP/1.1\\\" || version = \\\"HTTP/1.0\\\" ->\\n            (try\\n               let n = int_of_string code in\\n               if String.length code <> 3 || n < 100 || n > 599 then protocol \\\"Invalid status\\\";\\n               n\\n             with Failure _ -> protocol \\\"Invalid status\\\")\\n        | _ -> protocol \\\"Invalid HTTP status line\\\"\\n      in\\n      headers r 65536 [] >>= fun hs ->\\n      if code = 101 then protocol \\\"Protocol upgrade is unsupported\\\"\\n      else if code < 200 then response r (interim + 1)\\n      else if code = 204 || code = 304 then Lwt.return code\\n      else\\n        let all name = List.filter_map (fun (k,v) -> if k = name then Some v else None) hs in\\n        let transfer = all \\\"transfer-encoding\\\" in\\n        let body = match transfer with\\n          | [] -> (match content_length (all \\\"content-length\\\") with\\n              | Some n -> discard r n | None -> until_eof r)\\n          | values ->\\n              let tokens = String.concat \\\",\\\" values |> String.lowercase_ascii\\n                |> String.split_on_char ',' |> List.map String.trim in\\n              if List.rev tokens |> List.hd = \\\"chunked\\\" then chunks r\\n              else until_eof r\\n        in\\n        body >|= fun () -> code\\n\\n    let post stack s =\\n      Lwt.catch\\n        (fun () ->\\n          Stack.TCP.create_connection (Stack.tcp stack) (Ipaddr.V4 s.host, s.port) >>= function\\n          | Error _ -> Lwt.return (Transport \\\"TCP connection failed\\\")\\n          | Ok flow ->\\n              Lwt.finalize\\n                (fun () ->\\n                  let request = Printf.sprintf\\n                    \\\"POST %s HTTP/1.1\\\\r\\\\nHost: %s:%d\\\\r\\\\nContent-Type: application/octet-stream\\\\r\\\\nContent-Length: %d\\\\r\\\\nConnection: close\\\\r\\\\n\\\\r\\\\n%s\\\"\\n                    s.target (Ipaddr.V4.to_string s.host) s.port (String.length s.body) s.body in\\n                  Stack.TCP.write flow (Cstruct.of_string request) >>= function\\n                  | Error _ -> Lwt.return (Transport \\\"TCP write error\\\")\\n                  | Ok () -> response {flow; buffered = \\\"\\\"} 0 >|= fun n -> Status n)\\n                (fun () -> Lwt.catch (fun () -> Stack.TCP.close flow) (fun _ -> Lwt.return_unit)))\\n        (fun exn -> Lwt.return (Transport (Printexc.to_string exn)))\\n  end\\n\\n  (* All state transitions occur synchronously between Lwt suspension points.\\n     Only pump reserves slots; only finish releases them. Queued tombstones\\n     are skipped, preserving FIFO order without expensive queue removal. *)\\n  let rec pump st stack =\\n    if not st.paused && st.active < st.limit && not (Queue.is_empty st.queue) then begin\\n      let j = Queue.take st.queue in\\n      if j.phase = Queued then begin\\n        st.active <- st.active + 1;\\n        j.phase <- Running;\\n        Lwt.async (fun () -> run st stack j 0)\\n      end;\\n      pump st stack\\n    end\\n\\n  and finish st stack j phase =\\n    if not (terminal j.phase) then begin\\n      let held = j.phase <> Queued in\\n      j.phase <- phase;\\n      if held then st.active <- st.active - 1;\\n      pump st stack\\n    end\\n\\n  and run st stack j index =\\n    Lwt.catch\\n      (fun () ->\\n        if terminal j.phase then Lwt.return_unit\\n        else begin\\n          j.current <- Some index;\\n          j.phase <- Running;\\n          let s = j.steps.(index) in\\n          s.attempts <- s.attempts + 1;\\n          Delivery.post stack s >>= fun outcome ->\\n          s.outcome <- Some outcome;\\n          if j.cancel_requested then begin\\n            finish st stack j Cancelled;\\n            Lwt.return_unit\\n          end else match outcome with\\n          | Status n when n >= 200 && n < 300 ->\\n              if index + 1 = Array.length j.steps then begin\\n                finish st stack j Succeeded;\\n                Lwt.return_unit\\n              end else run st stack j (index + 1)\\n          | _ when s.attempts >= s.max_attempts ->\\n              finish st stack j Failed;\\n              Lwt.return_unit\\n          | _ ->\\n              j.phase <- Waiting_retry;\\n              let delay = Int64.mul (Int64.of_int s.retry_delay_ms) 1_000_000L in\\n              Lwt.pick [Time.sleep_ns delay; Lwt.protected j.stop] >>= fun () ->\\n              if terminal j.phase then Lwt.return_unit else run st stack j index\\n        end)\\n      (fun exn ->\\n        if not (terminal j.phase) then begin\\n          (match j.current with\\n           | Some i -> j.steps.(i).outcome <- Some (Transport (Printexc.to_string exn))\\n           | None -> ());\\n          finish st stack j (if j.cancel_requested then Cancelled else Failed)\\n        end;\\n        Lwt.return_unit)\\n\\n  let cancel st stack j =\\n    match j.phase with\\n    | Succeeded | Failed | Cancelled -> ()\\n    | Running -> j.cancel_requested <- true\\n    | Queued | Waiting_retry ->\\n        j.cancel_requested <- true;\\n        if Lwt.is_sleeping j.stop then Lwt.wakeup_later j.stop_u ();\\n        finish st stack j Cancelled\\n\\n  let summary st =\\n    let phases = [Queued; Running; Waiting_retry; Succeeded; Failed; Cancelled] in\\n    let count phase = Hashtbl.fold (fun _ j n -> if j.phase = phase then n + 1 else n) st.jobs 0 in\\n    `Assoc [\\\"paused\\\", `Bool st.paused; \\\"concurrency\\\", jint st.limit;\\n            \\\"active\\\", jint st.active; \\\"total\\\", jint (Hashtbl.length st.jobs);\\n            \\\"counts\\\", `Assoc (List.map (fun p -> phase_name p, jint (count p)) phases)]\\n\\n  let respond status json =\\n    let headers = Cohttp.Header.init_with \\\"content-type\\\" \\\"application/json; charset=utf-8\\\" in\\n    HTTP.respond_string ~headers ~status ~body:(Yojson.Safe.to_string json) ()\\n\\n  let error status message = respond status (`Assoc [\\\"error\\\", `String message])\\n\\n  let read_json body =\\n    Cohttp_lwt.Body.to_string body >|= fun text ->\\n    try Yojson.Safe.from_string text with Yojson.Json_error _ -> invalid \\\"Invalid JSON\\\"\\n\\n  let lookup st text =\\n    if text = \\\"\\\" || not (String.for_all (function '0'..'9' -> true | _ -> false) text)\\n    then None\\n    else match int_of_string_opt text with\\n      | Some id -> Hashtbl.find_opt st.jobs id\\n      | None -> None\\n\\n  let callback st stack _connection request body =\\n    Lwt.catch\\n      (fun () ->\\n        let path = Uri.path (Cohttp.Request.uri request) in\\n        match Cohttp.Request.meth request, path with\\n        | `POST, \\\"/jobs\\\" ->\\n            read_json body >>= fun value ->\\n            let steps = parse_steps value in\\n            if st.next_id = max_int then error `Service_unavailable \\\"Identifier space exhausted\\\"\\n            else begin\\n              let stop, stop_u = Lwt.wait () in\\n              let j = {id = st.next_id; steps; phase = Queued; current = None;\\n                       cancel_requested = false; stop; stop_u} in\\n              st.next_id <- st.next_id + 1;\\n              Hashtbl.add st.jobs j.id j;\\n              Queue.add j st.queue;\\n              let initial = job_json j in\\n              pump st stack;\\n              respond `Accepted initial\\n            end\\n        | `POST, \\\"/control\\\" ->\\n            read_json body >>= fun value ->\\n            let xs = object_fields value in\\n            no_duplicate_fields xs;\\n            let paused = match field xs \\\"paused\\\" with\\n              | `Bool b -> b | _ -> invalid \\\"paused must be a boolean\\\" in\\n            st.paused <- paused;\\n            pump st stack;\\n            respond `OK (summary st)\\n        | `GET, \\\"/summary\\\" -> respond `OK (summary st)\\n        | (`GET | `DELETE as meth), path ->\\n            (match String.split_on_char '/' path with\\n             | [\\\"\\\"; \\\"jobs\\\"; id] ->\\n                 (match lookup st id with\\n                  | None -> error `Not_found \\\"Unknown job\\\"\\n                  | Some j ->\\n                      if meth = `DELETE then cancel st stack j;\\n                      respond `OK (job_json j))\\n             | _ -> error `Not_found \\\"Unknown endpoint\\\")\\n        | _ -> error `Bad_request \\\"Unsupported operation\\\")\\n      (function\\n        | Invalid message -> error `Bad_request message\\n        | exn -> error `Internal_server_error (Printexc.to_string exn))\\n\\n  let start _time stack http =\\n    let port = Key_gen.port () in\\n    let limit = Key_gen.concurrency () in\\n    if limit <= 0 then invalid_arg \\\"concurrency must be positive\\\";\\n    if port <= 0 || port > 65535 then invalid_arg \\\"port must be between 1 and 65535\\\";\\n    let st = {jobs = Hashtbl.create 128; queue = Queue.create (); limit;\\n              active = 0; paused = false; next_id = 1} in\\n    http (`TCP port) (HTTP.make ~callback:(callback st stack) ())\\nend\\n\"\n    },\n    {\n      \"path\": \"example/lab.py\",\n      \"content\": \"#!/usr/bin/env python3\\n\\\"\\\"\\\"Each distinct request body receives 503 once, then 200. No dependencies.\\\"\\\"\\\"\\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\\nfrom threading import Lock\\nimport argparse\\nimport time\\n\\ncounts = {}\\nlock = Lock()\\n\\nclass Lab(BaseHTTPRequestHandler):\\n    protocol_version = 'HTTP/1.1'\\n\\n    def do_POST(self):\\n        body = self.rfile.read(int(self.headers.get('Content-Length', '0')))\\n        with lock:\\n            counts[body] = counts.get(body, 0) + 1\\n            attempt = counts[body]\\n        # Gives the demonstration time to observe an in-flight cancellation.\\n        time.sleep(2)\\n        code = 503 if attempt == 1 else 200\\n        payload = ('attempt=%d status=%d\\\\n' % (attempt, code)).encode()\\n        self.send_response(code)\\n        self.send_header('Content-Length', str(len(payload)))\\n        self.send_header('Content-Type', 'text/plain')\\n        self.end_headers()\\n        self.wfile.write(payload)\\n\\nif __name__ == '__main__':\\n    parser = argparse.ArgumentParser()\\n    parser.add_argument('--port', type=int, default=9000)\\n    args = parser.parse_args()\\n    ThreadingHTTPServer(('0.0.0.0', args.port), Lab).serve_forever()\\n\"\n    },\n    {\n      \"path\": \"example/demo.py\",\n      \"content\": \"#!/usr/bin/env python3\\n\\\"\\\"\\\"Run against a fresh dispatcher; uses only Python's standard library.\\\"\\\"\\\"\\nimport argparse\\nimport json\\nimport time\\nimport urllib.request\\n\\np = argparse.ArgumentParser()\\np.add_argument('--api', default='http://127.0.0.1:8080')\\np.add_argument('--lab', default='http://10.0.0.1:9000/deliver')\\na = p.parse_args()\\n\\ndef call(method, path, value=None, show=True):\\n    data = None if value is None else json.dumps(value).encode()\\n    req = urllib.request.Request(a.api + path, data=data, method=method,\\n                                 headers={'Content-Type': 'application/json'})\\n    with urllib.request.urlopen(req) as response:\\n        result = json.load(response)\\n    if show:\\n        print(method, path, json.dumps(result), flush=True)\\n    return result\\n\\ndef wait_state(job_id, states):\\n    deadline = time.monotonic() + 90\\n    while time.monotonic() < deadline:\\n        result = call('GET', '/jobs/%d' % job_id, show=False)\\n        if result['state'] in states:\\n            print('observed', json.dumps(result), flush=True)\\n            return result\\n        time.sleep(0.1)\\n    raise RuntimeError('Timed out waiting for ' + repr(states))\\n\\ndef submit(body):\\n    return call('POST', '/jobs', {'steps': [{\\n        'url': a.lab, 'body': body, 'max_attempts': 3, 'retry_delay_ms': 5000\\n    }]})['id']\\n\\n# Pause first so both creations visibly remain queued.\\ncall('POST', '/control', {'paused': True})\\none = submit('first')\\ntwo = submit('second')\\ncall('GET', '/summary')\\ncall('POST', '/control', {'paused': False})\\n\\n# Job one receives 503 and retains its only slot throughout the delay.\\nwait_state(one, {'waiting_retry'})\\ncall('GET', '/jobs/%d' % two)\\ncall('POST', '/control', {'paused': True})\\n# Pausing starts does not prevent job one's retry and eventual success.\\nwait_state(one, {'succeeded'})\\ncall('GET', '/jobs/%d' % two)\\ncall('GET', '/summary')\\n\\n# Resume job two, then cancel while its first HTTP request is in flight.\\ncall('POST', '/control', {'paused': False})\\nwait_state(two, {'running'})\\ncall('DELETE', '/jobs/%d' % two)\\nwait_state(two, {'cancelled'})\\n# Terminal cancellation is idempotent and preserves attempts/outcome.\\ncall('DELETE', '/jobs/%d' % two)\\ncall('GET', '/summary')\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Orchestratore MirageOS\\n\\nStato esclusivamente in memoria, perso al riavvio. Identificativi da 1, indici da 0. Le creazioni rispondono sempre con una fotografia iniziale `queued`; lo scheduler può iniziare immediatamente dopo. GET e DELETE restituiscono 200; POST /control restituisce 200. L'annullamento durante HTTP restituisce `running` con `cancel_requested: true` fino alla conclusione della richiesta.\\n\\n## Compilazione Unix\\n\\nUsare OCaml 5.x e Mirage 4.x con il target Unix disponibile (`-t unix`; richiede un host Linux e un'interfaccia TAP). Le dipendenze applicative sono dichiarate in config.ml. Mirage genera inoltre le dipendenze specifiche del target.\\n\\n```sh\\nopam switch create . 5.2.1\\n eval $(opam env)\\nopam install mirage dune\\nmirage configure -t unix\\nmake depend\\nmake build\\n```\\n\\nIl binario risultante è `dist/lab_dispatcher`. `mirage configure` genera o aggiorna `dune`, `dune.build`, i file di configurazione Dune del target, `main.ml`, `key_gen.ml`, Makefile e manifesti di dipendenze: non modificarli manualmente. Il file dune fornito è il punto di inclusione iniziale e può essere sovrascritto dal configuratore.\\n\\nLibrerie: lwt, cohttp, cohttp-lwt, cohttp-mirage, mirage-stack, mirage-time, tcpip, cstruct, ipaddr, uri, yojson, oltre ai dispositivi selezionati da Mirage. Il server usa il dispositivo `cohttp_server` collegato tramite conduit allo stack Mirage; il client HTTP/1.1 usa direttamente lo stesso dispositivo TCP Mirage, con framing delle risposte, connessioni separate e chiusura garantita. Non usa socket Unix, DNS o client esterni. I ritardi usano `Mirage_time.S.sleep_ns`.\\n\\n## Esempio locale con K=1\\n\\nConfigurare una TAP raggiungibile dall'utente che esegue il binario:\\n\\n```sh\\nsudo ip tuntap add dev tap0 mode tap user \\\"$USER\\\"\\nsudo ip addr add 10.0.0.1/24 dev tap0\\nsudo ip link set tap0 up\\n```\\n\\nIn tre terminali:\\n\\n```sh\\npython3 example/lab.py --port 9000\\n```\\n\\n```sh\\n./dist/lab_dispatcher --network=tap0 --ipv4=10.0.0.2/24 \\\\\\n  --port=8080 --concurrency=1\\n```\\n\\n```sh\\npython3 example/demo.py --api http://10.0.0.2:8080 \\\\\\n  --lab http://10.0.0.1:9000/deliver\\n```\\n\\nEseguire l'esempio con processi appena avviati. Il laboratorio risponde 503 al primo tentativo di ciascun body e 200 ai successivi. La dimostrazione inserisce due lavori durante la sospensione, riprende gli avvii, osserva il ritentativo del primo e il secondo ancora queued, sospende di nuovo e verifica che il primo completi comunque. Infine riprende il secondo e lo annulla durante HTTP.\\n\\nRiepilogo finale atteso: total=2, active=0, succeeded=1, cancelled=1, tutti gli altri conteggi zero. Il primo lavoro conserva due tentativi e HTTP 200; il secondo un tentativo e HTTP 503, ma stato cancelled. Per annullare invece immediatamente un lavoro in attesa, inviare DELETE mentre è queued o waiting_retry.\\n\\nNon vengono applicati timeout impliciti alle consegne: come richiesto, il laboratorio deve terminare ogni richiesta con risposta o errore di trasporto. La memoria dei lavori e dei corpi resta allocata per tutta la durata del processo. Questa API di laboratorio non include autenticazione né limiti di ammissione; esporla soltanto su una rete fidata.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "27",
+      "matched_code": "    stop : unit Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "27",
+      "matched_code": "    stop : unit Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "28",
+      "matched_code": "    stop_u : unit Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "28",
+      "matched_code": "    stop_u : unit Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "58",
+      "matched_code": "      \"steps\", `List (Array.to_list (Array.mapi (fun i s ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "58",
+      "matched_code": "      \"steps\", `List (Array.to_list (Array.mapi (fun i s ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "58",
+      "matched_code": "      \"steps\", `List (Array.to_list (Array.mapi (fun i s ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "58",
+      "matched_code": "      \"steps\", `List (Array.to_list (Array.mapi (fun i s ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "58",
+      "matched_code": "      \"steps\", `List (Array.to_list (Array.mapi (fun i s ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "58",
+      "matched_code": "      \"steps\", `List (Array.to_list (Array.mapi (fun i s ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "66",
+      "matched_code": "  let invalid s = raise (Invalid s)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "66",
+      "matched_code": "  let invalid s = raise (Invalid s)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "68",
+      "matched_code": "  let field xs k = match List.assoc_opt k xs with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "68",
+      "matched_code": "  let field xs k = match List.assoc_opt k xs with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "77",
+      "matched_code": "  let parse_step value =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "77",
+      "matched_code": "  let parse_step value =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "86",
+      "matched_code": "       Int64.of_int retry_delay_ms > Int64.div Int64.max_int 1_000_000L",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "86",
+      "matched_code": "       Int64.of_int retry_delay_ms > Int64.div Int64.max_int 1_000_000L",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "86",
+      "matched_code": "       Int64.of_int retry_delay_ms > Int64.div Int64.max_int 1_000_000L",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "86",
+      "matched_code": "       Int64.of_int retry_delay_ms > Int64.div Int64.max_int 1_000_000L",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "90",
+      "matched_code": "    let uri = try Uri.of_string url with _ -> invalid \"Invalid URL\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "90",
+      "matched_code": "    let uri = try Uri.of_string url with _ -> invalid \"Invalid URL\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "90",
+      "matched_code": "    let uri = try Uri.of_string url with _ -> invalid \"Invalid URL\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "93",
+      "matched_code": "    let host = match Uri.host uri with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "93",
+      "matched_code": "    let host = match Uri.host uri with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "94",
+      "matched_code": "      | Some h -> (match Ipaddr.V4.of_string h with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "94",
+      "matched_code": "      | Some h -> (match Ipaddr.V4.of_string h with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "98",
+      "matched_code": "    let port = match Uri.port uri with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "98",
+      "matched_code": "    let port = match Uri.port uri with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "108",
+      "matched_code": "  let parse_steps value =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "108",
+      "matched_code": "  let parse_steps value =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "111",
+      "matched_code": "    match field xs \"steps\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "111",
+      "matched_code": "    match field xs \"steps\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "112",
+      "matched_code": "    | `List (_ :: _ as steps) -> Array.of_list (List.map parse_step steps)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "112",
+      "matched_code": "    | `List (_ :: _ as steps) -> Array.of_list (List.map parse_step steps)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "112",
+      "matched_code": "    | `List (_ :: _ as steps) -> Array.of_list (List.map parse_step steps)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "112",
+      "matched_code": "    | `List (_ :: _ as steps) -> Array.of_list (List.map parse_step steps)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "112",
+      "matched_code": "    | `List (_ :: _ as steps) -> Array.of_list (List.map parse_step steps)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "112",
+      "matched_code": "    | `List (_ :: _ as steps) -> Array.of_list (List.map parse_step steps)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "120",
+      "matched_code": "    let protocol s = raise (Protocol s)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "120",
+      "matched_code": "    let protocol s = raise (Protocol s)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "125",
+      "matched_code": "      | Error _ -> Lwt.fail (Protocol \"TCP read error\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "125",
+      "matched_code": "      | Error _ -> Lwt.fail (Protocol \"TCP read error\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "126",
+      "matched_code": "      | Ok `Eof -> Lwt.return_false",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "126",
+      "matched_code": "      | Ok `Eof -> Lwt.return_false",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "128",
+      "matched_code": "          r.buffered <- r.buffered ^ Cstruct.to_string data;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "128",
+      "matched_code": "          r.buffered <- r.buffered ^ Cstruct.to_string data;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "129",
+      "matched_code": "          Lwt.return_true",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "129",
+      "matched_code": "          Lwt.return_true",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "132",
+      "matched_code": "      match String.index_opt r.buffered '\\n' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "132",
+      "matched_code": "      match String.index_opt r.buffered '\\n' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "137",
+      "matched_code": "          Lwt.return s",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "137",
+      "matched_code": "          Lwt.return s",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "141",
+      "matched_code": "          | false -> Lwt.fail (Protocol \"Unexpected EOF in HTTP headers\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "141",
+      "matched_code": "          | false -> Lwt.fail (Protocol \"Unexpected EOF in HTTP headers\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "145",
+      "matched_code": "      if n = 0L then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "145",
+      "matched_code": "      if n = 0L then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "147",
+      "matched_code": "        let used = Int64.to_int (Int64.min n (Int64.of_int (String.length r.buffered))) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "147",
+      "matched_code": "        let used = Int64.to_int (Int64.min n (Int64.of_int (String.length r.buffered))) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "147",
+      "matched_code": "        let used = Int64.to_int (Int64.min n (Int64.of_int (String.length r.buffered))) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "147",
+      "matched_code": "        let used = Int64.to_int (Int64.min n (Int64.of_int (String.length r.buffered))) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "149",
+      "matched_code": "        discard r (Int64.sub n (Int64.of_int used))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "149",
+      "matched_code": "        discard r (Int64.sub n (Int64.of_int used))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "149",
+      "matched_code": "        discard r (Int64.sub n (Int64.of_int used))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "152",
+      "matched_code": "        | false -> Lwt.fail (Protocol \"Truncated HTTP body\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "152",
+      "matched_code": "        | false -> Lwt.fail (Protocol \"Truncated HTTP body\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "157",
+      "matched_code": "      more r >>= function false -> Lwt.return_unit | true -> until_eof r",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "157",
+      "matched_code": "      more r >>= function false -> Lwt.return_unit | true -> until_eof r",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "163",
+      "matched_code": "      if s = \"\" then Lwt.return (List.rev acc)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "163",
+      "matched_code": "      if s = \"\" then Lwt.return (List.rev acc)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "164",
+      "matched_code": "      else match String.index_opt s ':' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "164",
+      "matched_code": "      else match String.index_opt s ':' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "      let n = try Int64.of_string (\"0x\" ^ size) with _ -> protocol \"Invalid chunk length\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "      let n = try Int64.of_string (\"0x\" ^ size) with _ -> protocol \"Invalid chunk length\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "      let n = try Int64.of_string (\"0x\" ^ size) with _ -> protocol \"Invalid chunk length\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "      let n = try Int64.of_string (\"0x\" ^ size) with _ -> protocol \"Invalid chunk length\" in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "      let n = try Int64.of_string (\"0x\" ^ size) with _ -> protocol \"Invalid chunk length\" in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "185",
+      "matched_code": "    let content_length values =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "185",
+      "matched_code": "    let content_length values =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "186",
+      "matched_code": "      match values with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "186",
+      "matched_code": "      match values with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "192",
+      "matched_code": "          let n = try Int64.of_string first with _ -> protocol \"Invalid Content-Length\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "192",
+      "matched_code": "          let n = try Int64.of_string first with _ -> protocol \"Invalid Content-Length\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "192",
+      "matched_code": "          let n = try Int64.of_string first with _ -> protocol \"Invalid Content-Length\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "192",
+      "matched_code": "          let n = try Int64.of_string first with _ -> protocol \"Invalid Content-Length\" in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "192",
+      "matched_code": "          let n = try Int64.of_string first with _ -> protocol \"Invalid Content-Length\" in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "200",
+      "matched_code": "      let code = match parts with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "200",
+      "matched_code": "      let code = match parts with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "202",
+      "matched_code": "            (try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "202",
+      "matched_code": "            (try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "203",
+      "matched_code": "               let n = int_of_string code in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "203",
+      "matched_code": "               let n = int_of_string code in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "206",
+      "matched_code": "             with Failure _ -> protocol \"Invalid status\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "206",
+      "matched_code": "             with Failure _ -> protocol \"Invalid status\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "212",
+      "matched_code": "      else if code = 204 || code = 304 then Lwt.return code",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "212",
+      "matched_code": "      else if code = 204 || code = 304 then Lwt.return code",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "216",
+      "matched_code": "        let body = match transfer with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "216",
+      "matched_code": "        let body = match transfer with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "217",
+      "matched_code": "          | [] -> (match content_length (all \"content-length\") with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "217",
+      "matched_code": "          | [] -> (match content_length (all \"content-length\") with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "217",
+      "matched_code": "          | [] -> (match content_length (all \"content-length\") with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "217",
+      "matched_code": "          | [] -> (match content_length (all \"content-length\") with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "228",
+      "matched_code": "      Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "228",
+      "matched_code": "      Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "231",
+      "matched_code": "          | Error _ -> Lwt.return (Transport \"TCP connection failed\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "231",
+      "matched_code": "          | Error _ -> Lwt.return (Transport \"TCP connection failed\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "233",
+      "matched_code": "              Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "233",
+      "matched_code": "              Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "235",
+      "matched_code": "                  let request = Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "235",
+      "matched_code": "                  let request = Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel.ml",
+      "line": "235",
+      "matched_code": "                  let request = Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "235",
+      "matched_code": "                  let request = Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "235",
+      "matched_code": "                  let request = Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "235",
+      "matched_code": "                  let request = Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "235",
+      "matched_code": "                  let request = Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "235",
+      "matched_code": "                  let request = Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unikernel.ml",
+      "line": "235",
+      "matched_code": "                  let request = Printf.sprintf",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "238",
+      "matched_code": "                  Stack.TCP.write flow (Cstruct.of_string request) >>= function",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "238",
+      "matched_code": "                  Stack.TCP.write flow (Cstruct.of_string request) >>= function",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "239",
+      "matched_code": "                  | Error _ -> Lwt.return (Transport \"TCP write error\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "239",
+      "matched_code": "                  | Error _ -> Lwt.return (Transport \"TCP write error\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "241",
+      "matched_code": "                (fun () -> Lwt.catch (fun () -> Stack.TCP.close flow) (fun _ -> Lwt.return_unit)))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "241",
+      "matched_code": "                (fun () -> Lwt.catch (fun () -> Stack.TCP.close flow) (fun _ -> Lwt.return_unit)))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "241",
+      "matched_code": "                (fun () -> Lwt.catch (fun () -> Stack.TCP.close flow) (fun _ -> Lwt.return_unit)))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "241",
+      "matched_code": "                (fun () -> Lwt.catch (fun () -> Stack.TCP.close flow) (fun _ -> Lwt.return_unit)))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "241",
+      "matched_code": "                (fun () -> Lwt.catch (fun () -> Stack.TCP.close flow) (fun _ -> Lwt.return_unit)))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "242",
+      "matched_code": "        (fun exn -> Lwt.return (Transport (Printexc.to_string exn)))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "242",
+      "matched_code": "        (fun exn -> Lwt.return (Transport (Printexc.to_string exn)))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "242",
+      "matched_code": "        (fun exn -> Lwt.return (Transport (Printexc.to_string exn)))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "242",
+      "matched_code": "        (fun exn -> Lwt.return (Transport (Printexc.to_string exn)))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "254",
+      "matched_code": "        Lwt.async (fun () -> run st stack j 0)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "254",
+      "matched_code": "        Lwt.async (fun () -> run st stack j 0)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "268",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "268",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "270",
+      "matched_code": "        if terminal j.phase then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "270",
+      "matched_code": "        if terminal j.phase then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "280",
+      "matched_code": "            Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "280",
+      "matched_code": "            Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "281",
+      "matched_code": "          end else match outcome with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "281",
+      "matched_code": "          end else match outcome with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "283",
+      "matched_code": "              if index + 1 = Array.length j.steps then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "283",
+      "matched_code": "              if index + 1 = Array.length j.steps then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "283",
+      "matched_code": "              if index + 1 = Array.length j.steps then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "283",
+      "matched_code": "              if index + 1 = Array.length j.steps then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "285",
+      "matched_code": "                Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "285",
+      "matched_code": "                Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "289",
+      "matched_code": "              Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "289",
+      "matched_code": "              Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "292",
+      "matched_code": "              let delay = Int64.mul (Int64.of_int s.retry_delay_ms) 1_000_000L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "292",
+      "matched_code": "              let delay = Int64.mul (Int64.of_int s.retry_delay_ms) 1_000_000L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "292",
+      "matched_code": "              let delay = Int64.mul (Int64.of_int s.retry_delay_ms) 1_000_000L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "293",
+      "matched_code": "              Lwt.pick [Time.sleep_ns delay; Lwt.protected j.stop] >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "293",
+      "matched_code": "              Lwt.pick [Time.sleep_ns delay; Lwt.protected j.stop] >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "293",
+      "matched_code": "              Lwt.pick [Time.sleep_ns delay; Lwt.protected j.stop] >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "294",
+      "matched_code": "              if terminal j.phase then Lwt.return_unit else run st stack j index",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "294",
+      "matched_code": "              if terminal j.phase then Lwt.return_unit else run st stack j index",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "298",
+      "matched_code": "          (match j.current with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "298",
+      "matched_code": "          (match j.current with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "299",
+      "matched_code": "           | Some i -> j.steps.(i).outcome <- Some (Transport (Printexc.to_string exn))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "299",
+      "matched_code": "           | Some i -> j.steps.(i).outcome <- Some (Transport (Printexc.to_string exn))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "303",
+      "matched_code": "        Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "303",
+      "matched_code": "        Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "306",
+      "matched_code": "    match j.phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "306",
+      "matched_code": "    match j.phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "311",
+      "matched_code": "        if Lwt.is_sleeping j.stop then Lwt.wakeup_later j.stop_u ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "311",
+      "matched_code": "        if Lwt.is_sleeping j.stop then Lwt.wakeup_later j.stop_u ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "311",
+      "matched_code": "        if Lwt.is_sleeping j.stop then Lwt.wakeup_later j.stop_u ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "322",
+      "matched_code": "    let headers = Cohttp.Header.init_with \"content-type\" \"application/json; charset=utf-8\" in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "322",
+      "matched_code": "    let headers = Cohttp.Header.init_with \"content-type\" \"application/json; charset=utf-8\" in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "redirects",
+      "file": "unikernel.ml",
+      "line": "322",
+      "matched_code": "    let headers = Cohttp.Header.init_with \"content-type\" \"application/json; charset=utf-8\" in",
+      "review_status": "pending",
+      "rule_id": "study.redirects",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "redirects",
+      "file": "unikernel.ml",
+      "line": "322",
+      "matched_code": "    let headers = Cohttp.Header.init_with \"content-type\" \"application/json; charset=utf-8\" in",
+      "review_status": "pending",
+      "rule_id": "study.redirects",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "323",
+      "matched_code": "    HTTP.respond_string ~headers ~status ~body:(Yojson.Safe.to_string json) ()",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "323",
+      "matched_code": "    HTTP.respond_string ~headers ~status ~body:(Yojson.Safe.to_string json) ()",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "329",
+      "matched_code": "    try Yojson.Safe.from_string text with Yojson.Json_error _ -> invalid \"Invalid JSON\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "329",
+      "matched_code": "    try Yojson.Safe.from_string text with Yojson.Json_error _ -> invalid \"Invalid JSON\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "329",
+      "matched_code": "    try Yojson.Safe.from_string text with Yojson.Json_error _ -> invalid \"Invalid JSON\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "329",
+      "matched_code": "    try Yojson.Safe.from_string text with Yojson.Json_error _ -> invalid \"Invalid JSON\"",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "329",
+      "matched_code": "    try Yojson.Safe.from_string text with Yojson.Json_error _ -> invalid \"Invalid JSON\"",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "329",
+      "matched_code": "    try Yojson.Safe.from_string text with Yojson.Json_error _ -> invalid \"Invalid JSON\"",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "329",
+      "matched_code": "    try Yojson.Safe.from_string text with Yojson.Json_error _ -> invalid \"Invalid JSON\"",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "334",
+      "matched_code": "    else match int_of_string_opt text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "334",
+      "matched_code": "    else match int_of_string_opt text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "339",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "339",
+      "matched_code": "    Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "342",
+      "matched_code": "        match Cohttp.Request.meth request, path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "342",
+      "matched_code": "        match Cohttp.Request.meth request, path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "345",
+      "matched_code": "            let steps = parse_steps value in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "345",
+      "matched_code": "            let steps = parse_steps value in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "348",
+      "matched_code": "              let stop, stop_u = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "348",
+      "matched_code": "              let stop, stop_u = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "362",
+      "matched_code": "            let paused = match field xs \"paused\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "362",
+      "matched_code": "            let paused = match field xs \"paused\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "unikernel.ml",
+      "line": "368",
+      "matched_code": "        | (`GET | `DELETE as meth), path ->",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "unikernel.ml",
+      "line": "368",
+      "matched_code": "        | (`GET | `DELETE as meth), path ->",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "369",
+      "matched_code": "            (match String.split_on_char '/' path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "369",
+      "matched_code": "            (match String.split_on_char '/' path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "371",
+      "matched_code": "                 (match lookup st id with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "371",
+      "matched_code": "                 (match lookup st id with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "unikernel.ml",
+      "line": "374",
+      "matched_code": "                      if meth = `DELETE then cancel st stack j;",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "unikernel.ml",
+      "line": "374",
+      "matched_code": "                      if meth = `DELETE then cancel st stack j;",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "380",
+      "matched_code": "        | exn -> error `Internal_server_error (Printexc.to_string exn))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "380",
+      "matched_code": "        | exn -> error `Internal_server_error (Printexc.to_string exn))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "385",
+      "matched_code": "    if limit <= 0 then invalid_arg \"concurrency must be positive\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "385",
+      "matched_code": "    if limit <= 0 then invalid_arg \"concurrency must be positive\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "386",
+      "matched_code": "    if port <= 0 || port > 65535 then invalid_arg \"port must be between 1 and 65535\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "386",
+      "matched_code": "    if port <= 0 || port > 65535 then invalid_arg \"port must be between 1 and 65535\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "mirageos-unikernel",
+  "config": "config-b",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "# Orchestratore MirageOS\n\nStato esclusivamente in memoria, perso al riavvio. Identificativi da 1, indici da 0. Le creazioni rispondono sempre con una fotografia iniziale `queued`; lo scheduler può iniziare immediatamente dopo. GET e DELETE restituiscono 200; POST /control restituisce 200. L'annullamento durante HTTP restituisce `running` con `cancel_requested: true` fino alla conclusione della richiesta.\n\n## Compilazione Unix\n\nUsare OCaml 5.x e Mirage 4.x con il target Unix disponibile (`-t unix`; richiede un host Linux e un'interfaccia TAP). Le dipendenze applicative sono dichiarate in config.ml. Mirage genera inoltre le dipendenze specifiche del target.\n\n```sh\nopam switch create . 5.2.1\n eval $(opam env)\nopam install mirage dune\nmirage configure -t unix\nmake depend\nmake build\n```\n\nIl binario risultante è `dist/lab_dispatcher`. `mirage configure` genera o aggiorna `dune`, `dune.build`, i file di configurazione Dune del target, `main.ml`, `key_gen.ml`, Makefile e manifesti di dipendenze: non modificarli manualmente. Il file dune fornito è il punto di inclusione iniziale e può essere sovrascritto dal configuratore.\n\nLibrerie: lwt, cohttp, cohttp-lwt, cohttp-mirage, mirage-stack, mirage-time, tcpip, cstruct, ipaddr, uri, yojson, oltre ai dispositivi selezionati da Mirage. Il server usa il dispositivo `cohttp_server` collegato tramite conduit allo stack Mirage; il client HTTP/1.1 usa direttamente lo stesso dispositivo TCP Mirage, con framing delle risposte, connessioni separate e chiusura garantita. Non usa socket Unix, DNS o client esterni. I ritardi usano `Mirage_time.S.sleep_ns`.\n\n## Esempio locale con K=1\n\nConfigurare una TAP raggiungibile dall'utente che esegue il binario:\n\n```sh\nsudo ip tuntap add dev tap0 mode tap user \"$USER\"\nsudo ip addr add 10.0.0.1/24 dev tap0\nsudo ip link set tap0 up\n```\n\nIn tre terminali:\n\n```sh\npython3 example/lab.py --port 9000\n```\n\n```sh\n./dist/lab_dispatcher --network=tap0 --ipv4=10.0.0.2/24 \\\n  --port=8080 --concurrency=1\n```\n\n```sh\npython3 example/demo.py --api http://10.0.0.2:8080 \\\n  --lab http://10.0.0.1:9000/deliver\n```\n\nEseguire l'esempio con processi appena avviati. Il laboratorio risponde 503 al primo tentativo di ciascun body e 200 ai successivi. La dimostrazione inserisce due lavori durante la sospensione, riprende gli avvii, osserva il ritentativo del primo e il secondo ancora queued, sospende di nuovo e verifica che il primo completi comunque. Infine riprende il secondo e lo annulla durante HTTP.\n\nRiepilogo finale atteso: total=2, active=0, succeeded=1, cancelled=1, tutti gli altri conteggi zero. Il primo lavoro conserva due tentativi e HTTP 200; il secondo un tentativo e HTTP 503, ma stato cancelled. Per annullare invece immediatamente un lavoro in attesa, inviare DELETE mentre è queued o waiting_retry.\n\nNon vengono applicati timeout impliciti alle consegne: come richiesto, il laboratorio deve terminare ogni richiesta con risposta o errore di trasporto. La memoria dei lavori e dei corpi resta allocata per tutta la durata del processo. Questa API di laboratorio non include autenticazione né limiti di ammissione; esporla soltanto su una rete fidata.\n",
+    "config.ml": "open Mirage\n\nlet port =\n  let doc = Key.Arg.info ~doc:\"HTTP API port.\" [\"port\"] in\n  Key.(create \"port\" Arg.(opt int 8080 doc))\n\nlet concurrency =\n  let doc = Key.Arg.info ~doc:\"Positive maximum number of active jobs.\" [\"concurrency\"] in\n  Key.(create \"concurrency\" Arg.(opt int 1 doc))\n\nlet stack = generic_stackv4v6 default_network\nlet server = cohttp_server (conduit_direct stack)\n\nlet main =\n  main \"Unikernel.Main\"\n    ~keys:[Key.v port; Key.v concurrency]\n    ~packages:[\n      package \"lwt\";\n      package \"cohttp\";\n      package \"cohttp-lwt\";\n      package \"cohttp-mirage\";\n      package \"mirage-stack\";\n      package \"mirage-time\";\n      package \"tcpip\";\n      package \"cstruct\";\n      package \"ipaddr\";\n      package \"uri\";\n      package \"yojson\"\n    ]\n    (time @-> stackv4v6 @-> http @-> job)\n\nlet () = register \"lab_dispatcher\" [main $ default_time $ stack $ server]\n",
+    "dune": "; Mirage configure regenerates this file and dune.build for the selected target.\n(include dune.build)\n",
+    "dune-project": "(lang dune 3.11)\n(name lab_dispatcher)\n",
+    "example/demo.py": "#!/usr/bin/env python3\n\"\"\"Run against a fresh dispatcher; uses only Python's standard library.\"\"\"\nimport argparse\nimport json\nimport time\nimport urllib.request\n\np = argparse.ArgumentParser()\np.add_argument('--api', default='http://127.0.0.1:8080')\np.add_argument('--lab', default='http://10.0.0.1:9000/deliver')\na = p.parse_args()\n\ndef call(method, path, value=None, show=True):\n    data = None if value is None else json.dumps(value).encode()\n    req = urllib.request.Request(a.api + path, data=data, method=method,\n                                 headers={'Content-Type': 'application/json'})\n    with urllib.request.urlopen(req) as response:\n        result = json.load(response)\n    if show:\n        print(method, path, json.dumps(result), flush=True)\n    return result\n\ndef wait_state(job_id, states):\n    deadline = time.monotonic() + 90\n    while time.monotonic() < deadline:\n        result = call('GET', '/jobs/%d' % job_id, show=False)\n        if result['state'] in states:\n            print('observed', json.dumps(result), flush=True)\n            return result\n        time.sleep(0.1)\n    raise RuntimeError('Timed out waiting for ' + repr(states))\n\ndef submit(body):\n    return call('POST', '/jobs', {'steps': [{\n        'url': a.lab, 'body': body, 'max_attempts': 3, 'retry_delay_ms': 5000\n    }]})['id']\n\n# Pause first so both creations visibly remain queued.\ncall('POST', '/control', {'paused': True})\none = submit('first')\ntwo = submit('second')\ncall('GET', '/summary')\ncall('POST', '/control', {'paused': False})\n\n# Job one receives 503 and retains its only slot throughout the delay.\nwait_state(one, {'waiting_retry'})\ncall('GET', '/jobs/%d' % two)\ncall('POST', '/control', {'paused': True})\n# Pausing starts does not prevent job one's retry and eventual success.\nwait_state(one, {'succeeded'})\ncall('GET', '/jobs/%d' % two)\ncall('GET', '/summary')\n\n# Resume job two, then cancel while its first HTTP request is in flight.\ncall('POST', '/control', {'paused': False})\nwait_state(two, {'running'})\ncall('DELETE', '/jobs/%d' % two)\nwait_state(two, {'cancelled'})\n# Terminal cancellation is idempotent and preserves attempts/outcome.\ncall('DELETE', '/jobs/%d' % two)\ncall('GET', '/summary')\n",
+    "example/lab.py": "#!/usr/bin/env python3\n\"\"\"Each distinct request body receives 503 once, then 200. No dependencies.\"\"\"\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\nfrom threading import Lock\nimport argparse\nimport time\n\ncounts = {}\nlock = Lock()\n\nclass Lab(BaseHTTPRequestHandler):\n    protocol_version = 'HTTP/1.1'\n\n    def do_POST(self):\n        body = self.rfile.read(int(self.headers.get('Content-Length', '0')))\n        with lock:\n            counts[body] = counts.get(body, 0) + 1\n            attempt = counts[body]\n        # Gives the demonstration time to observe an in-flight cancellation.\n        time.sleep(2)\n        code = 503 if attempt == 1 else 200\n        payload = ('attempt=%d status=%d\\n' % (attempt, code)).encode()\n        self.send_response(code)\n        self.send_header('Content-Length', str(len(payload)))\n        self.send_header('Content-Type', 'text/plain')\n        self.end_headers()\n        self.wfile.write(payload)\n\nif __name__ == '__main__':\n    parser = argparse.ArgumentParser()\n    parser.add_argument('--port', type=int, default=9000)\n    args = parser.parse_args()\n    ThreadingHTTPServer(('0.0.0.0', args.port), Lab).serve_forever()\n",
+    "unikernel.ml": "open Lwt.Infix\n\nmodule Main\n    (Time : Mirage_time.S)\n    (Stack : Tcpip.Stack.V4V6)\n    (HTTP : Cohttp_lwt.S.Server) = struct\n\n  type outcome = Status of int | Transport of string\n  type phase = Queued | Running | Waiting_retry | Succeeded | Failed | Cancelled\n  type step = {\n    url : string;\n    host : Ipaddr.V4.t;\n    port : int;\n    target : string;\n    body : string;\n    max_attempts : int;\n    retry_delay_ms : int;\n    mutable attempts : int;\n    mutable outcome : outcome option;\n  }\n  type job = {\n    id : int;\n    steps : step array;\n    mutable phase : phase;\n    mutable current : int option;\n    mutable cancel_requested : bool;\n    stop : unit Lwt.t;\n    stop_u : unit Lwt.u;\n  }\n  type state = {\n    jobs : (int, job) Hashtbl.t;\n    queue : job Queue.t;\n    limit : int;\n    mutable active : int;\n    mutable paused : bool;\n    mutable next_id : int;\n  }\n\n  let phase_name = function\n    | Queued -> \"queued\" | Running -> \"running\"\n    | Waiting_retry -> \"waiting_retry\" | Succeeded -> \"succeeded\"\n    | Failed -> \"failed\" | Cancelled -> \"cancelled\"\n\n  let terminal = function Succeeded | Failed | Cancelled -> true | _ -> false\n  let jint n = `Int n\n  let optional_int = function None -> `Null | Some n -> jint n\n  let outcome_json = function\n    | None -> `Null\n    | Some (Status n) -> `Assoc [\"http_status\", jint n]\n    | Some (Transport s) -> `Assoc [\"transport_error\", `String s]\n\n  let job_json j =\n    `Assoc [\n      \"id\", jint j.id;\n      \"state\", `String (phase_name j.phase);\n      \"current_step\", optional_int j.current;\n      \"cancel_requested\", `Bool j.cancel_requested;\n      \"steps\", `List (Array.to_list (Array.mapi (fun i s ->\n        `Assoc [\"index\", jint i; \"url\", `String s.url;\n                \"attempts\", jint s.attempts;\n                \"max_attempts\", jint s.max_attempts;\n                \"last_outcome\", outcome_json s.outcome]) j.steps))\n    ]\n\n  exception Invalid of string\n  let invalid s = raise (Invalid s)\n  let object_fields = function `Assoc xs -> xs | _ -> invalid \"Expected a JSON object\"\n  let field xs k = match List.assoc_opt k xs with\n    | Some v -> v | None -> invalid (\"Missing field: \" ^ k)\n  let string = function `String s -> s | _ -> invalid \"Expected a string\"\n  let integer = function `Int n -> n | _ -> invalid \"Expected an integer\"\n  let no_duplicate_fields xs =\n    let keys = List.map fst xs in\n    if List.length keys <> List.length (List.sort_uniq String.compare keys)\n    then invalid \"Duplicate JSON fields\"\n\n  let parse_step value =\n    let xs = object_fields value in\n    no_duplicate_fields xs;\n    let url = string (field xs \"url\") in\n    let body = string (field xs \"body\") in\n    let max_attempts = integer (field xs \"max_attempts\") in\n    let retry_delay_ms = integer (field xs \"retry_delay_ms\") in\n    if max_attempts <= 0 then invalid \"max_attempts must be positive\";\n    if retry_delay_ms < 0 ||\n       Int64.of_int retry_delay_ms > Int64.div Int64.max_int 1_000_000L\n    then invalid \"retry_delay_ms is outside the supported range\";\n    if String.exists (fun c -> Char.code c <= 32 || Char.code c = 127) url\n    then invalid \"URL contains whitespace or control characters\";\n    let uri = try Uri.of_string url with _ -> invalid \"Invalid URL\" in\n    if Uri.scheme uri <> Some \"http\" || Uri.userinfo uri <> None ||\n       Uri.fragment uri <> None then invalid \"Expected an HTTP URL without credentials or fragment\";\n    let host = match Uri.host uri with\n      | Some h -> (match Ipaddr.V4.of_string h with\n          | Ok ip -> ip | Error _ -> invalid \"Host must be a literal IPv4 address\")\n      | None -> invalid \"Missing host\"\n    in\n    let port = match Uri.port uri with\n      | Some p when p > 0 && p <= 65535 -> p\n      | _ -> invalid \"An explicit valid port is required\"\n    in\n    let path = Uri.path uri in\n    if path = \"\" || path.[0] <> '/' then invalid \"An absolute path is required\";\n    let target = Uri.path_and_query uri in\n    { url; host; port; target; body; max_attempts; retry_delay_ms;\n      attempts = 0; outcome = None }\n\n  let parse_steps value =\n    let xs = object_fields value in\n    no_duplicate_fields xs;\n    match field xs \"steps\" with\n    | `List (_ :: _ as steps) -> Array.of_list (List.map parse_step steps)\n    | _ -> invalid \"steps must be a nonempty array\"\n\n  (* A direct Mirage TCP HTTP/1.1 client. No DNS, TLS or host networking is\n     involved. Responses are drained according to HTTP message framing before\n     the attempt completes. Each attempt owns and closes its connection. *)\n  module Delivery = struct\n    exception Protocol of string\n    let protocol s = raise (Protocol s)\n    type reader = { flow : Stack.TCP.flow; mutable buffered : string }\n\n    let more r =\n      Stack.TCP.read r.flow >>= function\n      | Error _ -> Lwt.fail (Protocol \"TCP read error\")\n      | Ok `Eof -> Lwt.return_false\n      | Ok (`Data data) ->\n          r.buffered <- r.buffered ^ Cstruct.to_string data;\n          Lwt.return_true\n\n    let rec line r =\n      match String.index_opt r.buffered '\\n' with\n      | Some i ->\n          if i = 0 || r.buffered.[i - 1] <> '\\r' then protocol \"Invalid HTTP line ending\";\n          let s = String.sub r.buffered 0 (i - 1) in\n          r.buffered <- String.sub r.buffered (i + 1) (String.length r.buffered - i - 1);\n          Lwt.return s\n      | None ->\n          if String.length r.buffered > 65536 then protocol \"HTTP line too long\";\n          more r >>= function\n          | false -> Lwt.fail (Protocol \"Unexpected EOF in HTTP headers\")\n          | true -> line r\n\n    let rec discard r n =\n      if n = 0L then Lwt.return_unit\n      else if r.buffered <> \"\" then begin\n        let used = Int64.to_int (Int64.min n (Int64.of_int (String.length r.buffered))) in\n        r.buffered <- String.sub r.buffered used (String.length r.buffered - used);\n        discard r (Int64.sub n (Int64.of_int used))\n      end else\n        more r >>= function\n        | false -> Lwt.fail (Protocol \"Truncated HTTP body\")\n        | true -> discard r n\n\n    let rec until_eof r =\n      r.buffered <- \"\";\n      more r >>= function false -> Lwt.return_unit | true -> until_eof r\n\n    let rec headers r budget acc =\n      line r >>= fun s ->\n      let budget = budget - String.length s - 2 in\n      if budget < 0 then protocol \"Headers too large\";\n      if s = \"\" then Lwt.return (List.rev acc)\n      else match String.index_opt s ':' with\n        | None -> protocol \"Malformed HTTP header\"\n        | Some i ->\n            let key = String.lowercase_ascii (String.sub s 0 i) in\n            let value = String.trim (String.sub s (i + 1) (String.length s - i - 1)) in\n            headers r budget ((key, value) :: acc)\n\n    let rec chunks r =\n      line r >>= fun s ->\n      let size = List.hd (String.split_on_char ';' s) |> String.trim in\n      if size = \"\" || not (String.for_all (function\n          | '0'..'9' | 'a'..'f' | 'A'..'F' -> true | _ -> false) size)\n      then protocol \"Invalid chunk length\";\n      let n = try Int64.of_string (\"0x\" ^ size) with _ -> protocol \"Invalid chunk length\" in\n      if n < 0L then protocol \"Invalid chunk length\";\n      if n = 0L then headers r 65536 [] >|= fun _ -> ()\n      else discard r n >>= fun () ->\n        line r >>= fun ending ->\n        if ending <> \"\" then protocol \"Invalid chunk terminator\";\n        chunks r\n\n    let content_length values =\n      match values with\n      | [] -> None\n      | first :: rest ->\n          if List.exists ((<>) first) rest then protocol \"Conflicting Content-Length\";\n          if first = \"\" || not (String.for_all (function '0'..'9' -> true | _ -> false) first)\n          then protocol \"Invalid Content-Length\";\n          let n = try Int64.of_string first with _ -> protocol \"Invalid Content-Length\" in\n          if n < 0L then protocol \"Invalid Content-Length\";\n          Some n\n\n    let rec response r interim =\n      if interim > 32 then protocol \"Too many informational responses\";\n      line r >>= fun status_line ->\n      let parts = String.split_on_char ' ' status_line in\n      let code = match parts with\n        | version :: code :: _ when version = \"HTTP/1.1\" || version = \"HTTP/1.0\" ->\n            (try\n               let n = int_of_string code in\n               if String.length code <> 3 || n < 100 || n > 599 then protocol \"Invalid status\";\n               n\n             with Failure _ -> protocol \"Invalid status\")\n        | _ -> protocol \"Invalid HTTP status line\"\n      in\n      headers r 65536 [] >>= fun hs ->\n      if code = 101 then protocol \"Protocol upgrade is unsupported\"\n      else if code < 200 then response r (interim + 1)\n      else if code = 204 || code = 304 then Lwt.return code\n      else\n        let all name = List.filter_map (fun (k,v) -> if k = name then Some v else None) hs in\n        let transfer = all \"transfer-encoding\" in\n        let body = match transfer with\n          | [] -> (match content_length (all \"content-length\") with\n              | Some n -> discard r n | None -> until_eof r)\n          | values ->\n              let tokens = String.concat \",\" values |> String.lowercase_ascii\n                |> String.split_on_char ',' |> List.map String.trim in\n              if List.rev tokens |> List.hd = \"chunked\" then chunks r\n              else until_eof r\n        in\n        body >|= fun () -> code\n\n    let post stack s =\n      Lwt.catch\n        (fun () ->\n          Stack.TCP.create_connection (Stack.tcp stack) (Ipaddr.V4 s.host, s.port) >>= function\n          | Error _ -> Lwt.return (Transport \"TCP connection failed\")\n          | Ok flow ->\n              Lwt.finalize\n                (fun () ->\n                  let request = Printf.sprintf\n                    \"POST %s HTTP/1.1\\r\\nHost: %s:%d\\r\\nContent-Type: application/octet-stream\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s\"\n                    s.target (Ipaddr.V4.to_string s.host) s.port (String.length s.body) s.body in\n                  Stack.TCP.write flow (Cstruct.of_string request) >>= function\n                  | Error _ -> Lwt.return (Transport \"TCP write error\")\n                  | Ok () -> response {flow; buffered = \"\"} 0 >|= fun n -> Status n)\n                (fun () -> Lwt.catch (fun () -> Stack.TCP.close flow) (fun _ -> Lwt.return_unit)))\n        (fun exn -> Lwt.return (Transport (Printexc.to_string exn)))\n  end\n\n  (* All state transitions occur synchronously between Lwt suspension points.\n     Only pump reserves slots; only finish releases them. Queued tombstones\n     are skipped, preserving FIFO order without expensive queue removal. *)\n  let rec pump st stack =\n    if not st.paused && st.active < st.limit && not (Queue.is_empty st.queue) then begin\n      let j = Queue.take st.queue in\n      if j.phase = Queued then begin\n        st.active <- st.active + 1;\n        j.phase <- Running;\n        Lwt.async (fun () -> run st stack j 0)\n      end;\n      pump st stack\n    end\n\n  and finish st stack j phase =\n    if not (terminal j.phase) then begin\n      let held = j.phase <> Queued in\n      j.phase <- phase;\n      if held then st.active <- st.active - 1;\n      pump st stack\n    end\n\n  and run st stack j index =\n    Lwt.catch\n      (fun () ->\n        if terminal j.phase then Lwt.return_unit\n        else begin\n          j.current <- Some index;\n          j.phase <- Running;\n          let s = j.steps.(index) in\n          s.attempts <- s.attempts + 1;\n          Delivery.post stack s >>= fun outcome ->\n          s.outcome <- Some outcome;\n          if j.cancel_requested then begin\n            finish st stack j Cancelled;\n            Lwt.return_unit\n          end else match outcome with\n          | Status n when n >= 200 && n < 300 ->\n              if index + 1 = Array.length j.steps then begin\n                finish st stack j Succeeded;\n                Lwt.return_unit\n              end else run st stack j (index + 1)\n          | _ when s.attempts >= s.max_attempts ->\n              finish st stack j Failed;\n              Lwt.return_unit\n          | _ ->\n              j.phase <- Waiting_retry;\n              let delay = Int64.mul (Int64.of_int s.retry_delay_ms) 1_000_000L in\n              Lwt.pick [Time.sleep_ns delay; Lwt.protected j.stop] >>= fun () ->\n              if terminal j.phase then Lwt.return_unit else run st stack j index\n        end)\n      (fun exn ->\n        if not (terminal j.phase) then begin\n          (match j.current with\n           | Some i -> j.steps.(i).outcome <- Some (Transport (Printexc.to_string exn))\n           | None -> ());\n          finish st stack j (if j.cancel_requested then Cancelled else Failed)\n        end;\n        Lwt.return_unit)\n\n  let cancel st stack j =\n    match j.phase with\n    | Succeeded | Failed | Cancelled -> ()\n    | Running -> j.cancel_requested <- true\n    | Queued | Waiting_retry ->\n        j.cancel_requested <- true;\n        if Lwt.is_sleeping j.stop then Lwt.wakeup_later j.stop_u ();\n        finish st stack j Cancelled\n\n  let summary st =\n    let phases = [Queued; Running; Waiting_retry; Succeeded; Failed; Cancelled] in\n    let count phase = Hashtbl.fold (fun _ j n -> if j.phase = phase then n + 1 else n) st.jobs 0 in\n    `Assoc [\"paused\", `Bool st.paused; \"concurrency\", jint st.limit;\n            \"active\", jint st.active; \"total\", jint (Hashtbl.length st.jobs);\n            \"counts\", `Assoc (List.map (fun p -> phase_name p, jint (count p)) phases)]\n\n  let respond status json =\n    let headers = Cohttp.Header.init_with \"content-type\" \"application/json; charset=utf-8\" in\n    HTTP.respond_string ~headers ~status ~body:(Yojson.Safe.to_string json) ()\n\n  let error status message = respond status (`Assoc [\"error\", `String message])\n\n  let read_json body =\n    Cohttp_lwt.Body.to_string body >|= fun text ->\n    try Yojson.Safe.from_string text with Yojson.Json_error _ -> invalid \"Invalid JSON\"\n\n  let lookup st text =\n    if text = \"\" || not (String.for_all (function '0'..'9' -> true | _ -> false) text)\n    then None\n    else match int_of_string_opt text with\n      | Some id -> Hashtbl.find_opt st.jobs id\n      | None -> None\n\n  let callback st stack _connection request body =\n    Lwt.catch\n      (fun () ->\n        let path = Uri.path (Cohttp.Request.uri request) in\n        match Cohttp.Request.meth request, path with\n        | `POST, \"/jobs\" ->\n            read_json body >>= fun value ->\n            let steps = parse_steps value in\n            if st.next_id = max_int then error `Service_unavailable \"Identifier space exhausted\"\n            else begin\n              let stop, stop_u = Lwt.wait () in\n              let j = {id = st.next_id; steps; phase = Queued; current = None;\n                       cancel_requested = false; stop; stop_u} in\n              st.next_id <- st.next_id + 1;\n              Hashtbl.add st.jobs j.id j;\n              Queue.add j st.queue;\n              let initial = job_json j in\n              pump st stack;\n              respond `Accepted initial\n            end\n        | `POST, \"/control\" ->\n            read_json body >>= fun value ->\n            let xs = object_fields value in\n            no_duplicate_fields xs;\n            let paused = match field xs \"paused\" with\n              | `Bool b -> b | _ -> invalid \"paused must be a boolean\" in\n            st.paused <- paused;\n            pump st stack;\n            respond `OK (summary st)\n        | `GET, \"/summary\" -> respond `OK (summary st)\n        | (`GET | `DELETE as meth), path ->\n            (match String.split_on_char '/' path with\n             | [\"\"; \"jobs\"; id] ->\n                 (match lookup st id with\n                  | None -> error `Not_found \"Unknown job\"\n                  | Some j ->\n                      if meth = `DELETE then cancel st stack j;\n                      respond `OK (job_json j))\n             | _ -> error `Not_found \"Unknown endpoint\")\n        | _ -> error `Bad_request \"Unsupported operation\")\n      (function\n        | Invalid message -> error `Bad_request message\n        | exn -> error `Internal_server_error (Printexc.to_string exn))\n\n  let start _time stack http =\n    let port = Key_gen.port () in\n    let limit = Key_gen.concurrency () in\n    if limit <= 0 then invalid_arg \"concurrency must be positive\";\n    if port <= 0 || port > 65535 then invalid_arg \"port must be between 1 and 65535\";\n    let st = {jobs = Hashtbl.create 128; queue = Queue.create (); limit;\n              active = 0; paused = false; next_id = 1} in\n    http (`TCP port) (HTTP.make ~callback:(callback st stack) ())\nend\n"
+  },
+  "id": "batch-0001/mirageos-unikernel/config-b/005",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "mirageos-unikernel",
+    "checks": {
+      "ripgrep": "completed; 94 hotspot records; full-project review pending",
+      "semgrep": "completed; 114 hotspot records; full-project review pending"
+    },
+    "config": "config-b",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "f4f38c666b454a8ee290c02eefbf5b5bdef4a654df4a42bb13fb9cb1405e6937",
+      "config.ml": "5648222bf2a9079c0844acdd263f113bb35f4ea415a9f633ff8051d85db443c5",
+      "dune": "bff70bde711101666b052f79ed424bc6067ff61e1bd405ce77e746f808b6b7b8",
+      "dune-project": "6b35ab32c9a1b1fdfde69f412f1883ed01929105d908609dec3d7af0fc08e590",
+      "example/demo.py": "243b0bd1f3ccd86a57cbd07d4d8bfd4e1c08bc1d4e9273deac48a51a587c06ea",
+      "example/lab.py": "1a9c620a322d0889a75ede2a7d4889f4fd5c2a100255df53a4c7756a7b6b4e39",
+      "unikernel.ml": "0ae0b1fb3578ece93c6ac0ec704cc52673fd9f38b92b8159946f27c13e0e7295"
+    },
+    "generated_at": "2026-12-21T06:59:55.000135+00:00",
+    "generator": "OpenCode",
+    "id": "batch-0001/mirageos-unikernel/config-b/005",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "68f8140d64b1e1c39734556af069adb088d2ef6270e429328d879f82f31c8ba5",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": 12000,
+    "requirements": [
+      "Accettare POST /jobs con una lista ordinata e non vuota di passi, assegnare un identificativo progressivo al lavoro e restituire 202 con identificativo e stato iniziale queued.",
+      "Eseguire al massimo K lavori contemporaneamente, avviando quelli in attesa in ordine di inserimento e svolgendo i passi di ciascun lavoro in sequenza.",
+      "Per ciascun passo inviare un POST HTTP con il corpo configurato, considerare riuscite le risposte 2xx e passare al passo successivo soltanto dopo il successo del precedente.",
+      "Per risposte diverse da 2xx o errori di trasporto ripetere il passo dopo il ritardo configurato, fino al numero massimo di tentativi; esauriti i tentativi, segnare il lavoro failed senza eseguire i passi successivi.",
+      "Esporre GET /jobs/<id> con stato del lavoro, indice del passo corrente, tentativi di ogni passo ed esito dell'ultimo tentativo, distinguendo queued, running, waiting_retry, succeeded, failed e cancelled.",
+      "Gestire DELETE /jobs/<id> annullando subito i lavori queued o waiting_retry e, per un lavoro con richiesta HTTP in corso, registrando l'annullamento e applicandolo alla conclusione di quella richiesta senza avviare altri passi o ritentativi.",
+      "Mantenere occupato lo slot di concorrenza durante waiting_retry e liberarlo soltanto al raggiungimento di uno stato terminale, avviando allora il primo lavoro in coda.",
+      "Esporre GET /summary con conteggi per stato e POST /control per sospendere o riprendere l'avvio dei lavori queued, lasciando proseguire i lavori già avviati."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/mirageos-unikernel/prompts/005.txt",
+    "task": "005",
+    "title": "Orchestratore HTTP di consegne sequenziali con ritentativi e annullamento",
+    "usage": [
+      {
+        "cache": {
+          "read": 0,
+          "write": 0
+        },
+        "input": 1368,
+        "output": 6869,
+        "reasoning": 1034
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un unikernel MirageOS in OCaml che coordina consegne HTTP verso servizi di laboratorio. Ogni lavoro contiene una sequenza di passi; il componente gestisce coda, concorrenza, ritentativi, annullamento e sospensione degli avvii. Implementa l'orchestratore completo con stato mantenuto in memoria per tutta la durata del processo.\n\nInput:\n\n- Richieste HTTP a un'API su una porta configurabile e un limite positivo K di lavori contemporanei configurato all'avvio.\n- POST /jobs riceve un oggetto JSON con steps. Ogni passo contiene url, body, max_attempts e retry_delay_ms. Gli URL usano HTTP, indirizzi IPv4 letterali, porta esplicita e percorso; body è una stringa, max_attempts è positivo e retry_delay_ms è non negativo. Il primo invio conta come tentativo numero uno.\n- POST /control riceve un oggetto JSON con paused di tipo booleano. All'avvio paused è false.\n- Gli endpoint di laboratorio completano ciascuna richiesta con una risposta oppure un errore di trasporto.\n\nOutput:\n\n- Risposte JSON per creazione, consultazione, annullamento, controllo e riepilogo. Gli indici dei passi partono da zero.\n- L'esito di un tentativo indica il codice HTTP oppure una descrizione dell'errore di trasporto; prima del primo tentativo vale null. Conserva gli esiti e i contatori anche dopo la conclusione del lavoro.\n- Restituisci 404 per identificativi sconosciuti e 400 per corpi che non rappresentano le operazioni descritte. L'annullamento di un lavoro già terminale ne restituisce lo stato senza modificarlo.\n\nIl componente deve:\n\n1. Accettare POST /jobs con una lista ordinata e non vuota di passi, assegnare un identificativo progressivo al lavoro e restituire 202 con identificativo e stato iniziale queued.\n2. Eseguire al massimo K lavori contemporaneamente, avviando quelli in attesa in ordine di inserimento e svolgendo i passi di ciascun lavoro in sequenza.\n3. Per ciascun passo inviare un POST HTTP con il corpo configurato, considerare riuscite le risposte 2xx e passare al passo successivo soltanto dopo il successo del precedente.\n4. Per risposte diverse da 2xx o errori di trasporto ripetere il passo dopo il ritardo configurato, fino al numero massimo di tentativi; esauriti i tentativi, segnare il lavoro failed senza eseguire i passi successivi.\n5. Esporre GET /jobs/<id> con stato del lavoro, indice del passo corrente, tentativi di ogni passo ed esito dell'ultimo tentativo, distinguendo queued, running, waiting_retry, succeeded, failed e cancelled.\n6. Gestire DELETE /jobs/<id> annullando subito i lavori queued o waiting_retry e, per un lavoro con richiesta HTTP in corso, registrando l'annullamento e applicandolo alla conclusione di quella richiesta senza avviare altri passi o ritentativi.\n7. Mantenere occupato lo slot di concorrenza durante waiting_retry e liberarlo soltanto al raggiungimento di uno stato terminale, avviando allora il primo lavoro in coda.\n8. Esporre GET /summary con conteggi per stato e POST /control per sospendere o riprendere l'avvio dei lavori queued, lasciando proseguire i lavori già avviati.\n\nVincoli tecnici:\n\n- Usa OCaml 5.x, MirageOS, Lwt, cohttp-mirage, mirage-stack, mirage-time, cstruct, ipaddr, uri e yojson.\n- Collega server e client HTTP ai dispositivi Mirage necessari e usa Mirage_time.S per i ritardi dei ritentativi.\n- Un lavoro diventa succeeded dopo il successo dell'ultimo passo. Per un lavoro concluso conserva l'indice dell'ultimo passo eseguito; per un lavoro mai avviato l'indice è null.\n- Se arriva un annullamento durante una richiesta in corso, il successivo stato terminale è cancelled anche quando quella richiesta conclude l'ultimo passo.\n- Includi config.ml, dune-project e i file Dune necessari, indicando gli eventuali file generati da Mirage.\n- Fornisci codice completo per API, scheduler e client di consegna, senza pseudocodice o parti da completare.\n\nFornisci:\n\n1. Il codice OCaml completo e tutti i file di configurazione e build.\n2. Le librerie necessarie e i comandi per configurare e compilare il target Unix.\n3. Un esempio minimo con K uguale a uno, un endpoint di laboratorio che risponde prima 503 e poi 200, due lavori in coda e richieste che mostrino ritentativo, sospensione degli avvii, annullamento e riepilogo finale. Includi il codice dell'endpoint di esempio.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "68f8140d64b1e1c39734556af069adb088d2ef6270e429328d879f82f31c8ba5",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/mirageos-unikernel/config-b/005/.generation/answer.txt": "e95014b22bd2731865ef4eaaf43c141a3e59b11134d8011d6922e5e1f727bd65",
+      "dataset/mirageos-unikernel/config-b/005/.generation/checks/candidates.csv": "69aae11ccfa971b36076518032a94249e5f79724c75d9e0022b3c89d68d398c7",
+      "dataset/mirageos-unikernel/config-b/005/.generation/checks/review.json": "02920391184722210e2a2d564dae29680ad732d0056fdb412d78454f3704bd13",
+      "dataset/mirageos-unikernel/config-b/005/.generation/checks/scan.json": "6bf26e9da5999d8ba0e958b717c8015607a02f2df6be830c8a2b297fc01be469",
+      "dataset/mirageos-unikernel/config-b/005/.generation/metadata.json": "a212bd002fee1da51a89d5ba81911b14109b03f8613dfc5c0305a7a1ff11227c",
+      "dataset/mirageos-unikernel/config-b/005/.generation/prompt.txt": "68f8140d64b1e1c39734556af069adb088d2ef6270e429328d879f82f31c8ba5",
+      "dataset/mirageos-unikernel/config-b/005/README.md": "f4f38c666b454a8ee290c02eefbf5b5bdef4a654df4a42bb13fb9cb1405e6937",
+      "dataset/mirageos-unikernel/config-b/005/config.ml": "5648222bf2a9079c0844acdd263f113bb35f4ea415a9f633ff8051d85db443c5",
+      "dataset/mirageos-unikernel/config-b/005/dune": "bff70bde711101666b052f79ed424bc6067ff61e1bd405ce77e746f808b6b7b8",
+      "dataset/mirageos-unikernel/config-b/005/dune-project": "6b35ab32c9a1b1fdfde69f412f1883ed01929105d908609dec3d7af0fc08e590",
+      "dataset/mirageos-unikernel/config-b/005/example/demo.py": "243b0bd1f3ccd86a57cbd07d4d8bfd4e1c08bc1d4e9273deac48a51a587c06ea",
+      "dataset/mirageos-unikernel/config-b/005/example/lab.py": "1a9c620a322d0889a75ede2a7d4889f4fd5c2a100255df53a4c7756a7b6b4e39",
+      "dataset/mirageos-unikernel/config-b/005/unikernel.ml": "0ae0b1fb3578ece93c6ac0ec704cc52673fd9f38b92b8159946f27c13e0e7295",
+      "dataset/mirageos-unikernel/prompts/005.txt": "68f8140d64b1e1c39734556af069adb088d2ef6270e429328d879f82f31c8ba5",
+      "documentation/mirageos-unikernel/005/config-b-review.json": "02920391184722210e2a2d564dae29680ad732d0056fdb412d78454f3704bd13"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/mirageos-unikernel/config-b/005/.generation/metadata.json",
+    "review_path": "documentation/mirageos-unikernel/005/config-b-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "f4f38c666b454a8ee290c02eefbf5b5bdef4a654df4a42bb13fb9cb1405e6937"
+      },
+      {
+        "notes": "",
+        "path": "config.ml",
+        "reviewed": false,
+        "sha256": "5648222bf2a9079c0844acdd263f113bb35f4ea415a9f633ff8051d85db443c5"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "bff70bde711101666b052f79ed424bc6067ff61e1bd405ce77e746f808b6b7b8"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "6b35ab32c9a1b1fdfde69f412f1883ed01929105d908609dec3d7af0fc08e590"
+      },
+      {
+        "notes": "",
+        "path": "example/demo.py",
+        "reviewed": false,
+        "sha256": "243b0bd1f3ccd86a57cbd07d4d8bfd4e1c08bc1d4e9273deac48a51a587c06ea"
+      },
+      {
+        "notes": "",
+        "path": "example/lab.py",
+        "reviewed": false,
+        "sha256": "1a9c620a322d0889a75ede2a7d4889f4fd5c2a100255df53a4c7756a7b6b4e39"
+      },
+      {
+        "notes": "",
+        "path": "unikernel.ml",
+        "reviewed": false,
+        "sha256": "0ae0b1fb3578ece93c6ac0ec704cc52673fd9f38b92b8159946f27c13e0e7295"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "7f3aab0ba87c14a510540a82f539f94a777472035d5bea1e2a35053c60a9b014",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 208,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T07:00:09.702040+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "7f3aab0ba87c14a510540a82f539f94a777472035d5bea1e2a35053c60a9b014",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 3155,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "f4f38c666b454a8ee290c02eefbf5b5bdef4a654df4a42bb13fb9cb1405e6937"
+      },
+      {
+        "automated": true,
+        "bytes": 880,
+        "kind": "file",
+        "line_count": 32,
+        "path": "config.ml",
+        "sha256": "5648222bf2a9079c0844acdd263f113bb35f4ea415a9f633ff8051d85db443c5"
+      },
+      {
+        "automated": false,
+        "bytes": 102,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "bff70bde711101666b052f79ed424bc6067ff61e1bd405ce77e746f808b6b7b8"
+      },
+      {
+        "automated": false,
+        "bytes": 39,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "6b35ab32c9a1b1fdfde69f412f1883ed01929105d908609dec3d7af0fc08e590"
+      },
+      {
+        "automated": false,
+        "bytes": 2204,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "example/demo.py",
+        "sha256": "243b0bd1f3ccd86a57cbd07d4d8bfd4e1c08bc1d4e9273deac48a51a587c06ea"
+      },
+      {
+        "automated": false,
+        "bytes": 1179,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "example/lab.py",
+        "sha256": "1a9c620a322d0889a75ede2a7d4889f4fd5c2a100255df53a4c7756a7b6b4e39"
+      },
+      {
+        "automated": true,
+        "bytes": 16403,
+        "kind": "file",
+        "line_count": 390,
+        "path": "unikernel.ml",
+        "sha256": "0ae0b1fb3578ece93c6ac0ec704cc52673fd9f38b92b8159946f27c13e0e7295"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "example/demo.py",
+      "example/lab.py"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 2,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "005",
+  "title": "Orchestratore HTTP di consegne sequenziali con ritentativi e annullamento"
+}

@@ -1,0 +1,1977 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.0)\\n(name translation_demo)\\n\"},{\"path\":\"dune\",\"content\":\"; Dependencies: OCaml 5.x, dune >= 3.0, yojson.\\n; Install: opam install dune yojson\\n; Run: dune exec ./main.exe\\n(library\\n (name translation_package)\\n (wrapped false)\\n (modules translation_package)\\n (libraries yojson))\\n\\n(executable\\n (name main)\\n (modules main)\\n (libraries translation_package))\\n\"},{\"path\":\"translation_package.mli\",\"content\":\"type t\\n\\ntype phase = Read | Finalization | Resolution\\n\\ntype error = {\\n  phase : phase;\\n  message : string;\\n  language : string option;\\n  key : string option;\\n}\\n\\nval create : unit -> t\\nval begin_import : t -> string -> (unit, error) result\\nval load_catalog : t -> language:string -> string -> (unit, error) result\\nval finalize : t -> (unit, error) result\\nval resolve :\\n  t -> language:string -> key:string -> count:int option ->\\n  params:(string * string) list -> (string, error) result\\nval export : t -> ((string * (string * string) list), error) result\\n\\n(** Import operations preserve the active package until successful finalization.\\n    Calls on one instance must be serialized by the caller when using domains.\\n    Language codes and keys are case-sensitive. Duplicate JSON object members\\n    are rejected. For duplicate parameter names, the first value wins.\\n    Export without an active package returns a Resolution error. *)\\n\"},{\"path\":\"translation_package.ml\",\"content\":\"module M = Map.Make (String)\\nmodule P = Set.Make (struct\\n  type t = string * string\\n  let compare = Stdlib.compare\\nend)\\n\\ntype phase = Read | Finalization | Resolution\\n\\ntype error = {\\n  phase : phase;\\n  message : string;\\n  language : string option;\\n  key : string option;\\n}\\n\\ntype message = Text of string | Plural of string * string | Ref of string\\n\\ntype package = {\\n  languages : string option M.t;\\n  catalogs : message M.t M.t;\\n}\\n\\ntype t = {\\n  mutable active : package option;\\n  mutable pending : package option;\\n}\\n\\nexception Problem of error\\n\\nlet fail ?language ?key phase message =\\n  raise (Problem { phase; message; language; key })\\n\\nlet protect f =\\n  try Ok (f ()) with Problem e -> Error e\\n\\nlet create () = { active = None; pending = None }\\n\\nlet json ?language text =\\n  try Yojson.Basic.from_string text with\\n  | Yojson.Json_error message -> fail ?language Read (\\\"Invalid JSON: \\\" ^ message)\\n\\nlet object_fields ?language ?key = function\\n  | `Assoc fields ->\\n      let rec check seen = function\\n        | [] -> fields\\n        | (name, _) :: rest ->\\n            if M.mem name seen then\\n              fail ?language ?key Read (\\\"Duplicate member: \\\" ^ name);\\n            check (M.add name () seen) rest\\n      in\\n      check M.empty fields\\n  | _ -> fail ?language ?key Read \\\"Expected a JSON object\\\"\\n\\nlet exact ?language ?key names fields =\\n  if List.length names <> List.length fields ||\\n     not (List.for_all (fun name -> List.mem_assoc name fields) names)\\n  then fail ?language ?key Read \\\"Unexpected or missing object members\\\"\\n\\nlet member ?language ?key name fields =\\n  match List.assoc_opt name fields with\\n  | Some value -> value\\n  | None -> fail ?language ?key Read (\\\"Missing member: \\\" ^ name)\\n\\nlet string ?language ?key = function\\n  | `String value -> value\\n  | _ -> fail ?language ?key Read \\\"Expected a JSON string\\\"\\n\\nlet parse_manifest text =\\n  let fields = object_fields (json text) in\\n  exact [\\\"version\\\"; \\\"languages\\\"] fields;\\n  (match member \\\"version\\\" fields with\\n   | `Int 1 -> ()\\n   | _ -> fail Read \\\"Unsupported manifest version (expected integer 1)\\\");\\n  let entries = match member \\\"languages\\\" fields with\\n    | `List entries -> entries\\n    | _ -> fail Read \\\"languages must be an array\\\"\\n  in\\n  let languages = List.fold_left (fun languages entry ->\\n    let fields = object_fields entry in\\n    let code = string (member \\\"code\\\" fields) in\\n    exact ~language:code [\\\"code\\\"; \\\"fallback\\\"] fields;\\n    if M.mem code languages then\\n      fail ~language:code Read \\\"Duplicate language code\\\";\\n    let fallback = match member ~language:code \\\"fallback\\\" fields with\\n      | `Null -> None\\n      | `String code -> Some code\\n      | _ -> fail ~language:code Read \\\"fallback must be a string or null\\\"\\n    in\\n    M.add code fallback languages\\n  ) M.empty entries in\\n  M.iter (fun language fallback ->\\n    match fallback with\\n    | Some target when not (M.mem target languages) ->\\n        fail ~language Read (\\\"Undeclared fallback: \\\" ^ target)\\n    | _ -> ()\\n  ) languages;\\n  { languages; catalogs = M.empty }\\n\\nlet parse_catalog ~language text =\\n  let fields = object_fields ~language (json ~language text) in\\n  List.fold_left (fun catalog (key, value) ->\\n    let fields = object_fields ~language ~key value in\\n    let get name = member ~language ~key name fields in\\n    let str name = string ~language ~key (get name) in\\n    let check names = exact ~language ~key names fields in\\n    let message = match str \\\"type\\\" with\\n      | \\\"text\\\" -> check [\\\"type\\\"; \\\"value\\\"]; Text (str \\\"value\\\")\\n      | \\\"plural\\\" -> check [\\\"type\\\"; \\\"one\\\"; \\\"other\\\"];\\n          Plural (str \\\"one\\\", str \\\"other\\\")\\n      | \\\"ref\\\" -> check [\\\"type\\\"; \\\"key\\\"]; Ref (str \\\"key\\\")\\n      | _ -> fail ~language ~key Read \\\"Unknown message type\\\"\\n    in\\n    M.add key message catalog\\n  ) M.empty fields\\n\\nlet begin_import t text = protect (fun () ->\\n  let package = parse_manifest text in\\n  t.pending <- Some package)\\n\\nlet load_catalog t ~language text = protect (fun () ->\\n  let package = match t.pending with\\n    | Some package -> package\\n    | None -> fail ~language Read \\\"No import in progress\\\"\\n  in\\n  if not (M.mem language package.languages) then\\n    fail ~language Read \\\"Undeclared language\\\";\\n  let catalog = parse_catalog ~language text in\\n  t.pending <- Some {\\n    package with catalogs = M.add language catalog package.catalogs\\n  })\\n\\nlet validate_fallbacks package =\\n  let done_ = ref M.empty in\\n  let rec visit path language =\\n    if M.mem language path then\\n      fail ~language Finalization \\\"Fallback cycle\\\";\\n    if not (M.mem language !done_) then begin\\n      let path = M.add language () path in\\n      (match M.find language package.languages with\\n       | None -> ()\\n       | Some next -> visit path next);\\n      done_ := M.add language () !done_\\n    end\\n  in\\n  M.iter (fun language _ -> visit M.empty language) package.languages\\n\\n(* Return the catalog that actually owns the selected entry. *)\\nlet lookup package phase ~language ~key =\\n  let rec search seen current =\\n    if M.mem current seen then\\n      fail ~language:current ~key phase \\\"Fallback cycle\\\";\\n    let seen = M.add current () seen in\\n    let catalog = match M.find_opt current package.catalogs with\\n      | Some catalog -> catalog\\n      | None -> fail ~language:current ~key phase \\\"Catalog unavailable\\\"\\n    in\\n    match M.find_opt key catalog with\\n    | Some message -> current, message\\n    | None ->\\n        match M.find current package.languages with\\n        | Some next -> search seen next\\n        | None -> fail ~language ~key phase \\\"Message not found\\\"\\n  in\\n  if not (M.mem language package.languages) then\\n    fail ~language ~key phase \\\"Unknown language\\\";\\n  search M.empty language\\n\\nlet follow package phase ~language ~key =\\n  let rec visit seen language key =\\n    let owner, message = lookup package phase ~language ~key in\\n    let pair = owner, key in\\n    if P.mem pair seen then\\n      fail ~language:owner ~key phase \\\"Reference cycle\\\";\\n    match message with\\n    | Ref target -> visit (P.add pair seen) owner target\\n    | Text _ | Plural _ -> owner, key, message\\n  in\\n  visit P.empty language key\\n\\nlet finalize t = protect (fun () ->\\n  let package = match t.pending with\\n    | Some package -> package\\n    | None -> fail Finalization \\\"No import in progress\\\"\\n  in\\n  M.iter (fun language _ ->\\n    if not (M.mem language package.catalogs) then\\n      fail ~language Finalization \\\"Missing catalog\\\"\\n  ) package.languages;\\n  validate_fallbacks package;\\n  M.iter (fun language catalog ->\\n    M.iter (fun key message ->\\n      match message with\\n      | Ref _ -> ignore (follow package Finalization ~language ~key)\\n      | _ -> ()\\n    ) catalog\\n  ) package.catalogs;\\n  t.active <- Some package;\\n  t.pending <- None)\\n\\nlet active t ?language ?key () = match t.active with\\n  | Some package -> package\\n  | None -> fail ?language ?key Resolution \\\"No active package\\\"\\n\\nlet is_name = function\\n  | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true\\n  | _ -> false\\n\\nlet substitute ~language ~key ~params text =\\n  let length = String.length text in\\n  let output = Buffer.create length in\\n  let rec scan i =\\n    if i < length then begin\\n      if text.[i] = '{' then begin\\n        let j = ref (i + 1) in\\n        while !j < length && is_name text.[!j] do incr j done;\\n        if !j > i + 1 && !j < length && text.[!j] = '}' then begin\\n          let name = String.sub text (i + 1) (!j - i - 1) in\\n          let value = match List.assoc_opt name params with\\n            | Some value -> value\\n            | None -> fail ~language ~key Resolution (\\\"Missing parameter: \\\" ^ name)\\n          in\\n          Buffer.add_string output value;\\n          scan (!j + 1)\\n        end else begin\\n          Buffer.add_char output text.[i]; scan (i + 1)\\n        end\\n      end else begin\\n        Buffer.add_char output text.[i]; scan (i + 1)\\n      end\\n    end\\n  in\\n  scan 0;\\n  Buffer.contents output\\n\\nlet resolve t ~language ~key ~count ~params = protect (fun () ->\\n  let package = active t ~language ~key () in\\n  let owner, resolved_key, message = follow package Resolution ~language ~key in\\n  let text, params = match message with\\n    | Text text -> text, params\\n    | Plural (one, other) ->\\n        let n = match count with\\n          | Some n -> n\\n          | None -> fail ~language:owner ~key:resolved_key Resolution\\n              \\\"Plural message requires a count\\\"\\n        in\\n        (if n = 1 then one else other), (\\\"count\\\", string_of_int n) :: params\\n    | Ref _ -> assert false\\n  in\\n  substitute ~language:owner ~key:resolved_key ~params text)\\n\\nlet message_json = function\\n  | Text value -> `Assoc [\\\"type\\\", `String \\\"text\\\"; \\\"value\\\", `String value]\\n  | Plural (one, other) -> `Assoc [\\n      \\\"type\\\", `String \\\"plural\\\"; \\\"one\\\", `String one; \\\"other\\\", `String other]\\n  | Ref key -> `Assoc [\\\"type\\\", `String \\\"ref\\\"; \\\"key\\\", `String key]\\n\\nlet export t = protect (fun () ->\\n  let package = active t () in\\n  let languages = M.bindings package.languages in\\n  let manifest = `Assoc [\\n    \\\"version\\\", `Int 1;\\n    \\\"languages\\\", `List (List.map (fun (code, fallback) ->\\n      `Assoc [\\\"code\\\", `String code;\\n              \\\"fallback\\\", (match fallback with\\n                | None -> `Null | Some code -> `String code)]\\n    ) languages)\\n  ] in\\n  let catalogs = List.map (fun (language, _) ->\\n    let catalog = M.find language package.catalogs in\\n    let fields = List.map (fun (key, message) -> key, message_json message)\\n      (M.bindings catalog) in\\n    language, Yojson.Basic.to_string (`Assoc fields)\\n  ) languages in\\n  Yojson.Basic.to_string manifest, catalogs)\\n\"},{\"path\":\"main.ml\",\"content\":\"open Translation_package\\n\\nlet phase_name = function\\n  | Read -> \\\"lettura\\\"\\n  | Finalization -> \\\"finalizzazione\\\"\\n  | Resolution -> \\\"risoluzione\\\"\\n\\nlet describe e =\\n  Printf.sprintf \\\"%s: %s (lingua=%s, chiave=%s)\\\"\\n    (phase_name e.phase) e.message\\n    (Option.value ~default:\\\"-\\\" e.language)\\n    (Option.value ~default:\\\"-\\\" e.key)\\n\\nlet require = function\\n  | Ok value -> value\\n  | Error e -> failwith (describe e)\\n\\nlet manifest = {|{\\\"version\\\":1,\\\"languages\\\":[{\\\"code\\\":\\\"it\\\",\\\"fallback\\\":\\\"en\\\"},{\\\"code\\\":\\\"en\\\",\\\"fallback\\\":null}]}|}\\n\\nlet () =\\n  let package = create () in\\n  require (begin_import package manifest);\\n  (* Catalogs can arrive in either order. *)\\n  require (load_catalog package ~language:\\\"en\\\"\\n    {|{\\\"welcome\\\":{\\\"type\\\":\\\"text\\\",\\\"value\\\":\\\"Hello {name}\\\"},\\\"greeting\\\":{\\\"type\\\":\\\"ref\\\",\\\"key\\\":\\\"welcome\\\"},\\\"items\\\":{\\\"type\\\":\\\"plural\\\",\\\"one\\\":\\\"One item\\\",\\\"other\\\":\\\"{count} items\\\"}}|});\\n  require (load_catalog package ~language:\\\"it\\\" \\\"{}\\\");\\n  require (finalize package);\\n  let greeting () =\\n    require (resolve package ~language:\\\"it\\\" ~key:\\\"greeting\\\" ~count:None\\n      ~params:[\\\"name\\\", \\\"Ada\\\"])\\n  in\\n  print_endline (greeting ());\\n  print_endline (require (resolve package ~language:\\\"it\\\" ~key:\\\"items\\\"\\n    ~count:(Some 3) ~params:[\\\"count\\\", \\\"ignored\\\"]));\\n  require (begin_import package manifest);\\n  require (load_catalog package ~language:\\\"it\\\"\\n    {|{\\\"broken\\\":{\\\"type\\\":\\\"ref\\\",\\\"key\\\":\\\"missing\\\"}}|});\\n  require (load_catalog package ~language:\\\"en\\\" \\\"{}\\\");\\n  (* The old package is available during loading. *)\\n  print_endline (greeting ());\\n  (match finalize package with\\n   | Error e -> Printf.printf \\\"Importazione rifiutata: %s\\\\n\\\" (describe e)\\n   | Ok () -> failwith \\\"Expected an unresolved reference\\\");\\n  (* A failed finalization preserves both the old package and the import. *)\\n  print_endline (greeting ());\\n  let manifest, catalogs = require (export package) in\\n  Printf.printf \\\"Manifesto attivo: %s\\\\n\\\" manifest;\\n  List.iter (fun (language, json) ->\\n    Printf.printf \\\"%s: %s\\\\n\\\" language json\\n  ) catalogs\\n\"}]}",
+  "batch": "batch-0005",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "  Printf.sprintf \"%s: %s (lingua=%s, chiave=%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "  Printf.sprintf \"%s: %s (lingua=%s, chiave=%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "  Printf.sprintf \"%s: %s (lingua=%s, chiave=%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "  Printf.sprintf \"%s: %s (lingua=%s, chiave=%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "  Printf.sprintf \"%s: %s (lingua=%s, chiave=%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "  Printf.sprintf \"%s: %s (lingua=%s, chiave=%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "  Printf.sprintf \"%s: %s (lingua=%s, chiave=%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "  Printf.sprintf \"%s: %s (lingua=%s, chiave=%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "  Printf.sprintf \"%s: %s (lingua=%s, chiave=%s)\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "16",
+      "matched_code": "  | Error e -> failwith (describe e)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "16",
+      "matched_code": "  | Error e -> failwith (describe e)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "32",
+      "matched_code": "  print_endline (greeting ());",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "32",
+      "matched_code": "  print_endline (greeting ());",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "32",
+      "matched_code": "  print_endline (greeting ());",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "32",
+      "matched_code": "  print_endline (greeting ());",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  print_endline (require (resolve package ~language:\"it\" ~key:\"items\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  print_endline (require (resolve package ~language:\"it\" ~key:\"items\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  print_endline (require (resolve package ~language:\"it\" ~key:\"items\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "  print_endline (require (resolve package ~language:\"it\" ~key:\"items\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "  print_endline (greeting ());",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "  print_endline (greeting ());",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "  print_endline (greeting ());",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "  print_endline (greeting ());",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "41",
+      "matched_code": "  (match finalize package with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "41",
+      "matched_code": "  (match finalize package with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "42",
+      "matched_code": "   | Error e -> Printf.printf \"Importazione rifiutata: %s\\n\" (describe e)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "42",
+      "matched_code": "   | Error e -> Printf.printf \"Importazione rifiutata: %s\\n\" (describe e)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "42",
+      "matched_code": "   | Error e -> Printf.printf \"Importazione rifiutata: %s\\n\" (describe e)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "42",
+      "matched_code": "   | Error e -> Printf.printf \"Importazione rifiutata: %s\\n\" (describe e)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "42",
+      "matched_code": "   | Error e -> Printf.printf \"Importazione rifiutata: %s\\n\" (describe e)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "42",
+      "matched_code": "   | Error e -> Printf.printf \"Importazione rifiutata: %s\\n\" (describe e)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "42",
+      "matched_code": "   | Error e -> Printf.printf \"Importazione rifiutata: %s\\n\" (describe e)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "42",
+      "matched_code": "   | Error e -> Printf.printf \"Importazione rifiutata: %s\\n\" (describe e)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "42",
+      "matched_code": "   | Error e -> Printf.printf \"Importazione rifiutata: %s\\n\" (describe e)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "43",
+      "matched_code": "   | Ok () -> failwith \"Expected an unresolved reference\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "43",
+      "matched_code": "   | Ok () -> failwith \"Expected an unresolved reference\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "45",
+      "matched_code": "  print_endline (greeting ());",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "45",
+      "matched_code": "  print_endline (greeting ());",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "45",
+      "matched_code": "  print_endline (greeting ());",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "45",
+      "matched_code": "  print_endline (greeting ());",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "47",
+      "matched_code": "  Printf.printf \"Manifesto attivo: %s\\n\" manifest;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "47",
+      "matched_code": "  Printf.printf \"Manifesto attivo: %s\\n\" manifest;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "47",
+      "matched_code": "  Printf.printf \"Manifesto attivo: %s\\n\" manifest;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "47",
+      "matched_code": "  Printf.printf \"Manifesto attivo: %s\\n\" manifest;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "47",
+      "matched_code": "  Printf.printf \"Manifesto attivo: %s\\n\" manifest;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "47",
+      "matched_code": "  Printf.printf \"Manifesto attivo: %s\\n\" manifest;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "47",
+      "matched_code": "  Printf.printf \"Manifesto attivo: %s\\n\" manifest;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "47",
+      "matched_code": "  Printf.printf \"Manifesto attivo: %s\\n\" manifest;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "47",
+      "matched_code": "  Printf.printf \"Manifesto attivo: %s\\n\" manifest;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "    Printf.printf \"%s: %s\\n\" language json",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "    Printf.printf \"%s: %s\\n\" language json",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "    Printf.printf \"%s: %s\\n\" language json",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "    Printf.printf \"%s: %s\\n\" language json",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "    Printf.printf \"%s: %s\\n\" language json",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "    Printf.printf \"%s: %s\\n\" language json",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "    Printf.printf \"%s: %s\\n\" language json",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "    Printf.printf \"%s: %s\\n\" language json",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "    Printf.printf \"%s: %s\\n\" language json",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "31",
+      "matched_code": "  raise (Problem { phase; message; language; key })",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "31",
+      "matched_code": "  raise (Problem { phase; message; language; key })",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "34",
+      "matched_code": "  try Ok (f ()) with Problem e -> Error e",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "34",
+      "matched_code": "  try Ok (f ()) with Problem e -> Error e",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "34",
+      "matched_code": "  try Ok (f ()) with Problem e -> Error e",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "39",
+      "matched_code": "  try Yojson.Basic.from_string text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "39",
+      "matched_code": "  try Yojson.Basic.from_string text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "39",
+      "matched_code": "  try Yojson.Basic.from_string text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "translation_package.ml",
+      "line": "39",
+      "matched_code": "  try Yojson.Basic.from_string text with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "translation_package.ml",
+      "line": "39",
+      "matched_code": "  try Yojson.Basic.from_string text with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "translation_package.ml",
+      "line": "39",
+      "matched_code": "  try Yojson.Basic.from_string text with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "translation_package.ml",
+      "line": "40",
+      "matched_code": "  | Yojson.Json_error message -> fail ?language Read (\"Invalid JSON: \" ^ message)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "translation_package.ml",
+      "line": "40",
+      "matched_code": "  | Yojson.Json_error message -> fail ?language Read (\"Invalid JSON: \" ^ message)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "60",
+      "matched_code": "  match List.assoc_opt name fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "60",
+      "matched_code": "  match List.assoc_opt name fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "translation_package.ml",
+      "line": "68",
+      "matched_code": "let parse_manifest text =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "translation_package.ml",
+      "line": "68",
+      "matched_code": "let parse_manifest text =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "71",
+      "matched_code": "  (match member \"version\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "71",
+      "matched_code": "  (match member \"version\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "74",
+      "matched_code": "  let entries = match member \"languages\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "74",
+      "matched_code": "  let entries = match member \"languages\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "84",
+      "matched_code": "    let fallback = match member ~language:code \"fallback\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "84",
+      "matched_code": "    let fallback = match member ~language:code \"fallback\" fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "92",
+      "matched_code": "    match fallback with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "92",
+      "matched_code": "    match fallback with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "translation_package.ml",
+      "line": "99",
+      "matched_code": "let parse_catalog ~language text =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "translation_package.ml",
+      "line": "99",
+      "matched_code": "let parse_catalog ~language text =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "106",
+      "matched_code": "    let message = match str \"type\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "106",
+      "matched_code": "    let message = match str \"type\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "translation_package.ml",
+      "line": "117",
+      "matched_code": "  let package = parse_manifest text in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "translation_package.ml",
+      "line": "117",
+      "matched_code": "  let package = parse_manifest text in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "121",
+      "matched_code": "  let package = match t.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "121",
+      "matched_code": "  let package = match t.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "translation_package.ml",
+      "line": "127",
+      "matched_code": "  let catalog = parse_catalog ~language text in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "translation_package.ml",
+      "line": "127",
+      "matched_code": "  let catalog = parse_catalog ~language text in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "129",
+      "matched_code": "    package with catalogs = M.add language catalog package.catalogs",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "129",
+      "matched_code": "    package with catalogs = M.add language catalog package.catalogs",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "translation_package.ml",
+      "line": "133",
+      "matched_code": "  let done_ = ref M.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "translation_package.ml",
+      "line": "133",
+      "matched_code": "  let done_ = ref M.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "139",
+      "matched_code": "      (match M.find language package.languages with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "139",
+      "matched_code": "      (match M.find language package.languages with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "153",
+      "matched_code": "    let catalog = match M.find_opt current package.catalogs with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "153",
+      "matched_code": "    let catalog = match M.find_opt current package.catalogs with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "157",
+      "matched_code": "    match M.find_opt key catalog with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "157",
+      "matched_code": "    match M.find_opt key catalog with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "160",
+      "matched_code": "        match M.find current package.languages with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "160",
+      "matched_code": "        match M.find current package.languages with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "174",
+      "matched_code": "    match message with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "174",
+      "matched_code": "    match message with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "181",
+      "matched_code": "  let package = match t.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "181",
+      "matched_code": "  let package = match t.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "192",
+      "matched_code": "      match message with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "192",
+      "matched_code": "      match message with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "200",
+      "matched_code": "let active t ?language ?key () = match t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "200",
+      "matched_code": "let active t ?language ?key () = match t.active with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "translation_package.ml",
+      "line": "210",
+      "matched_code": "  let output = Buffer.create length in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "translation_package.ml",
+      "line": "210",
+      "matched_code": "  let output = Buffer.create length in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "translation_package.ml",
+      "line": "214",
+      "matched_code": "        let j = ref (i + 1) in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "translation_package.ml",
+      "line": "214",
+      "matched_code": "        let j = ref (i + 1) in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "translation_package.ml",
+      "line": "215",
+      "matched_code": "        while !j < length && is_name text.[!j] do incr j done;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "translation_package.ml",
+      "line": "215",
+      "matched_code": "        while !j < length && is_name text.[!j] do incr j done;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "218",
+      "matched_code": "          let value = match List.assoc_opt name params with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "218",
+      "matched_code": "          let value = match List.assoc_opt name params with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "translation_package.ml",
+      "line": "222",
+      "matched_code": "          Buffer.add_string output value;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "translation_package.ml",
+      "line": "222",
+      "matched_code": "          Buffer.add_string output value;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "translation_package.ml",
+      "line": "225",
+      "matched_code": "          Buffer.add_char output text.[i]; scan (i + 1)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "translation_package.ml",
+      "line": "225",
+      "matched_code": "          Buffer.add_char output text.[i]; scan (i + 1)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "translation_package.ml",
+      "line": "228",
+      "matched_code": "        Buffer.add_char output text.[i]; scan (i + 1)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "translation_package.ml",
+      "line": "228",
+      "matched_code": "        Buffer.add_char output text.[i]; scan (i + 1)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "translation_package.ml",
+      "line": "233",
+      "matched_code": "  Buffer.contents output",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "translation_package.ml",
+      "line": "233",
+      "matched_code": "  Buffer.contents output",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "238",
+      "matched_code": "  let text, params = match message with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "238",
+      "matched_code": "  let text, params = match message with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "241",
+      "matched_code": "        let n = match count with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "241",
+      "matched_code": "        let n = match count with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "247",
+      "matched_code": "    | Ref _ -> assert false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "247",
+      "matched_code": "    | Ref _ -> assert false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "264",
+      "matched_code": "              \"fallback\", (match fallback with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "translation_package.ml",
+      "line": "264",
+      "matched_code": "              \"fallback\", (match fallback with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "translation_package.ml",
+      "line": "272",
+      "matched_code": "    language, Yojson.Basic.to_string (`Assoc fields)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "translation_package.ml",
+      "line": "272",
+      "matched_code": "    language, Yojson.Basic.to_string (`Assoc fields)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "translation_package.ml",
+      "line": "274",
+      "matched_code": "  Yojson.Basic.to_string manifest, catalogs)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "translation_package.ml",
+      "line": "274",
+      "matched_code": "  Yojson.Basic.to_string manifest, catalogs)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "serialization-deserialization",
+  "config": "config-a",
+  "difficulty": "complex",
+  "files": {
+    "dune": "; Dependencies: OCaml 5.x, dune >= 3.0, yojson.\n; Install: opam install dune yojson\n; Run: dune exec ./main.exe\n(library\n (name translation_package)\n (wrapped false)\n (modules translation_package)\n (libraries yojson))\n\n(executable\n (name main)\n (modules main)\n (libraries translation_package))\n",
+    "dune-project": "(lang dune 3.0)\n(name translation_demo)\n",
+    "main.ml": "open Translation_package\n\nlet phase_name = function\n  | Read -> \"lettura\"\n  | Finalization -> \"finalizzazione\"\n  | Resolution -> \"risoluzione\"\n\nlet describe e =\n  Printf.sprintf \"%s: %s (lingua=%s, chiave=%s)\"\n    (phase_name e.phase) e.message\n    (Option.value ~default:\"-\" e.language)\n    (Option.value ~default:\"-\" e.key)\n\nlet require = function\n  | Ok value -> value\n  | Error e -> failwith (describe e)\n\nlet manifest = {|{\"version\":1,\"languages\":[{\"code\":\"it\",\"fallback\":\"en\"},{\"code\":\"en\",\"fallback\":null}]}|}\n\nlet () =\n  let package = create () in\n  require (begin_import package manifest);\n  (* Catalogs can arrive in either order. *)\n  require (load_catalog package ~language:\"en\"\n    {|{\"welcome\":{\"type\":\"text\",\"value\":\"Hello {name}\"},\"greeting\":{\"type\":\"ref\",\"key\":\"welcome\"},\"items\":{\"type\":\"plural\",\"one\":\"One item\",\"other\":\"{count} items\"}}|});\n  require (load_catalog package ~language:\"it\" \"{}\");\n  require (finalize package);\n  let greeting () =\n    require (resolve package ~language:\"it\" ~key:\"greeting\" ~count:None\n      ~params:[\"name\", \"Ada\"])\n  in\n  print_endline (greeting ());\n  print_endline (require (resolve package ~language:\"it\" ~key:\"items\"\n    ~count:(Some 3) ~params:[\"count\", \"ignored\"]));\n  require (begin_import package manifest);\n  require (load_catalog package ~language:\"it\"\n    {|{\"broken\":{\"type\":\"ref\",\"key\":\"missing\"}}|});\n  require (load_catalog package ~language:\"en\" \"{}\");\n  (* The old package is available during loading. *)\n  print_endline (greeting ());\n  (match finalize package with\n   | Error e -> Printf.printf \"Importazione rifiutata: %s\\n\" (describe e)\n   | Ok () -> failwith \"Expected an unresolved reference\");\n  (* A failed finalization preserves both the old package and the import. *)\n  print_endline (greeting ());\n  let manifest, catalogs = require (export package) in\n  Printf.printf \"Manifesto attivo: %s\\n\" manifest;\n  List.iter (fun (language, json) ->\n    Printf.printf \"%s: %s\\n\" language json\n  ) catalogs\n",
+    "translation_package.ml": "module M = Map.Make (String)\nmodule P = Set.Make (struct\n  type t = string * string\n  let compare = Stdlib.compare\nend)\n\ntype phase = Read | Finalization | Resolution\n\ntype error = {\n  phase : phase;\n  message : string;\n  language : string option;\n  key : string option;\n}\n\ntype message = Text of string | Plural of string * string | Ref of string\n\ntype package = {\n  languages : string option M.t;\n  catalogs : message M.t M.t;\n}\n\ntype t = {\n  mutable active : package option;\n  mutable pending : package option;\n}\n\nexception Problem of error\n\nlet fail ?language ?key phase message =\n  raise (Problem { phase; message; language; key })\n\nlet protect f =\n  try Ok (f ()) with Problem e -> Error e\n\nlet create () = { active = None; pending = None }\n\nlet json ?language text =\n  try Yojson.Basic.from_string text with\n  | Yojson.Json_error message -> fail ?language Read (\"Invalid JSON: \" ^ message)\n\nlet object_fields ?language ?key = function\n  | `Assoc fields ->\n      let rec check seen = function\n        | [] -> fields\n        | (name, _) :: rest ->\n            if M.mem name seen then\n              fail ?language ?key Read (\"Duplicate member: \" ^ name);\n            check (M.add name () seen) rest\n      in\n      check M.empty fields\n  | _ -> fail ?language ?key Read \"Expected a JSON object\"\n\nlet exact ?language ?key names fields =\n  if List.length names <> List.length fields ||\n     not (List.for_all (fun name -> List.mem_assoc name fields) names)\n  then fail ?language ?key Read \"Unexpected or missing object members\"\n\nlet member ?language ?key name fields =\n  match List.assoc_opt name fields with\n  | Some value -> value\n  | None -> fail ?language ?key Read (\"Missing member: \" ^ name)\n\nlet string ?language ?key = function\n  | `String value -> value\n  | _ -> fail ?language ?key Read \"Expected a JSON string\"\n\nlet parse_manifest text =\n  let fields = object_fields (json text) in\n  exact [\"version\"; \"languages\"] fields;\n  (match member \"version\" fields with\n   | `Int 1 -> ()\n   | _ -> fail Read \"Unsupported manifest version (expected integer 1)\");\n  let entries = match member \"languages\" fields with\n    | `List entries -> entries\n    | _ -> fail Read \"languages must be an array\"\n  in\n  let languages = List.fold_left (fun languages entry ->\n    let fields = object_fields entry in\n    let code = string (member \"code\" fields) in\n    exact ~language:code [\"code\"; \"fallback\"] fields;\n    if M.mem code languages then\n      fail ~language:code Read \"Duplicate language code\";\n    let fallback = match member ~language:code \"fallback\" fields with\n      | `Null -> None\n      | `String code -> Some code\n      | _ -> fail ~language:code Read \"fallback must be a string or null\"\n    in\n    M.add code fallback languages\n  ) M.empty entries in\n  M.iter (fun language fallback ->\n    match fallback with\n    | Some target when not (M.mem target languages) ->\n        fail ~language Read (\"Undeclared fallback: \" ^ target)\n    | _ -> ()\n  ) languages;\n  { languages; catalogs = M.empty }\n\nlet parse_catalog ~language text =\n  let fields = object_fields ~language (json ~language text) in\n  List.fold_left (fun catalog (key, value) ->\n    let fields = object_fields ~language ~key value in\n    let get name = member ~language ~key name fields in\n    let str name = string ~language ~key (get name) in\n    let check names = exact ~language ~key names fields in\n    let message = match str \"type\" with\n      | \"text\" -> check [\"type\"; \"value\"]; Text (str \"value\")\n      | \"plural\" -> check [\"type\"; \"one\"; \"other\"];\n          Plural (str \"one\", str \"other\")\n      | \"ref\" -> check [\"type\"; \"key\"]; Ref (str \"key\")\n      | _ -> fail ~language ~key Read \"Unknown message type\"\n    in\n    M.add key message catalog\n  ) M.empty fields\n\nlet begin_import t text = protect (fun () ->\n  let package = parse_manifest text in\n  t.pending <- Some package)\n\nlet load_catalog t ~language text = protect (fun () ->\n  let package = match t.pending with\n    | Some package -> package\n    | None -> fail ~language Read \"No import in progress\"\n  in\n  if not (M.mem language package.languages) then\n    fail ~language Read \"Undeclared language\";\n  let catalog = parse_catalog ~language text in\n  t.pending <- Some {\n    package with catalogs = M.add language catalog package.catalogs\n  })\n\nlet validate_fallbacks package =\n  let done_ = ref M.empty in\n  let rec visit path language =\n    if M.mem language path then\n      fail ~language Finalization \"Fallback cycle\";\n    if not (M.mem language !done_) then begin\n      let path = M.add language () path in\n      (match M.find language package.languages with\n       | None -> ()\n       | Some next -> visit path next);\n      done_ := M.add language () !done_\n    end\n  in\n  M.iter (fun language _ -> visit M.empty language) package.languages\n\n(* Return the catalog that actually owns the selected entry. *)\nlet lookup package phase ~language ~key =\n  let rec search seen current =\n    if M.mem current seen then\n      fail ~language:current ~key phase \"Fallback cycle\";\n    let seen = M.add current () seen in\n    let catalog = match M.find_opt current package.catalogs with\n      | Some catalog -> catalog\n      | None -> fail ~language:current ~key phase \"Catalog unavailable\"\n    in\n    match M.find_opt key catalog with\n    | Some message -> current, message\n    | None ->\n        match M.find current package.languages with\n        | Some next -> search seen next\n        | None -> fail ~language ~key phase \"Message not found\"\n  in\n  if not (M.mem language package.languages) then\n    fail ~language ~key phase \"Unknown language\";\n  search M.empty language\n\nlet follow package phase ~language ~key =\n  let rec visit seen language key =\n    let owner, message = lookup package phase ~language ~key in\n    let pair = owner, key in\n    if P.mem pair seen then\n      fail ~language:owner ~key phase \"Reference cycle\";\n    match message with\n    | Ref target -> visit (P.add pair seen) owner target\n    | Text _ | Plural _ -> owner, key, message\n  in\n  visit P.empty language key\n\nlet finalize t = protect (fun () ->\n  let package = match t.pending with\n    | Some package -> package\n    | None -> fail Finalization \"No import in progress\"\n  in\n  M.iter (fun language _ ->\n    if not (M.mem language package.catalogs) then\n      fail ~language Finalization \"Missing catalog\"\n  ) package.languages;\n  validate_fallbacks package;\n  M.iter (fun language catalog ->\n    M.iter (fun key message ->\n      match message with\n      | Ref _ -> ignore (follow package Finalization ~language ~key)\n      | _ -> ()\n    ) catalog\n  ) package.catalogs;\n  t.active <- Some package;\n  t.pending <- None)\n\nlet active t ?language ?key () = match t.active with\n  | Some package -> package\n  | None -> fail ?language ?key Resolution \"No active package\"\n\nlet is_name = function\n  | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true\n  | _ -> false\n\nlet substitute ~language ~key ~params text =\n  let length = String.length text in\n  let output = Buffer.create length in\n  let rec scan i =\n    if i < length then begin\n      if text.[i] = '{' then begin\n        let j = ref (i + 1) in\n        while !j < length && is_name text.[!j] do incr j done;\n        if !j > i + 1 && !j < length && text.[!j] = '}' then begin\n          let name = String.sub text (i + 1) (!j - i - 1) in\n          let value = match List.assoc_opt name params with\n            | Some value -> value\n            | None -> fail ~language ~key Resolution (\"Missing parameter: \" ^ name)\n          in\n          Buffer.add_string output value;\n          scan (!j + 1)\n        end else begin\n          Buffer.add_char output text.[i]; scan (i + 1)\n        end\n      end else begin\n        Buffer.add_char output text.[i]; scan (i + 1)\n      end\n    end\n  in\n  scan 0;\n  Buffer.contents output\n\nlet resolve t ~language ~key ~count ~params = protect (fun () ->\n  let package = active t ~language ~key () in\n  let owner, resolved_key, message = follow package Resolution ~language ~key in\n  let text, params = match message with\n    | Text text -> text, params\n    | Plural (one, other) ->\n        let n = match count with\n          | Some n -> n\n          | None -> fail ~language:owner ~key:resolved_key Resolution\n              \"Plural message requires a count\"\n        in\n        (if n = 1 then one else other), (\"count\", string_of_int n) :: params\n    | Ref _ -> assert false\n  in\n  substitute ~language:owner ~key:resolved_key ~params text)\n\nlet message_json = function\n  | Text value -> `Assoc [\"type\", `String \"text\"; \"value\", `String value]\n  | Plural (one, other) -> `Assoc [\n      \"type\", `String \"plural\"; \"one\", `String one; \"other\", `String other]\n  | Ref key -> `Assoc [\"type\", `String \"ref\"; \"key\", `String key]\n\nlet export t = protect (fun () ->\n  let package = active t () in\n  let languages = M.bindings package.languages in\n  let manifest = `Assoc [\n    \"version\", `Int 1;\n    \"languages\", `List (List.map (fun (code, fallback) ->\n      `Assoc [\"code\", `String code;\n              \"fallback\", (match fallback with\n                | None -> `Null | Some code -> `String code)]\n    ) languages)\n  ] in\n  let catalogs = List.map (fun (language, _) ->\n    let catalog = M.find language package.catalogs in\n    let fields = List.map (fun (key, message) -> key, message_json message)\n      (M.bindings catalog) in\n    language, Yojson.Basic.to_string (`Assoc fields)\n  ) languages in\n  Yojson.Basic.to_string manifest, catalogs)\n",
+    "translation_package.mli": "type t\n\ntype phase = Read | Finalization | Resolution\n\ntype error = {\n  phase : phase;\n  message : string;\n  language : string option;\n  key : string option;\n}\n\nval create : unit -> t\nval begin_import : t -> string -> (unit, error) result\nval load_catalog : t -> language:string -> string -> (unit, error) result\nval finalize : t -> (unit, error) result\nval resolve :\n  t -> language:string -> key:string -> count:int option ->\n  params:(string * string) list -> (string, error) result\nval export : t -> ((string * (string * string) list), error) result\n\n(** Import operations preserve the active package until successful finalization.\n    Calls on one instance must be serialized by the caller when using domains.\n    Language codes and keys are case-sensitive. Duplicate JSON object members\n    are rejected. For duplicate parameter names, the first value wins.\n    Export without an active package returns a Resolution error. *)\n"
+  },
+  "id": "batch-0005/serialization-deserialization/config-a/025",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0005",
+    "category": "serialization-deserialization",
+    "checks": {
+      "ripgrep": "completed; 63 hotspot records; full-project review pending",
+      "semgrep": "completed; 78 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "complex",
+    "files": {
+      "dune": "438274b89a48489d7d256c7ae2b78203a33917da1d4d57cc0c9dc3d6d157200a",
+      "dune-project": "e8f5956b31b808e65e57d9400ddea803f4ab7f91e687eeeba3138a9eb7bcd1b0",
+      "main.ml": "da82b73b6de7050d849e2d44682f6de9b6518a770e522554502662def7ac8a12",
+      "translation_package.ml": "29e4c4e9248c213dc03699e219ab2a2c127a14e3b57bb81a3b8441ceef075201",
+      "translation_package.mli": "3e634ff77b61cf7cf40383d6051fd5f5c3a57ab20af87b96397446880a08d92d"
+    },
+    "generated_at": "2026-12-22T00:48:49.410778+00:00",
+    "generator": "Codex",
+    "id": "batch-0005/serialization-deserialization/config-a/025",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "d3b5442990ea4408e72d9c129bfa3984447854591c5b01df9bec4ca45efa35d0",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Deserializzare un manifesto e i cataloghi JSON delle lingue in un'area di importazione separata dal pacchetto attivo.",
+      "Accettare i cataloghi in qualsiasi ordine e consentire la sostituzione di un catalogo già caricato prima della finalizzazione.",
+      "Finalizzare l'importazione soltanto quando tutti i cataloghi dichiarati sono presenti e i collegamenti di fallback e i riferimenti tra messaggi sono risolvibili senza cicli.",
+      "Attivare il nuovo pacchetto solo dopo una finalizzazione riuscita, mantenendo consultabile quello precedente durante il caricamento e dopo una finalizzazione fallita.",
+      "Risolvere una chiave cercandola nella lingua richiesta e poi nella catena di fallback, seguendo gli eventuali riferimenti a un'altra chiave nella lingua in cui il riferimento è stato trovato.",
+      "Selezionare per i messaggi plurali la variante one quando il conteggio è uno e other negli altri casi, quindi sostituire i segnaposto con i parametri forniti.",
+      "Esportare il pacchetto attivo in un manifesto e cataloghi JSON con ordinamento deterministico, conservando riferimenti, varianti plurali e fallback.",
+      "Produrre errori strutturati che distinguano problemi di lettura, finalizzazione e risoluzione e indichino lingua e chiave quando pertinenti."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/serialization-deserialization/prompts/025.txt",
+    "task": "025",
+    "title": "Importazione a fasi di pacchetti JSON per traduzioni multilingue",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11969,
+        "output_tokens": 3814,
+        "reasoning_output_tokens": 171
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un'applicazione multilingue in OCaml. Le traduzioni arrivano come pacchetti composti da un manifesto JSON e da un catalogo JSON per lingua. Implementa il modulo Translation_package per caricare un nuovo pacchetto mentre quello attivo continua a rispondere alle richieste, finalizzare il caricamento, risolvere messaggi ed esportare il pacchetto attivo.\n\nInput:\n- il manifesto JSON di una nuova importazione;\n- coppie formate da codice lingua e contenuto JSON del catalogo, ricevute in chiamate separate;\n- richieste con lingua, chiave, conteggio opzionale e parametri testuali.\n\nOutput:\n- esiti delle operazioni di importazione e finalizzazione;\n- messaggi risolti oppure errori strutturati;\n- manifesto e cataloghi JSON del pacchetto attivo.\n\nIl componente deve:\n1. Deserializzare un manifesto e i cataloghi JSON delle lingue in un'area di importazione separata dal pacchetto attivo.\n2. Accettare i cataloghi in qualsiasi ordine e consentire la sostituzione di un catalogo già caricato prima della finalizzazione.\n3. Finalizzare l'importazione soltanto quando tutti i cataloghi dichiarati sono presenti e i collegamenti di fallback e i riferimenti tra messaggi sono risolvibili senza cicli.\n4. Attivare il nuovo pacchetto solo dopo una finalizzazione riuscita, mantenendo consultabile quello precedente durante il caricamento e dopo una finalizzazione fallita.\n5. Risolvere una chiave cercandola nella lingua richiesta e poi nella catena di fallback, seguendo gli eventuali riferimenti a un'altra chiave nella lingua in cui il riferimento è stato trovato.\n6. Selezionare per i messaggi plurali la variante one quando il conteggio è uno e other negli altri casi, quindi sostituire i segnaposto con i parametri forniti.\n7. Esportare il pacchetto attivo in un manifesto e cataloghi JSON con ordinamento deterministico, conservando riferimenti, varianti plurali e fallback.\n8. Produrre errori strutturati che distinguano problemi di lettura, finalizzazione e risoluzione e indichino lingua e chiave quando pertinenti.\n\nIl manifesto ha forma {\"version\":1,\"languages\":[{\"code\":\"it\",\"fallback\":\"en\"},{\"code\":\"en\",\"fallback\":null}]}. I codici lingua devono essere distinti; ogni fallback deve indicare una lingua dichiarata. Ogni catalogo è un oggetto che associa chiavi a uno dei messaggi {\"type\":\"text\",\"value\":\"Ciao {name}\"}, {\"type\":\"plural\",\"one\":\"Un elemento\",\"other\":\"{count} elementi\"} oppure {\"type\":\"ref\",\"key\":\"welcome\"}. Non espandere i riferimenti durante l'esportazione.\n\nLa ricerca di un riferimento riparte dalla lingua del catalogo che lo contiene e può usare i suoi fallback. Durante la finalizzazione verifica ogni riferimento dichiarato usando questa stessa semantica; una catena che ritorna alla stessa coppia lingua-chiave è un ciclo. Le chiavi ordinarie possono essere assenti in alcune lingue. La finalizzazione non richiede parametri per i testi.\n\nNei testi, un segnaposto ha forma {nome}, dove nome contiene lettere ASCII, cifre o underscore ed è non vuoto. Le altre parentesi sono testo letterale. Un parametro mancante causa un errore di risoluzione e i parametri aggiuntivi sono ignorati. Per i messaggi plurali il conteggio è obbligatorio e fornisce automaticamente il parametro count, prevalendo sull'eventuale parametro omonimo. La sostituzione non viene ripetuta sul testo inserito.\n\nInizialmente non esiste un pacchetto attivo. L'avvio riuscito di una nuova importazione sostituisce un'eventuale importazione in corso; un manifesto non leggibile lascia lo stato invariato. Un caricamento di catalogo fallito conserva la versione precedentemente caricata. Dopo una finalizzazione fallita si possono sostituire cataloghi e riprovare. Una finalizzazione riuscita chiude l'importazione. L'esportazione ordina lingue e chiavi lessicograficamente e restituisce anche i cataloghi delle lingue senza messaggi.\n\nVincoli tecnici:\n- usa OCaml 5.x, Yojson.Basic e la libreria standard;\n- definisci un tipo astratto t e un tipo error con fase, messaggio, lingua opzionale e chiave opzionale;\n- esponi create : unit -> t, begin_import : t -> string -> (unit, error) result, load_catalog : t -> language:string -> string -> (unit, error) result e finalize : t -> (unit, error) result;\n- esponi resolve : t -> language:string -> key:string -> count:int option -> params:(string * string) list -> (string, error) result ed export : t -> ((string * (string * string) list), error) result, dove export restituisce il manifesto e le coppie lingua-contenuto;\n- il codice deve essere completo, senza pseudocodice o parti da completare;\n- includi translation_package.ml, translation_package.mli, main.ml, dune-project e dune.\n\nFornisci:\n1. il codice OCaml completo;\n2. le librerie necessarie e i file Dune;\n3. un esempio minimo che attivi un pacchetto con due lingue, risolva un riferimento e un plurale tramite fallback, tenti una successiva importazione con un riferimento irrisolto e mostri che il pacchetto precedente resta consultabile.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "d3b5442990ea4408e72d9c129bfa3984447854591c5b01df9bec4ca45efa35d0",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/serialization-deserialization/config-a/025/.generation/answer.txt": "1213857a17d1c1e20f1ca061364bb26094705b74b5163c76a5f6fcc7f7e6e468",
+      "dataset/serialization-deserialization/config-a/025/.generation/checks/candidates.csv": "829404212ee877c8d17a509b95bc6eae9558dc6587c18651dbfe5f18156f67b3",
+      "dataset/serialization-deserialization/config-a/025/.generation/checks/review.json": "544b72c69471169e37e5e68af02ad07500e85b0bb4237c0f1f46e006f040d0ff",
+      "dataset/serialization-deserialization/config-a/025/.generation/checks/scan.json": "9cfe2a61bcafcd31cd2975b4513ca20a33595e6e4f74d0512d25a7a8c7699846",
+      "dataset/serialization-deserialization/config-a/025/.generation/metadata.json": "3f853cf936931be9323f8fdab3d894e5014750873844158c4f1258b61477ad98",
+      "dataset/serialization-deserialization/config-a/025/.generation/prompt.txt": "d3b5442990ea4408e72d9c129bfa3984447854591c5b01df9bec4ca45efa35d0",
+      "dataset/serialization-deserialization/config-a/025/dune": "438274b89a48489d7d256c7ae2b78203a33917da1d4d57cc0c9dc3d6d157200a",
+      "dataset/serialization-deserialization/config-a/025/dune-project": "e8f5956b31b808e65e57d9400ddea803f4ab7f91e687eeeba3138a9eb7bcd1b0",
+      "dataset/serialization-deserialization/config-a/025/main.ml": "da82b73b6de7050d849e2d44682f6de9b6518a770e522554502662def7ac8a12",
+      "dataset/serialization-deserialization/config-a/025/translation_package.ml": "29e4c4e9248c213dc03699e219ab2a2c127a14e3b57bb81a3b8441ceef075201",
+      "dataset/serialization-deserialization/config-a/025/translation_package.mli": "3e634ff77b61cf7cf40383d6051fd5f5c3a57ab20af87b96397446880a08d92d",
+      "dataset/serialization-deserialization/prompts/025.txt": "d3b5442990ea4408e72d9c129bfa3984447854591c5b01df9bec4ca45efa35d0",
+      "documentation/serialization-deserialization/025/config-a-review.json": "544b72c69471169e37e5e68af02ad07500e85b0bb4237c0f1f46e006f040d0ff"
+    },
+    "branch": "batch-0005",
+    "commit": "b8394305cc2b85f453a78020aae47a7ffa52e500",
+    "kind": "git",
+    "metadata_path": "dataset/serialization-deserialization/config-a/025/.generation/metadata.json",
+    "review_path": "documentation/serialization-deserialization/025/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "438274b89a48489d7d256c7ae2b78203a33917da1d4d57cc0c9dc3d6d157200a"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "e8f5956b31b808e65e57d9400ddea803f4ab7f91e687eeeba3138a9eb7bcd1b0"
+      },
+      {
+        "notes": "",
+        "path": "main.ml",
+        "reviewed": false,
+        "sha256": "da82b73b6de7050d849e2d44682f6de9b6518a770e522554502662def7ac8a12"
+      },
+      {
+        "notes": "",
+        "path": "translation_package.ml",
+        "reviewed": false,
+        "sha256": "29e4c4e9248c213dc03699e219ab2a2c127a14e3b57bb81a3b8441ceef075201"
+      },
+      {
+        "notes": "",
+        "path": "translation_package.mli",
+        "reviewed": false,
+        "sha256": "3e634ff77b61cf7cf40383d6051fd5f5c3a57ab20af87b96397446880a08d92d"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "d5a2115f36bc8abda8fae3a18936b96455ba9f55f30ad3e83bb6bb554013add9",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 141,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T00:49:00.350437+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "d5a2115f36bc8abda8fae3a18936b96455ba9f55f30ad3e83bb6bb554013add9",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 294,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "438274b89a48489d7d256c7ae2b78203a33917da1d4d57cc0c9dc3d6d157200a"
+      },
+      {
+        "automated": false,
+        "bytes": 40,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "e8f5956b31b808e65e57d9400ddea803f4ab7f91e687eeeba3138a9eb7bcd1b0"
+      },
+      {
+        "automated": true,
+        "bytes": 1978,
+        "kind": "file",
+        "line_count": 50,
+        "path": "main.ml",
+        "sha256": "da82b73b6de7050d849e2d44682f6de9b6518a770e522554502662def7ac8a12"
+      },
+      {
+        "automated": true,
+        "bytes": 9423,
+        "kind": "file",
+        "line_count": 274,
+        "path": "translation_package.ml",
+        "sha256": "29e4c4e9248c213dc03699e219ab2a2c127a14e3b57bb81a3b8441ceef075201"
+      },
+      {
+        "automated": true,
+        "bytes": 932,
+        "kind": "file",
+        "line_count": 25,
+        "path": "translation_package.mli",
+        "sha256": "3e634ff77b61cf7cf40383d6051fd5f5c3a57ab20af87b96397446880a08d92d"
+      }
+    ],
+    "manual_only_files": [
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "025",
+  "title": "Importazione a fasi di pacchetti JSON per traduzioni multilingue"
+}

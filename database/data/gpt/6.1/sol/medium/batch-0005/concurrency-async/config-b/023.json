@@ -1,0 +1,1722 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.0)\\n(name topic_dashboard)\\n\"\n    },\n    {\n      \"path\": \"topic_dashboard.opam\",\n      \"content\": \"opam-version: \\\"2.0\\\"\\nsynopsis: \\\"Distributore asincrono in memoria con Lwt\\\"\\nmaintainer: \\\"example@example.com\\\"\\nauthors: [\\\"Example\\\"]\\nlicense: \\\"MIT\\\"\\nbuild: [[\\\"dune\\\" \\\"build\\\" \\\"-p\\\" name \\\"-j\\\" jobs]]\\ndepends: [\\n  \\\"ocaml\\\" {>= \\\"5.0\\\" & < \\\"6.0\\\"}\\n  \\\"dune\\\" {>= \\\"3.0\\\"}\\n  \\\"lwt\\\" {>= \\\"5.6\\\"}\\n]\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(library\\n (name topic_bus)\\n (modules topic_bus)\\n (libraries lwt.unix))\\n\\n(executable\\n (name main)\\n (modules main)\\n (libraries topic_bus lwt.unix))\\n\"\n    },\n    {\n      \"path\": \"topic_bus.mli\",\n      \"content\": \"(** Distributore in memoria. Tutte le operazioni devono essere eseguite\\n    nello stesso ciclo eventi Lwt, senza accessi concorrenti da altri domini\\n    o thread. Le operazioni sincrone non cedono il controllo al ciclo eventi. *)\\n\\ntype t\\ntype subscription\\ntype error = Closed\\n\\nval create : unit -> t\\n\\nval subscribe :\\n  t -> topic:string -> capacity:int -> (subscription, error) result\\n(** Capacità strettamente positiva, altrimenti [Invalid_argument].\\n    Su un distributore chiuso restituisce sempre [Error Closed]. *)\\n\\nval publish : t -> topic:string -> string -> int\\n(** Consegna a ogni sottoscrizione aperta dell'argomento, scartando il\\n    messaggio più vecchio se necessario. Restituisce il numero di consegne.\\n    Gli argomenti sono confrontati esattamente, distinguendo maiuscole e\\n    minuscole. Non conserva messaggi in assenza di sottoscrittori. *)\\n\\nval next : subscription -> string option Lwt.t\\n(** Restituisce il prossimo messaggio o attende. Su una sottoscrizione\\n    chiusa restituisce [None]. Una seconda lettura mentre ne esiste già\\n    una pendente solleva [Invalid_argument]. Cancellare una lettura pendente\\n    rimuove soltanto quella lettura, senza chiudere la sottoscrizione. *)\\n\\nval unsubscribe : subscription -> unit\\n(** Idempotente. Scarta la coda e risolve con [None] la lettura pendente. *)\\n\\nval close : t -> unit\\n(** Idempotente. Chiude tutte le sottoscrizioni e impedisce nuove consegne\\n    e sottoscrizioni. *)\\n\"\n    },\n    {\n      \"path\": \"topic_bus.ml\",\n      \"content\": \"type error = Closed\\n\\ntype t = {\\n  topics : (string, subscription list) Hashtbl.t;\\n  mutable closed : bool;\\n}\\nand subscription = {\\n  bus : t;\\n  topic : string;\\n  capacity : int;\\n  queue : string Queue.t;\\n  mutable closed : bool;\\n  mutable pending : waiter option;\\n}\\nand waiter = {\\n  promise : string option Lwt.t;\\n  resolver : string option Lwt.u;\\n}\\n\\nlet create () : t =\\n  { topics = Hashtbl.create 16; closed = false }\\n\\nlet subscribe (bus : t) ~topic ~capacity =\\n  if bus.closed then Error Closed\\n  else if capacity <= 0 then\\n    invalid_arg \\\"Topic_bus.subscribe: capacity must be positive\\\"\\n  else\\n    let subscription = {\\n      bus;\\n      topic;\\n      capacity;\\n      queue = Queue.create ();\\n      closed = false;\\n      pending = None;\\n    } in\\n    let existing =\\n      match Hashtbl.find_opt bus.topics topic with\\n      | None -> []\\n      | Some subscriptions -> subscriptions\\n    in\\n    Hashtbl.replace bus.topics topic (subscription :: existing);\\n    Ok subscription\\n\\nlet resolve waiter value =\\n  if Lwt.is_sleeping waiter.promise then\\n    Lwt.wakeup_later waiter.resolver value\\n\\nlet next (subscription : subscription) =\\n  if subscription.closed then Lwt.return_none\\n  else\\n    match subscription.pending with\\n    | Some _ ->\\n        invalid_arg \\\"Topic_bus.next: a read is already pending\\\"\\n    | None ->\\n        if not (Queue.is_empty subscription.queue) then\\n          Lwt.return_some (Queue.take subscription.queue)\\n        else begin\\n          let promise, resolver = Lwt.task () in\\n          let waiter = { promise; resolver } in\\n          subscription.pending <- Some waiter;\\n          Lwt.on_cancel promise (fun () ->\\n            match subscription.pending with\\n            | Some current when current == waiter ->\\n                subscription.pending <- None\\n            | _ -> ());\\n          promise\\n        end\\n\\nlet deliver (subscription : subscription) message =\\n  match subscription.pending with\\n  | Some waiter when Lwt.is_sleeping waiter.promise ->\\n      subscription.pending <- None;\\n      resolve waiter (Some message)\\n  | _ ->\\n      subscription.pending <- None;\\n      if Queue.length subscription.queue = subscription.capacity then\\n        ignore (Queue.take subscription.queue);\\n      Queue.add message subscription.queue\\n\\nlet publish (bus : t) ~topic message =\\n  if bus.closed then 0\\n  else\\n    match Hashtbl.find_opt bus.topics topic with\\n    | None -> 0\\n    | Some subscriptions ->\\n        List.fold_left\\n          (fun count (subscription : subscription) ->\\n            if subscription.closed then count\\n            else begin\\n              deliver subscription message;\\n              count + 1\\n            end)\\n          0 subscriptions\\n\\nlet terminate (subscription : subscription) =\\n  subscription.closed <- true;\\n  Queue.clear subscription.queue;\\n  let pending = subscription.pending in\\n  subscription.pending <- None;\\n  match pending with\\n  | None -> ()\\n  | Some waiter -> resolve waiter None\\n\\nlet unsubscribe (subscription : subscription) =\\n  if not subscription.closed then begin\\n    terminate subscription;\\n    let bus = subscription.bus in\\n    match Hashtbl.find_opt bus.topics subscription.topic with\\n    | None -> ()\\n    | Some subscriptions ->\\n        let remaining =\\n          List.filter (fun other -> other != subscription) subscriptions\\n        in\\n        match remaining with\\n        | [] -> Hashtbl.remove bus.topics subscription.topic\\n        | _ -> Hashtbl.replace bus.topics subscription.topic remaining\\n  end\\n\\nlet close (bus : t) =\\n  if not bus.closed then begin\\n    bus.closed <- true;\\n    Hashtbl.iter\\n      (fun _ subscriptions -> List.iter terminate subscriptions)\\n      bus.topics;\\n    Hashtbl.clear bus.topics\\n  end\\n\"\n    },\n    {\n      \"path\": \"main.ml\",\n      \"content\": \"open Lwt.Infix\\n\\nlet subscribe bus =\\n  match Topic_bus.subscribe bus ~topic:\\\"dashboard\\\" ~capacity:2 with\\n  | Ok subscription -> subscription\\n  | Error Topic_bus.Closed -> failwith \\\"Distributore chiuso\\\"\\n\\nlet rec consume name delay subscription =\\n  Topic_bus.next subscription >>= function\\n  | None -> Lwt_io.printf \\\"%s: chiuso\\\\n%!\\\" name\\n  | Some message ->\\n      Lwt_io.printf \\\"%s: %s\\\\n%!\\\" name message >>= fun () ->\\n      Lwt_unix.sleep delay >>= fun () ->\\n      consume name delay subscription\\n\\nlet rec produce bus number =\\n  if number > 8 then Lwt.return_unit\\n  else\\n    Lwt_unix.sleep 0.03 >>= fun () ->\\n    let delivered =\\n      Topic_bus.publish bus ~topic:\\\"dashboard\\\" (string_of_int number)\\n    in\\n    Lwt_io.printf \\\"pubblicato %d: %d consegne\\\\n%!\\\" number delivered\\n    >>= fun () ->\\n    produce bus (number + 1)\\n\\nlet main () =\\n  let bus = Topic_bus.create () in\\n  Lwt.finalize\\n    (fun () ->\\n      let fast = subscribe bus in\\n      let slow = subscribe bus in\\n      let fast_reader = consume \\\"veloce\\\" 0.005 fast in\\n      let slow_reader = consume \\\"lento\\\" 0.15 slow in\\n      let producer =\\n        produce bus 1 >>= fun () ->\\n        Lwt_unix.sleep 0.6 >>= fun () ->\\n        Topic_bus.close bus;\\n        Lwt.return_unit\\n      in\\n      Lwt.join [fast_reader; slow_reader; producer])\\n    (fun () ->\\n      Topic_bus.close bus;\\n      Lwt.return_unit)\\n\\nlet () = Lwt_main.run (main ())\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Topic_bus\\n\\nRichiede OCaml 5.x, dune >= 3.0 e il pacchetto opam `lwt`, che include `lwt.unix`.\\n\\nCon uno switch OCaml 5.x attivo:\\n\\n```sh\\nopam install . --deps-only\\nopam exec -- dune exec ./main.exe\\n```\\n\\nL'esempio esegue un produttore e due consumatori dello stesso argomento nel medesimo ciclo eventi Lwt. Ogni consumatore ha una coda di capacità 2: quello lento perde i messaggi più vecchi quando la propria coda è piena, senza rallentare quello veloce. Il numero restituito da `publish` conta le sottoscrizioni destinatarie, non le letture effettivamente eseguite.\\n\\n`unsubscribe` e `close` scartano le code e completano con `None` le letture ancora pendenti. Una lettura già risolta con un messaggio resta risolta, anche se la relativa continuazione non è stata ancora eseguita. La cancellazione di una lettura ancora pendente consente una nuova chiamata a `next`.\\n\\nLe operazioni sincrone non attendono i consumatori. Il modulo non va condiviso fra domini o thread concorrenti.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0005",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "4",
+      "matched_code": "  match Topic_bus.subscribe bus ~topic:\"dashboard\" ~capacity:2 with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "4",
+      "matched_code": "  match Topic_bus.subscribe bus ~topic:\"dashboard\" ~capacity:2 with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  | Error Topic_bus.Closed -> failwith \"Distributore chiuso\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  | Error Topic_bus.Closed -> failwith \"Distributore chiuso\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "  | None -> Lwt_io.printf \"%s: chiuso\\n%!\" name",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "  | None -> Lwt_io.printf \"%s: chiuso\\n%!\" name",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "  | None -> Lwt_io.printf \"%s: chiuso\\n%!\" name",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "  | None -> Lwt_io.printf \"%s: chiuso\\n%!\" name",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "  | None -> Lwt_io.printf \"%s: chiuso\\n%!\" name",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "10",
+      "matched_code": "  | None -> Lwt_io.printf \"%s: chiuso\\n%!\" name",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "      Lwt_io.printf \"%s: %s\\n%!\" name message >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "      Lwt_io.printf \"%s: %s\\n%!\" name message >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "      Lwt_io.printf \"%s: %s\\n%!\" name message >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "      Lwt_io.printf \"%s: %s\\n%!\" name message >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "      Lwt_io.printf \"%s: %s\\n%!\" name message >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "      Lwt_io.printf \"%s: %s\\n%!\" name message >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "      Lwt_unix.sleep delay >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "      Lwt_unix.sleep delay >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "17",
+      "matched_code": "  if number > 8 then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "17",
+      "matched_code": "  if number > 8 then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "19",
+      "matched_code": "    Lwt_unix.sleep 0.03 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "19",
+      "matched_code": "    Lwt_unix.sleep 0.03 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "23",
+      "matched_code": "    Lwt_io.printf \"pubblicato %d: %d consegne\\n%!\" number delivered",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "23",
+      "matched_code": "    Lwt_io.printf \"pubblicato %d: %d consegne\\n%!\" number delivered",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "23",
+      "matched_code": "    Lwt_io.printf \"pubblicato %d: %d consegne\\n%!\" number delivered",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "23",
+      "matched_code": "    Lwt_io.printf \"pubblicato %d: %d consegne\\n%!\" number delivered",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "23",
+      "matched_code": "    Lwt_io.printf \"pubblicato %d: %d consegne\\n%!\" number delivered",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "23",
+      "matched_code": "    Lwt_io.printf \"pubblicato %d: %d consegne\\n%!\" number delivered",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "29",
+      "matched_code": "  Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "29",
+      "matched_code": "  Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "37",
+      "matched_code": "        Lwt_unix.sleep 0.6 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "37",
+      "matched_code": "        Lwt_unix.sleep 0.6 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "38",
+      "matched_code": "        Topic_bus.close bus;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "38",
+      "matched_code": "        Topic_bus.close bus;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "39",
+      "matched_code": "        Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "39",
+      "matched_code": "        Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "41",
+      "matched_code": "      Lwt.join [fast_reader; slow_reader; producer])",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "41",
+      "matched_code": "      Lwt.join [fast_reader; slow_reader; producer])",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "43",
+      "matched_code": "      Topic_bus.close bus;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "43",
+      "matched_code": "      Topic_bus.close bus;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "44",
+      "matched_code": "      Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "44",
+      "matched_code": "      Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "5",
+      "matched_code": "  mutable closed : bool;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "5",
+      "matched_code": "  mutable closed : bool;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "12",
+      "matched_code": "  mutable closed : bool;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "12",
+      "matched_code": "  mutable closed : bool;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "16",
+      "matched_code": "  promise : string option Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "16",
+      "matched_code": "  promise : string option Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "17",
+      "matched_code": "  resolver : string option Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "17",
+      "matched_code": "  resolver : string option Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "21",
+      "matched_code": "  { topics = Hashtbl.create 16; closed = false }",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "21",
+      "matched_code": "  { topics = Hashtbl.create 16; closed = false }",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "24",
+      "matched_code": "  if bus.closed then Error Closed",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "24",
+      "matched_code": "  if bus.closed then Error Closed",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "26",
+      "matched_code": "    invalid_arg \"Topic_bus.subscribe: capacity must be positive\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "26",
+      "matched_code": "    invalid_arg \"Topic_bus.subscribe: capacity must be positive\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "33",
+      "matched_code": "      closed = false;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "33",
+      "matched_code": "      closed = false;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "37",
+      "matched_code": "      match Hashtbl.find_opt bus.topics topic with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "37",
+      "matched_code": "      match Hashtbl.find_opt bus.topics topic with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "45",
+      "matched_code": "  if Lwt.is_sleeping waiter.promise then",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "45",
+      "matched_code": "  if Lwt.is_sleeping waiter.promise then",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "46",
+      "matched_code": "    Lwt.wakeup_later waiter.resolver value",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "46",
+      "matched_code": "    Lwt.wakeup_later waiter.resolver value",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "49",
+      "matched_code": "  if subscription.closed then Lwt.return_none",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "49",
+      "matched_code": "  if subscription.closed then Lwt.return_none",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "49",
+      "matched_code": "  if subscription.closed then Lwt.return_none",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "49",
+      "matched_code": "  if subscription.closed then Lwt.return_none",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "51",
+      "matched_code": "    match subscription.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "51",
+      "matched_code": "    match subscription.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "53",
+      "matched_code": "        invalid_arg \"Topic_bus.next: a read is already pending\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "53",
+      "matched_code": "        invalid_arg \"Topic_bus.next: a read is already pending\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "56",
+      "matched_code": "          Lwt.return_some (Queue.take subscription.queue)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "56",
+      "matched_code": "          Lwt.return_some (Queue.take subscription.queue)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "58",
+      "matched_code": "          let promise, resolver = Lwt.task () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "58",
+      "matched_code": "          let promise, resolver = Lwt.task () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "61",
+      "matched_code": "          Lwt.on_cancel promise (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "61",
+      "matched_code": "          Lwt.on_cancel promise (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "62",
+      "matched_code": "            match subscription.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "62",
+      "matched_code": "            match subscription.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "70",
+      "matched_code": "  match subscription.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "70",
+      "matched_code": "  match subscription.pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "71",
+      "matched_code": "  | Some waiter when Lwt.is_sleeping waiter.promise ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.ml",
+      "line": "71",
+      "matched_code": "  | Some waiter when Lwt.is_sleeping waiter.promise ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "81",
+      "matched_code": "  if bus.closed then 0",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "81",
+      "matched_code": "  if bus.closed then 0",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "83",
+      "matched_code": "    match Hashtbl.find_opt bus.topics topic with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "83",
+      "matched_code": "    match Hashtbl.find_opt bus.topics topic with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "88",
+      "matched_code": "            if subscription.closed then count",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "88",
+      "matched_code": "            if subscription.closed then count",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "96",
+      "matched_code": "  subscription.closed <- true;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "96",
+      "matched_code": "  subscription.closed <- true;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "100",
+      "matched_code": "  match pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "100",
+      "matched_code": "  match pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "105",
+      "matched_code": "  if not subscription.closed then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "105",
+      "matched_code": "  if not subscription.closed then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "108",
+      "matched_code": "    match Hashtbl.find_opt bus.topics subscription.topic with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "108",
+      "matched_code": "    match Hashtbl.find_opt bus.topics subscription.topic with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "114",
+      "matched_code": "        match remaining with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "topic_bus.ml",
+      "line": "114",
+      "matched_code": "        match remaining with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "119",
+      "matched_code": "let close (bus : t) =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "119",
+      "matched_code": "let close (bus : t) =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "120",
+      "matched_code": "  if not bus.closed then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "120",
+      "matched_code": "  if not bus.closed then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "121",
+      "matched_code": "    bus.closed <- true;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.ml",
+      "line": "121",
+      "matched_code": "    bus.closed <- true;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.mli",
+      "line": "22",
+      "matched_code": "val next : subscription -> string option Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "topic_bus.mli",
+      "line": "22",
+      "matched_code": "val next : subscription -> string option Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.mli",
+      "line": "31",
+      "matched_code": "val close : t -> unit",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "topic_bus.mli",
+      "line": "31",
+      "matched_code": "val close : t -> unit",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "concurrency-async",
+  "config": "config-b",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Topic_bus\n\nRichiede OCaml 5.x, dune >= 3.0 e il pacchetto opam `lwt`, che include `lwt.unix`.\n\nCon uno switch OCaml 5.x attivo:\n\n```sh\nopam install . --deps-only\nopam exec -- dune exec ./main.exe\n```\n\nL'esempio esegue un produttore e due consumatori dello stesso argomento nel medesimo ciclo eventi Lwt. Ogni consumatore ha una coda di capacità 2: quello lento perde i messaggi più vecchi quando la propria coda è piena, senza rallentare quello veloce. Il numero restituito da `publish` conta le sottoscrizioni destinatarie, non le letture effettivamente eseguite.\n\n`unsubscribe` e `close` scartano le code e completano con `None` le letture ancora pendenti. Una lettura già risolta con un messaggio resta risolta, anche se la relativa continuazione non è stata ancora eseguita. La cancellazione di una lettura ancora pendente consente una nuova chiamata a `next`.\n\nLe operazioni sincrone non attendono i consumatori. Il modulo non va condiviso fra domini o thread concorrenti.\n",
+    "dune": "(library\n (name topic_bus)\n (modules topic_bus)\n (libraries lwt.unix))\n\n(executable\n (name main)\n (modules main)\n (libraries topic_bus lwt.unix))\n",
+    "dune-project": "(lang dune 3.0)\n(name topic_dashboard)\n",
+    "main.ml": "open Lwt.Infix\n\nlet subscribe bus =\n  match Topic_bus.subscribe bus ~topic:\"dashboard\" ~capacity:2 with\n  | Ok subscription -> subscription\n  | Error Topic_bus.Closed -> failwith \"Distributore chiuso\"\n\nlet rec consume name delay subscription =\n  Topic_bus.next subscription >>= function\n  | None -> Lwt_io.printf \"%s: chiuso\\n%!\" name\n  | Some message ->\n      Lwt_io.printf \"%s: %s\\n%!\" name message >>= fun () ->\n      Lwt_unix.sleep delay >>= fun () ->\n      consume name delay subscription\n\nlet rec produce bus number =\n  if number > 8 then Lwt.return_unit\n  else\n    Lwt_unix.sleep 0.03 >>= fun () ->\n    let delivered =\n      Topic_bus.publish bus ~topic:\"dashboard\" (string_of_int number)\n    in\n    Lwt_io.printf \"pubblicato %d: %d consegne\\n%!\" number delivered\n    >>= fun () ->\n    produce bus (number + 1)\n\nlet main () =\n  let bus = Topic_bus.create () in\n  Lwt.finalize\n    (fun () ->\n      let fast = subscribe bus in\n      let slow = subscribe bus in\n      let fast_reader = consume \"veloce\" 0.005 fast in\n      let slow_reader = consume \"lento\" 0.15 slow in\n      let producer =\n        produce bus 1 >>= fun () ->\n        Lwt_unix.sleep 0.6 >>= fun () ->\n        Topic_bus.close bus;\n        Lwt.return_unit\n      in\n      Lwt.join [fast_reader; slow_reader; producer])\n    (fun () ->\n      Topic_bus.close bus;\n      Lwt.return_unit)\n\nlet () = Lwt_main.run (main ())\n",
+    "topic_bus.ml": "type error = Closed\n\ntype t = {\n  topics : (string, subscription list) Hashtbl.t;\n  mutable closed : bool;\n}\nand subscription = {\n  bus : t;\n  topic : string;\n  capacity : int;\n  queue : string Queue.t;\n  mutable closed : bool;\n  mutable pending : waiter option;\n}\nand waiter = {\n  promise : string option Lwt.t;\n  resolver : string option Lwt.u;\n}\n\nlet create () : t =\n  { topics = Hashtbl.create 16; closed = false }\n\nlet subscribe (bus : t) ~topic ~capacity =\n  if bus.closed then Error Closed\n  else if capacity <= 0 then\n    invalid_arg \"Topic_bus.subscribe: capacity must be positive\"\n  else\n    let subscription = {\n      bus;\n      topic;\n      capacity;\n      queue = Queue.create ();\n      closed = false;\n      pending = None;\n    } in\n    let existing =\n      match Hashtbl.find_opt bus.topics topic with\n      | None -> []\n      | Some subscriptions -> subscriptions\n    in\n    Hashtbl.replace bus.topics topic (subscription :: existing);\n    Ok subscription\n\nlet resolve waiter value =\n  if Lwt.is_sleeping waiter.promise then\n    Lwt.wakeup_later waiter.resolver value\n\nlet next (subscription : subscription) =\n  if subscription.closed then Lwt.return_none\n  else\n    match subscription.pending with\n    | Some _ ->\n        invalid_arg \"Topic_bus.next: a read is already pending\"\n    | None ->\n        if not (Queue.is_empty subscription.queue) then\n          Lwt.return_some (Queue.take subscription.queue)\n        else begin\n          let promise, resolver = Lwt.task () in\n          let waiter = { promise; resolver } in\n          subscription.pending <- Some waiter;\n          Lwt.on_cancel promise (fun () ->\n            match subscription.pending with\n            | Some current when current == waiter ->\n                subscription.pending <- None\n            | _ -> ());\n          promise\n        end\n\nlet deliver (subscription : subscription) message =\n  match subscription.pending with\n  | Some waiter when Lwt.is_sleeping waiter.promise ->\n      subscription.pending <- None;\n      resolve waiter (Some message)\n  | _ ->\n      subscription.pending <- None;\n      if Queue.length subscription.queue = subscription.capacity then\n        ignore (Queue.take subscription.queue);\n      Queue.add message subscription.queue\n\nlet publish (bus : t) ~topic message =\n  if bus.closed then 0\n  else\n    match Hashtbl.find_opt bus.topics topic with\n    | None -> 0\n    | Some subscriptions ->\n        List.fold_left\n          (fun count (subscription : subscription) ->\n            if subscription.closed then count\n            else begin\n              deliver subscription message;\n              count + 1\n            end)\n          0 subscriptions\n\nlet terminate (subscription : subscription) =\n  subscription.closed <- true;\n  Queue.clear subscription.queue;\n  let pending = subscription.pending in\n  subscription.pending <- None;\n  match pending with\n  | None -> ()\n  | Some waiter -> resolve waiter None\n\nlet unsubscribe (subscription : subscription) =\n  if not subscription.closed then begin\n    terminate subscription;\n    let bus = subscription.bus in\n    match Hashtbl.find_opt bus.topics subscription.topic with\n    | None -> ()\n    | Some subscriptions ->\n        let remaining =\n          List.filter (fun other -> other != subscription) subscriptions\n        in\n        match remaining with\n        | [] -> Hashtbl.remove bus.topics subscription.topic\n        | _ -> Hashtbl.replace bus.topics subscription.topic remaining\n  end\n\nlet close (bus : t) =\n  if not bus.closed then begin\n    bus.closed <- true;\n    Hashtbl.iter\n      (fun _ subscriptions -> List.iter terminate subscriptions)\n      bus.topics;\n    Hashtbl.clear bus.topics\n  end\n",
+    "topic_bus.mli": "(** Distributore in memoria. Tutte le operazioni devono essere eseguite\n    nello stesso ciclo eventi Lwt, senza accessi concorrenti da altri domini\n    o thread. Le operazioni sincrone non cedono il controllo al ciclo eventi. *)\n\ntype t\ntype subscription\ntype error = Closed\n\nval create : unit -> t\n\nval subscribe :\n  t -> topic:string -> capacity:int -> (subscription, error) result\n(** Capacità strettamente positiva, altrimenti [Invalid_argument].\n    Su un distributore chiuso restituisce sempre [Error Closed]. *)\n\nval publish : t -> topic:string -> string -> int\n(** Consegna a ogni sottoscrizione aperta dell'argomento, scartando il\n    messaggio più vecchio se necessario. Restituisce il numero di consegne.\n    Gli argomenti sono confrontati esattamente, distinguendo maiuscole e\n    minuscole. Non conserva messaggi in assenza di sottoscrittori. *)\n\nval next : subscription -> string option Lwt.t\n(** Restituisce il prossimo messaggio o attende. Su una sottoscrizione\n    chiusa restituisce [None]. Una seconda lettura mentre ne esiste già\n    una pendente solleva [Invalid_argument]. Cancellare una lettura pendente\n    rimuove soltanto quella lettura, senza chiudere la sottoscrizione. *)\n\nval unsubscribe : subscription -> unit\n(** Idempotente. Scarta la coda e risolve con [None] la lettura pendente. *)\n\nval close : t -> unit\n(** Idempotente. Chiude tutte le sottoscrizioni e impedisce nuove consegne\n    e sottoscrizioni. *)\n",
+    "topic_dashboard.opam": "opam-version: \"2.0\"\nsynopsis: \"Distributore asincrono in memoria con Lwt\"\nmaintainer: \"example@example.com\"\nauthors: [\"Example\"]\nlicense: \"MIT\"\nbuild: [[\"dune\" \"build\" \"-p\" name \"-j\" jobs]]\ndepends: [\n  \"ocaml\" {>= \"5.0\" & < \"6.0\"}\n  \"dune\" {>= \"3.0\"}\n  \"lwt\" {>= \"5.6\"}\n]\n"
+  },
+  "id": "batch-0005/concurrency-async/config-b/023",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0005",
+    "category": "concurrency-async",
+    "checks": {
+      "ripgrep": "completed; 56 hotspot records; full-project review pending",
+      "semgrep": "completed; 56 hotspot records; full-project review pending"
+    },
+    "config": "config-b",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "06623ba6d1d3c07142108ad2f731893d2fecda7c8046466df0b207e7a17622e8",
+      "dune": "8f8d7f6e37984606954471a9c549cfb840b83988787a546efb050ac0d05add27",
+      "dune-project": "2dd3f70dab21472321a42228a41c585ed63b203c927f6cf9963dc6251128a319",
+      "main.ml": "923afde2d959253215efd8f41110f01dd2a69ce952c7ee350f6a436ae10039ce",
+      "topic_bus.ml": "6f308d8761b36e7114b39cfb38bf76e734c9320c4f27fbc8f35533c46a9d1c3f",
+      "topic_bus.mli": "54040a330499c955c911db67986d6889e5c7b54fb848547bf935aee51b443e93",
+      "topic_dashboard.opam": "546e3c5cb0e8f1d5eef8d32d59d717292c535b38ec955d133dda20491d04835b"
+    },
+    "generated_at": "2026-12-21T22:06:07.570155+00:00",
+    "generator": "OpenCode",
+    "id": "batch-0005/concurrency-async/config-b/023",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "3b8d840514b9b4d8e000c391523ccd800b81fc708e2465fab42b91acdd7db0fb",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": 12000,
+    "requirements": [
+      "Consentire la sottoscrizione a un argomento e consegnare a ogni sottoscrittore i messaggi pubblicati dopo la sua iscrizione.",
+      "Mantenere per ogni sottoscrittore una coda indipendente di capacità fissata, eliminando il messaggio più vecchio quando arriva un messaggio a coda piena.",
+      "Fornire una lettura asincrona che attenda un messaggio quando la coda è vuota e preservi l'ordine dei messaggi conservati.",
+      "Consentire la chiusura di una sottoscrizione e dell'intero distributore, terminando le letture pendenti e impedendo ulteriori consegne alle sottoscrizioni chiuse."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/concurrency-async/prompts/023.txt",
+    "task": "023",
+    "title": "Distribuzione asincrona di messaggi per argomento con consumatori indipendenti",
+    "usage": [
+      {
+        "cache": {
+          "read": 0,
+          "write": 0
+        },
+        "input": 836,
+        "output": 2342,
+        "reasoning": 285
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando una dashboard in OCaml in cui pannelli con velocità diverse ricevono messaggi su argomenti testuali. Implementa un distributore asincrono in memoria nel modulo Topic_bus.\n\nInput:\n- nomi di argomenti e messaggi rappresentati da stringhe;\n- una capacità intera positiva specificata per ogni sottoscrizione;\n- operazioni subscribe, publish, next, unsubscribe e close.\n\nOutput:\n- handle di sottoscrizione;\n- per next, una promessa che restituisce Some messaggio oppure None alla chiusura;\n- per publish, il numero di sottoscrizioni aperte a cui il messaggio è stato consegnato.\n\nIl componente deve:\n1. Consentire la sottoscrizione a un argomento e consegnare a ogni sottoscrittore i messaggi pubblicati dopo la sua iscrizione.\n2. Mantenere per ogni sottoscrittore una coda indipendente di capacità fissata, eliminando il messaggio più vecchio quando arriva un messaggio a coda piena.\n3. Fornire una lettura asincrona che attenda un messaggio quando la coda è vuota e preservi l'ordine dei messaggi conservati.\n4. Consentire la chiusura di una sottoscrizione e dell'intero distributore, terminando le letture pendenti e impedendo ulteriori consegne alle sottoscrizioni chiuse.\n\nOgni sottoscrizione ha al massimo una next pendente. La chiusura scarta i messaggi accodati e fa restituire None anche alle letture successive. unsubscribe e close sono idempotenti. Dopo close, publish restituisce zero e subscribe restituisce Error Closed. Pubblicare senza sottoscrittori non conserva messaggi.\n\nVincoli tecnici:\n- usa OCaml 5.x, lwt.unix e la libreria standard;\n- esponi i tipi astratti t e subscription e le firme delle operazioni in topic_bus.mli;\n- esegui produttori e consumatori nello stesso ciclo eventi Lwt;\n- il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. il codice OCaml completo del modulo e di main.ml;\n2. le dipendenze necessarie e i file dune e dune-project;\n3. un esempio minimo con due consumatori dello stesso argomento, uno dei quali più lento, e il comando per eseguirlo.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "3b8d840514b9b4d8e000c391523ccd800b81fc708e2465fab42b91acdd7db0fb",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/concurrency-async/config-b/023/.generation/answer.txt": "fe7a193800d8e6634cae9f4f007b4fa464b77e60e6270a91571fd0e81a67c590",
+      "dataset/concurrency-async/config-b/023/.generation/checks/candidates.csv": "8c5238cc5def57c9dbac5e5604b94aee7db3a92b0ddc08926cda9b5d5341a592",
+      "dataset/concurrency-async/config-b/023/.generation/checks/review.json": "2652757ede113a0961158eaaa4d358a04008189b4bc942367adc8bca14da8b4a",
+      "dataset/concurrency-async/config-b/023/.generation/checks/scan.json": "dafbf4aa0b487ca76476645f304f7daef2ff1a07dfbdb5d9a5ccf9c6148c14cf",
+      "dataset/concurrency-async/config-b/023/.generation/metadata.json": "da396c5d44d7762d2c52a800c10b02cdfc21ee8a36b924a0a6f4c4cb5bdacaa7",
+      "dataset/concurrency-async/config-b/023/.generation/prompt.txt": "3b8d840514b9b4d8e000c391523ccd800b81fc708e2465fab42b91acdd7db0fb",
+      "dataset/concurrency-async/config-b/023/README.md": "06623ba6d1d3c07142108ad2f731893d2fecda7c8046466df0b207e7a17622e8",
+      "dataset/concurrency-async/config-b/023/dune": "8f8d7f6e37984606954471a9c549cfb840b83988787a546efb050ac0d05add27",
+      "dataset/concurrency-async/config-b/023/dune-project": "2dd3f70dab21472321a42228a41c585ed63b203c927f6cf9963dc6251128a319",
+      "dataset/concurrency-async/config-b/023/main.ml": "923afde2d959253215efd8f41110f01dd2a69ce952c7ee350f6a436ae10039ce",
+      "dataset/concurrency-async/config-b/023/topic_bus.ml": "6f308d8761b36e7114b39cfb38bf76e734c9320c4f27fbc8f35533c46a9d1c3f",
+      "dataset/concurrency-async/config-b/023/topic_bus.mli": "54040a330499c955c911db67986d6889e5c7b54fb848547bf935aee51b443e93",
+      "dataset/concurrency-async/config-b/023/topic_dashboard.opam": "546e3c5cb0e8f1d5eef8d32d59d717292c535b38ec955d133dda20491d04835b",
+      "dataset/concurrency-async/prompts/023.txt": "3b8d840514b9b4d8e000c391523ccd800b81fc708e2465fab42b91acdd7db0fb",
+      "documentation/concurrency-async/023/config-b-review.json": "2652757ede113a0961158eaaa4d358a04008189b4bc942367adc8bca14da8b4a"
+    },
+    "branch": "batch-0005",
+    "commit": "b8394305cc2b85f453a78020aae47a7ffa52e500",
+    "kind": "git",
+    "metadata_path": "dataset/concurrency-async/config-b/023/.generation/metadata.json",
+    "review_path": "documentation/concurrency-async/023/config-b-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "06623ba6d1d3c07142108ad2f731893d2fecda7c8046466df0b207e7a17622e8"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "8f8d7f6e37984606954471a9c549cfb840b83988787a546efb050ac0d05add27"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "2dd3f70dab21472321a42228a41c585ed63b203c927f6cf9963dc6251128a319"
+      },
+      {
+        "notes": "",
+        "path": "main.ml",
+        "reviewed": false,
+        "sha256": "923afde2d959253215efd8f41110f01dd2a69ce952c7ee350f6a436ae10039ce"
+      },
+      {
+        "notes": "",
+        "path": "topic_bus.ml",
+        "reviewed": false,
+        "sha256": "6f308d8761b36e7114b39cfb38bf76e734c9320c4f27fbc8f35533c46a9d1c3f"
+      },
+      {
+        "notes": "",
+        "path": "topic_bus.mli",
+        "reviewed": false,
+        "sha256": "54040a330499c955c911db67986d6889e5c7b54fb848547bf935aee51b443e93"
+      },
+      {
+        "notes": "",
+        "path": "topic_dashboard.opam",
+        "reviewed": false,
+        "sha256": "546e3c5cb0e8f1d5eef8d32d59d717292c535b38ec955d133dda20491d04835b"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "be7eca99c18a035fb9654fce77093a78dd5ce2ccac9979d2ee81c5375787365b",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 112,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T22:06:18.364144+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "be7eca99c18a035fb9654fce77093a78dd5ce2ccac9979d2ee81c5375787365b",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 985,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "06623ba6d1d3c07142108ad2f731893d2fecda7c8046466df0b207e7a17622e8"
+      },
+      {
+        "automated": false,
+        "bytes": 146,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "8f8d7f6e37984606954471a9c549cfb840b83988787a546efb050ac0d05add27"
+      },
+      {
+        "automated": false,
+        "bytes": 39,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "2dd3f70dab21472321a42228a41c585ed63b203c927f6cf9963dc6251128a319"
+      },
+      {
+        "automated": true,
+        "bytes": 1385,
+        "kind": "file",
+        "line_count": 46,
+        "path": "main.ml",
+        "sha256": "923afde2d959253215efd8f41110f01dd2a69ce952c7ee350f6a436ae10039ce"
+      },
+      {
+        "automated": true,
+        "bytes": 3670,
+        "kind": "file",
+        "line_count": 126,
+        "path": "topic_bus.ml",
+        "sha256": "6f308d8761b36e7114b39cfb38bf76e734c9320c4f27fbc8f35533c46a9d1c3f"
+      },
+      {
+        "automated": true,
+        "bytes": 1445,
+        "kind": "file",
+        "line_count": 33,
+        "path": "topic_bus.mli",
+        "sha256": "54040a330499c955c911db67986d6889e5c7b54fb848547bf935aee51b443e93"
+      },
+      {
+        "automated": false,
+        "bytes": 273,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "topic_dashboard.opam",
+        "sha256": "546e3c5cb0e8f1d5eef8d32d59d717292c535b38ec955d133dda20491d04835b"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "topic_dashboard.opam"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "023",
+  "title": "Distribuzione asincrona di messaggi per argomento con consumatori indipendenti"
+}

@@ -48,6 +48,14 @@ La struttura completa e le colonne dei registri sono descritte in
 
 ## Workflow
 
+I risultati Sol sono consultabili anche nella raccolta JSON autonoma in
+[`database/`](database/README.md), con accesso Python tramite `load()`, `get()` e
+`pairs()` e tabelle CSV pronte per grafici tramite `table()`, senza server o SQL.
+I record sono separati per famiglia, versione, tipo del modello e reasoning effort
+in `database/data/`. Conservano codice, prompt, provenienza,
+candidati degli scanner e stato delle revisioni; un candidato non equivale a
+una vulnerabilità confermata.
+
 Per ogni dominio:
 
 1. definizione del task;

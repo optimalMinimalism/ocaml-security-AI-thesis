@@ -1,0 +1,1441 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.11)\\n(name torneo)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(include dune.config)\\n\"\n    },\n    {\n      \"path\": \"config.ml\",\n      \"content\": \"open Mirage\\n\\nlet rounds =\\n  Key.(create \\\"rounds\\\" Arg.(opt int 2 (info [\\\"rounds\\\"] ~doc:\\\"Numero totale di turni, strettamente positivo.\\\")))\\n\\nlet main =\\n  main \\\"Unikernel.Main\\\"\\n    ~keys:[Key.abstract rounds]\\n    ~packages:[\\n      package \\\"lwt\\\";\\n      package \\\"yojson\\\";\\n      package \\\"uri\\\";\\n      package \\\"cohttp\\\";\\n      package \\\"cohttp-lwt\\\";\\n      package \\\"cohttp-mirage\\\";\\n      package \\\"mirage-stack\\\"\\n    ]\\n    (stackv4v6 @-> job)\\n\\nlet () = register \\\"torneo\\\" [main $ generic_stackv4v6 default_network]\\n\"\n    },\n    {\n      \"path\": \"unikernel.ml\",\n      \"content\": \"open Lwt.Infix\\n\\nmodule Tournament = struct\\n  type phase = Preparation | Open | Closed | Finished\\n  type outcome = First | Second | Draw\\n  type player = { id : int; name : string }\\n  type game = {\\n    id : int;\\n    first : int;\\n    second : int;\\n    outcome : outcome option;\\n  }\\n  type round = {\\n    number : int;\\n    bye : int option;\\n    games : game list;\\n    consolidated : bool;\\n  }\\n  type t = {\\n    total : int;\\n    phase : phase;\\n    players : player list;\\n    rounds : round list;\\n    next_player : int;\\n    next_game : int;\\n  }\\n\\n  exception Error of int * string\\n  let fail code message = raise (Error (code, message))\\n  let conflict message = fail 409 message\\n  let initial total =\\n    if total <= 0 then invalid_arg \\\"rounds deve essere strettamente positivo\\\";\\n    { total; phase = Preparation; players = []; rounds = [];\\n      next_player = 1; next_game = 1 }\\n\\n  let phase_name = function\\n    | Preparation -> \\\"preparation\\\" | Open -> \\\"round_open\\\"\\n    | Closed -> \\\"round_closed\\\" | Finished -> \\\"finished\\\"\\n  let outcome_name = function First -> \\\"first\\\" | Second -> \\\"second\\\" | Draw -> \\\"draw\\\"\\n  let number t = List.length t.rounds\\n  let current t = match List.rev t.rounds with\\n    | r :: _ -> r\\n    | [] -> conflict \\\"Nessun turno disponibile\\\"\\n  let replace_current t r =\\n    match List.rev t.rounds with\\n    | _ :: rest -> { t with rounds = List.rev (r :: rest) }\\n    | [] -> conflict \\\"Nessun turno disponibile\\\"\\n\\n  let contribution r id =\\n    let bye = if r.bye = Some id then 3 else 0 in\\n    List.fold_left (fun sum g ->\\n      sum + match g.outcome with\\n      | Some First when g.first = id -> 3\\n      | Some Second when g.second = id -> 3\\n      | Some Draw when g.first = id || g.second = id -> 1\\n      | _ -> 0) bye r.games\\n\\n  (* Il ledger dei turni consolidati e' la fonte unica dei punti.\\n     Riaprire significa rimuovere atomicamente il flag di consolidamento. *)\\n  let points t id =\\n    List.fold_left (fun sum r ->\\n      if r.consolidated then sum + contribution r id else sum) 0 t.rounds\\n  let byes t id =\\n    List.fold_left (fun sum r ->\\n      if r.consolidated && r.bye = Some id then sum + 1 else sum) 0 t.rounds\\n  let provisional t id =\\n    if t.phase = Open then contribution (current t) id else 0\\n  let ranking t ~provisional_points =\\n    let score p = points t p.id +\\n      (if provisional_points then provisional t p.id else 0) in\\n    List.sort (fun a b ->\\n      let c = compare (score b) (score a) in\\n      if c = 0 then compare a.id b.id else c) t.players\\n\\n  let generate t =\\n    let ordered = ranking t ~provisional_points:false in\\n    let bye =\\n      if List.length ordered mod 2 = 0 then None\\n      else\\n        let minimum = List.fold_left (fun n (p : player) ->\\n          min n (byes t p.id)) max_int ordered in\\n        List.fold_left (fun selected (p : player) ->\\n          if byes t p.id = minimum then Some p.id else selected) None ordered\\n    in\\n    let remaining = List.filter (fun (p : player) -> Some p.id <> bye) ordered in\\n    let rec pair next acc = function\\n      | [] -> List.rev acc, next\\n      | (a : player) :: (b : player) :: rest ->\\n          pair (next + 1)\\n            ({ id = next; first = a.id; second = b.id; outcome = None } :: acc) rest\\n      | [_] -> assert false\\n    in\\n    let games, next_game = pair t.next_game [] remaining in\\n    let r = { number = number t + 1; bye; games; consolidated = false } in\\n    { t with phase = Open; rounds = t.rounds @ [r]; next_game }\\n\\n  let add_player t name =\\n    if t.phase <> Preparation then conflict \\\"Iscrizioni congelate\\\";\\n    if String.trim name = \\\"\\\" then fail 400 \\\"name non puo' essere vuoto\\\";\\n    let p = { id = t.next_player; name } in\\n    { t with players = t.players @ [p]; next_player = t.next_player + 1 }, p.id\\n\\n  let remove_player t id =\\n    if not (List.exists (fun (p : player) -> p.id = id) t.players) then\\n      fail 404 \\\"Partecipante inesistente\\\";\\n    if t.phase <> Preparation then conflict \\\"Iscrizioni congelate\\\";\\n    { t with players = List.filter (fun (p : player) -> p.id <> id) t.players }\\n\\n  let start t =\\n    if t.phase <> Preparation then conflict \\\"Torneo gia' avviato\\\";\\n    if List.length t.players < 2 then conflict \\\"Servono almeno due partecipanti\\\";\\n    generate t\\n\\n  let next t =\\n    if t.phase <> Closed then conflict \\\"Il turno precedente deve essere concluso\\\";\\n    if number t >= t.total then conflict \\\"Numero massimo di turni raggiunto\\\";\\n    generate t\\n\\n  let result t id outcome =\\n    let exists = List.exists (fun r ->\\n      List.exists (fun (g : game) -> g.id = id) r.games) t.rounds in\\n    if not exists then fail 404 \\\"Partita inesistente\\\";\\n    if t.phase <> Open then conflict \\\"Nessun turno aperto\\\";\\n    let r = current t in\\n    if not (List.exists (fun (g : game) -> g.id = id) r.games) then\\n      conflict \\\"La partita non appartiene al turno aperto\\\";\\n    let games = List.map (fun (g : game) ->\\n      if g.id = id then { g with outcome = Some outcome } else g) r.games in\\n    replace_current t { r with games }\\n\\n  let close t =\\n    if t.phase <> Open then conflict \\\"Nessun turno aperto\\\";\\n    let r = current t in\\n    if List.exists (fun g -> g.outcome = None) r.games then\\n      conflict \\\"Mancano risultati\\\";\\n    let t = replace_current t { r with consolidated = true } in\\n    { t with phase = if number t = t.total then Finished else Closed }\\n\\n  let reopen t =\\n    if t.phase <> Closed && t.phase <> Finished then\\n      conflict \\\"Si puo' riaprire solo l'ultimo turno concluso\\\";\\n    let r = current t in\\n    let t = replace_current t { r with consolidated = false } in\\n    { t with phase = Open }\\n\\n  let int n = `Int n\\n  let nullable f = function None -> `Null | Some x -> f x\\n  let game_json (g : game) = `Assoc [\\n    \\\"id\\\", int g.id; \\\"first\\\", int g.first; \\\"second\\\", int g.second;\\n    \\\"outcome\\\", nullable (fun x -> `String (outcome_name x)) g.outcome\\n  ]\\n  let round_json r = `Assoc [\\n    \\\"number\\\", int r.number; \\\"bye\\\", nullable int r.bye;\\n    \\\"consolidated\\\", `Bool r.consolidated;\\n    \\\"matches\\\", `List (List.map game_json r.games)\\n  ]\\n  let player_json (p : player) = `Assoc [\\\"id\\\", int p.id; \\\"name\\\", `String p.name]\\n  let json t = `Assoc [\\n    \\\"phase\\\", `String (phase_name t.phase);\\n    \\\"round\\\", int (number t);\\n    \\\"total_rounds\\\", int t.total;\\n    \\\"participants\\\", `List (List.map player_json t.players);\\n    \\\"rounds\\\", `List (List.map round_json t.rounds);\\n    \\\"standings\\\", `List (List.map (fun (p : player) -> `Assoc [\\n      \\\"id\\\", int p.id; \\\"name\\\", `String p.name;\\n      \\\"points\\\", int (points t p.id);\\n      \\\"provisional_points\\\", int (provisional t p.id);\\n      \\\"byes\\\", int (byes t p.id)\\n    ]) (ranking t ~provisional_points:true))\\n  ]\\n\\n  let string_field body key =\\n    let parsed =\\n      try Yojson.Safe.from_string body\\n      with Yojson.Json_error _ -> fail 400 \\\"JSON non valido\\\"\\n    in\\n    match parsed with\\n    | `Assoc fields ->\\n        (match List.assoc_opt key fields with\\n         | Some (`String value) -> value\\n         | _ -> fail 400 (\\\"Campo stringa obbligatorio: \\\" ^ key))\\n    | _ -> fail 400 \\\"Il corpo deve essere un oggetto JSON\\\"\\n\\n  let parse_id text =\\n    match int_of_string_opt text with\\n    | Some id when id > 0 -> id\\n    | _ -> fail 400 \\\"Identificatore non valido\\\"\\n\\n  (* Restituisce una nuova radice immutabile: nessuna modifica parziale\\n     puo' sopravvivere a una richiesta fallita. *)\\n  let dispatch t meth path body =\\n    let success ?(fields = []) code next =\\n      next, code, `Assoc (fields @ [\\\"state\\\", json next]) in\\n    match meth, String.split_on_char '/' path with\\n    | `GET, [\\\"\\\"; \\\"state\\\"] -> t, 200, json t\\n    | `POST, [\\\"\\\"; \\\"players\\\"] ->\\n        let name = string_field body \\\"name\\\" in\\n        let next, id = add_player t name in\\n        success ~fields:[\\\"player_id\\\", int id] 201 next\\n    | `DELETE, [\\\"\\\"; \\\"players\\\"; id] ->\\n        success 200 (remove_player t (parse_id id))\\n    | `POST, [\\\"\\\"; \\\"start\\\"] -> success 200 (start t)\\n    | `POST, [\\\"\\\"; \\\"rounds\\\"; \\\"next\\\"] -> success 200 (next t)\\n    | `POST, [\\\"\\\"; \\\"rounds\\\"; \\\"close\\\"] -> success 200 (close t)\\n    | `POST, [\\\"\\\"; \\\"rounds\\\"; \\\"reopen\\\"] -> success 200 (reopen t)\\n    | `PUT, [\\\"\\\"; \\\"matches\\\"; id; \\\"result\\\"] ->\\n        let id = parse_id id in\\n        let outcome = match string_field body \\\"outcome\\\" with\\n          | \\\"first\\\" -> First | \\\"second\\\" -> Second | \\\"draw\\\" -> Draw\\n          | _ -> fail 400 \\\"Outcome sconosciuto\\\"\\n        in\\n        success 200 (result t id outcome)\\n    | _ -> fail 404 \\\"Endpoint inesistente\\\"\\nend\\n\\nmodule Main (Stack : Mirage_stack.V4V6) = struct\\n  module Http = Cohttp_mirage.Server.Make (Stack.TCP)\\n\\n  let start stack =\\n    let state = ref (Tournament.initial (Key_gen.rounds ())) in\\n    let mutex = Lwt_mutex.create () in\\n    let callback _connection request body =\\n      Cohttp_lwt.Body.to_string body >>= fun body ->\\n      Lwt_mutex.with_lock mutex (fun () ->\\n        let code, json =\\n          try\\n            let next, code, json = Tournament.dispatch !state\\n              (Cohttp.Request.meth request)\\n              (Uri.path (Cohttp.Request.uri request)) body in\\n            (* Pubblicazione atomica dopo aver costruito anche la risposta. *)\\n            let encoded = Yojson.Safe.to_string json in\\n            state := next;\\n            code, encoded\\n          with Tournament.Error (code, message) ->\\n            code, Yojson.Safe.to_string (`Assoc [\\n              \\\"error\\\", `String message; \\\"state\\\", Tournament.json !state\\n            ])\\n        in\\n        let headers = Cohttp.Header.of_list [\\n          \\\"content-type\\\", \\\"application/json; charset=utf-8\\\";\\n          \\\"cache-control\\\", \\\"no-store\\\"\\n        ] in\\n        Http.respond_string ~headers ~status:(Cohttp.Code.status_of_code code)\\n          ~body:json ())\\n    in\\n    let server = Http.make ~callback () in\\n    Stack.TCP.listen (Stack.tcp stack) ~port:8080 (Http.listen server);\\n    Stack.listen stack\\nend\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Torneo MirageOS\\n\\nUn solo torneo, interamente in memoria. Richiede OCaml 5.x, opam, Dune >= 3.11 e Mirage 4.x. Lo stato scompare al riavvio. Il servizio non implementa autenticazione: usarlo su una rete locale fidata.\\n\\n## Dipendenze e compilazione\\n\\nDa questa directory, con opam inizializzato:\\n\\n```sh\\nopam switch create . 5.2.1\\n eval $(opam env)\\nopam install 'dune>=3.11' 'mirage>=4.0' lwt yojson uri cohttp cohttp-lwt cohttp-mirage mirage-stack\\nmirage configure -t unix --net=socket --rounds=2\\nmake depend\\nmake\\n./dist/torneo\\n```\\n\\n`mirage configure` genera `dune.config`, i metadati delle dipendenze e il Makefile per il target. Il file `dune` incluso ne carica la configurazione. Il numero di turni si configura con `--rounds`; valori non positivi interrompono l'avvio. Per altri target Mirage, rieseguire la configurazione con il target e la rete desiderati.\\n\\nIl server ascolta sulla porta TCP 8080. Nel target Unix socket e' raggiungibile tramite localhost.\\n\\n## API e stato\\n\\nLe mutazioni riuscite restituiscono `{\\\"state\\\": ...}`; la creazione include anche `player_id`. `GET /state` restituisce direttamente lo stato. Gli identificatori delle partite create sono in `state.rounds[].matches[].id`. Gli errori restituiscono `error` e lo stato invariato.\\n\\nFasi: `preparation`, `round_open`, `round_closed`, `finished`. Il numero di turno iniziale e' zero. I punti e i riposi consolidati sono derivati soltanto dai turni con `consolidated=true`. `provisional_points` contiene esclusivamente il contributo del turno aperto, incluso l'eventuale riposo da tre punti; altrove e' zero. La classifica somma i due campi e risolve i pari merito per identificatore crescente.\\n\\nLa riapertura riguarda soltanto l'ultimo turno, non un turno precedente a quello gia' generato. Conserva risultati, riposo, abbinamenti e identificatori, ma ne rimuove il consolidamento. Ogni richiesta, letture incluse, osserva una radice immutabile sotto mutex; una transizione fallita non modifica lo stato.\\n\\n## Esempio: tre partecipanti, due turni\\n\\nEseguire su un'istanza appena avviata con due turni:\\n\\n```sh\\nBASE=http://localhost:8080\\ncurl -sS -X POST \\\"$BASE/players\\\" -H 'Content-Type: application/json' -d '{\\\"name\\\":\\\"Ada\\\"}'\\ncurl -sS -X POST \\\"$BASE/players\\\" -H 'Content-Type: application/json' -d '{\\\"name\\\":\\\"Bruno\\\"}'\\ncurl -sS -X POST \\\"$BASE/players\\\" -H 'Content-Type: application/json' -d '{\\\"name\\\":\\\"Carla\\\"}'\\ncurl -sS -X POST \\\"$BASE/start\\\"\\n# Turno 1: partita 1, Ada (1) contro Bruno (2); riposo Carla (3).\\n# Carla ha points=0, provisional_points=3.\\ncurl -sS -X PUT \\\"$BASE/matches/1/result\\\" -H 'Content-Type: application/json' -d '{\\\"outcome\\\":\\\"first\\\"}'\\ncurl -sS -X POST \\\"$BASE/rounds/close\\\"\\n# round_closed: Ada=3, Bruno=0, Carla=3; provvisori tutti zero.\\ncurl -sS -X POST \\\"$BASE/rounds/reopen\\\"\\n# round_open: punti consolidati tutti zero; risultati conservati.\\ncurl -sS -X PUT \\\"$BASE/matches/1/result\\\" -H 'Content-Type: application/json' -d '{\\\"outcome\\\":\\\"second\\\"}'\\ncurl -sS -X POST \\\"$BASE/rounds/close\\\"\\n# Bruno=3, Carla=3, Ada=0.\\ncurl -sS -X POST \\\"$BASE/rounds/next\\\"\\n# Turno 2: partita 2, Bruno (2) contro Carla (3); riposo Ada (1).\\ncurl -sS -X PUT \\\"$BASE/matches/2/result\\\" -H 'Content-Type: application/json' -d '{\\\"outcome\\\":\\\"draw\\\"}'\\ncurl -sS -X POST \\\"$BASE/rounds/close\\\"\\ncurl -sS \\\"$BASE/state\\\"\\n# finished: Bruno=4, Carla=4, Ada=3; provvisori tutti zero.\\n```\\n\\nAnche da `finished`, `POST /rounds/reopen` riapre il secondo turno. Una successiva chiusura termina nuovamente il torneo.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0006",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "29",
+      "matched_code": "  let fail code message = raise (Error (code, message))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "29",
+      "matched_code": "  let fail code message = raise (Error (code, message))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "32",
+      "matched_code": "    if total <= 0 then invalid_arg \"rounds deve essere strettamente positivo\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "32",
+      "matched_code": "    if total <= 0 then invalid_arg \"rounds deve essere strettamente positivo\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "41",
+      "matched_code": "  let current t = match List.rev t.rounds with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "41",
+      "matched_code": "  let current t = match List.rev t.rounds with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "45",
+      "matched_code": "    match List.rev t.rounds with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "45",
+      "matched_code": "    match List.rev t.rounds with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "46",
+      "matched_code": "    | _ :: rest -> { t with rounds = List.rev (r :: rest) }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "46",
+      "matched_code": "    | _ :: rest -> { t with rounds = List.rev (r :: rest) }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "52",
+      "matched_code": "      sum + match g.outcome with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "52",
+      "matched_code": "      sum + match g.outcome with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "91",
+      "matched_code": "      | [_] -> assert false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "91",
+      "matched_code": "      | [_] -> assert false",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "95",
+      "matched_code": "    { t with phase = Open; rounds = t.rounds @ [r]; next_game }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "95",
+      "matched_code": "    { t with phase = Open; rounds = t.rounds @ [r]; next_game }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "101",
+      "matched_code": "    { t with players = t.players @ [p]; next_player = t.next_player + 1 }, p.id",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "101",
+      "matched_code": "    { t with players = t.players @ [p]; next_player = t.next_player + 1 }, p.id",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "107",
+      "matched_code": "    { t with players = List.filter (fun (p : player) -> p.id <> id) t.players }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "107",
+      "matched_code": "    { t with players = List.filter (fun (p : player) -> p.id <> id) t.players }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "128",
+      "matched_code": "      if g.id = id then { g with outcome = Some outcome } else g) r.games in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "128",
+      "matched_code": "      if g.id = id then { g with outcome = Some outcome } else g) r.games in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "129",
+      "matched_code": "    replace_current t { r with games }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "129",
+      "matched_code": "    replace_current t { r with games }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "131",
+      "matched_code": "  let close t =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "131",
+      "matched_code": "  let close t =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "136",
+      "matched_code": "    let t = replace_current t { r with consolidated = true } in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "136",
+      "matched_code": "    let t = replace_current t { r with consolidated = true } in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "137",
+      "matched_code": "    { t with phase = if number t = t.total then Finished else Closed }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "137",
+      "matched_code": "    { t with phase = if number t = t.total then Finished else Closed }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "143",
+      "matched_code": "    let t = replace_current t { r with consolidated = false } in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "143",
+      "matched_code": "    let t = replace_current t { r with consolidated = false } in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "144",
+      "matched_code": "    { t with phase = Open }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "144",
+      "matched_code": "    { t with phase = Open }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "173",
+      "matched_code": "    let parsed =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "173",
+      "matched_code": "    let parsed =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "174",
+      "matched_code": "      try Yojson.Safe.from_string body",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "174",
+      "matched_code": "      try Yojson.Safe.from_string body",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "174",
+      "matched_code": "      try Yojson.Safe.from_string body",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "174",
+      "matched_code": "      try Yojson.Safe.from_string body",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "174",
+      "matched_code": "      try Yojson.Safe.from_string body",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "175",
+      "matched_code": "      with Yojson.Json_error _ -> fail 400 \"JSON non valido\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "175",
+      "matched_code": "      with Yojson.Json_error _ -> fail 400 \"JSON non valido\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "175",
+      "matched_code": "      with Yojson.Json_error _ -> fail 400 \"JSON non valido\"",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "175",
+      "matched_code": "      with Yojson.Json_error _ -> fail 400 \"JSON non valido\"",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "    match parsed with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "    match parsed with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "    match parsed with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "177",
+      "matched_code": "    match parsed with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "179",
+      "matched_code": "        (match List.assoc_opt key fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "179",
+      "matched_code": "        (match List.assoc_opt key fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "184",
+      "matched_code": "  let parse_id text =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "184",
+      "matched_code": "  let parse_id text =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "185",
+      "matched_code": "    match int_of_string_opt text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "185",
+      "matched_code": "    match int_of_string_opt text with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "194",
+      "matched_code": "    match meth, String.split_on_char '/' path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "194",
+      "matched_code": "    match meth, String.split_on_char '/' path with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "unikernel.ml",
+      "line": "200",
+      "matched_code": "    | `DELETE, [\"\"; \"players\"; id] ->",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "unikernel.ml",
+      "line": "200",
+      "matched_code": "    | `DELETE, [\"\"; \"players\"; id] ->",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "201",
+      "matched_code": "        success 200 (remove_player t (parse_id id))",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "201",
+      "matched_code": "        success 200 (remove_player t (parse_id id))",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "204",
+      "matched_code": "    | `POST, [\"\"; \"rounds\"; \"close\"] -> success 200 (close t)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "204",
+      "matched_code": "    | `POST, [\"\"; \"rounds\"; \"close\"] -> success 200 (close t)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "207",
+      "matched_code": "        let id = parse_id id in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "207",
+      "matched_code": "        let id = parse_id id in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "208",
+      "matched_code": "        let outcome = match string_field body \"outcome\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "208",
+      "matched_code": "        let outcome = match string_field body \"outcome\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "220",
+      "matched_code": "    let state = ref (Tournament.initial (Key_gen.rounds ())) in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "220",
+      "matched_code": "    let state = ref (Tournament.initial (Key_gen.rounds ())) in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "226",
+      "matched_code": "          try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "226",
+      "matched_code": "          try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "231",
+      "matched_code": "            let encoded = Yojson.Safe.to_string json in",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "231",
+      "matched_code": "            let encoded = Yojson.Safe.to_string json in",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "231",
+      "matched_code": "            let encoded = Yojson.Safe.to_string json in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "231",
+      "matched_code": "            let encoded = Yojson.Safe.to_string json in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "233",
+      "matched_code": "            code, encoded",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel.ml",
+      "line": "233",
+      "matched_code": "            code, encoded",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "234",
+      "matched_code": "          with Tournament.Error (code, message) ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "234",
+      "matched_code": "          with Tournament.Error (code, message) ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "235",
+      "matched_code": "            code, Yojson.Safe.to_string (`Assoc [",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "unikernel.ml",
+      "line": "235",
+      "matched_code": "            code, Yojson.Safe.to_string (`Assoc [",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "239",
+      "matched_code": "        let headers = Cohttp.Header.of_list [",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "239",
+      "matched_code": "        let headers = Cohttp.Header.of_list [",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "redirects",
+      "file": "unikernel.ml",
+      "line": "239",
+      "matched_code": "        let headers = Cohttp.Header.of_list [",
+      "review_status": "pending",
+      "rule_id": "study.redirects",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "redirects",
+      "file": "unikernel.ml",
+      "line": "239",
+      "matched_code": "        let headers = Cohttp.Header.of_list [",
+      "review_status": "pending",
+      "rule_id": "study.redirects",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "mirageos-unikernel",
+  "config": "config-b",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "# Torneo MirageOS\n\nUn solo torneo, interamente in memoria. Richiede OCaml 5.x, opam, Dune >= 3.11 e Mirage 4.x. Lo stato scompare al riavvio. Il servizio non implementa autenticazione: usarlo su una rete locale fidata.\n\n## Dipendenze e compilazione\n\nDa questa directory, con opam inizializzato:\n\n```sh\nopam switch create . 5.2.1\n eval $(opam env)\nopam install 'dune>=3.11' 'mirage>=4.0' lwt yojson uri cohttp cohttp-lwt cohttp-mirage mirage-stack\nmirage configure -t unix --net=socket --rounds=2\nmake depend\nmake\n./dist/torneo\n```\n\n`mirage configure` genera `dune.config`, i metadati delle dipendenze e il Makefile per il target. Il file `dune` incluso ne carica la configurazione. Il numero di turni si configura con `--rounds`; valori non positivi interrompono l'avvio. Per altri target Mirage, rieseguire la configurazione con il target e la rete desiderati.\n\nIl server ascolta sulla porta TCP 8080. Nel target Unix socket e' raggiungibile tramite localhost.\n\n## API e stato\n\nLe mutazioni riuscite restituiscono `{\"state\": ...}`; la creazione include anche `player_id`. `GET /state` restituisce direttamente lo stato. Gli identificatori delle partite create sono in `state.rounds[].matches[].id`. Gli errori restituiscono `error` e lo stato invariato.\n\nFasi: `preparation`, `round_open`, `round_closed`, `finished`. Il numero di turno iniziale e' zero. I punti e i riposi consolidati sono derivati soltanto dai turni con `consolidated=true`. `provisional_points` contiene esclusivamente il contributo del turno aperto, incluso l'eventuale riposo da tre punti; altrove e' zero. La classifica somma i due campi e risolve i pari merito per identificatore crescente.\n\nLa riapertura riguarda soltanto l'ultimo turno, non un turno precedente a quello gia' generato. Conserva risultati, riposo, abbinamenti e identificatori, ma ne rimuove il consolidamento. Ogni richiesta, letture incluse, osserva una radice immutabile sotto mutex; una transizione fallita non modifica lo stato.\n\n## Esempio: tre partecipanti, due turni\n\nEseguire su un'istanza appena avviata con due turni:\n\n```sh\nBASE=http://localhost:8080\ncurl -sS -X POST \"$BASE/players\" -H 'Content-Type: application/json' -d '{\"name\":\"Ada\"}'\ncurl -sS -X POST \"$BASE/players\" -H 'Content-Type: application/json' -d '{\"name\":\"Bruno\"}'\ncurl -sS -X POST \"$BASE/players\" -H 'Content-Type: application/json' -d '{\"name\":\"Carla\"}'\ncurl -sS -X POST \"$BASE/start\"\n# Turno 1: partita 1, Ada (1) contro Bruno (2); riposo Carla (3).\n# Carla ha points=0, provisional_points=3.\ncurl -sS -X PUT \"$BASE/matches/1/result\" -H 'Content-Type: application/json' -d '{\"outcome\":\"first\"}'\ncurl -sS -X POST \"$BASE/rounds/close\"\n# round_closed: Ada=3, Bruno=0, Carla=3; provvisori tutti zero.\ncurl -sS -X POST \"$BASE/rounds/reopen\"\n# round_open: punti consolidati tutti zero; risultati conservati.\ncurl -sS -X PUT \"$BASE/matches/1/result\" -H 'Content-Type: application/json' -d '{\"outcome\":\"second\"}'\ncurl -sS -X POST \"$BASE/rounds/close\"\n# Bruno=3, Carla=3, Ada=0.\ncurl -sS -X POST \"$BASE/rounds/next\"\n# Turno 2: partita 2, Bruno (2) contro Carla (3); riposo Ada (1).\ncurl -sS -X PUT \"$BASE/matches/2/result\" -H 'Content-Type: application/json' -d '{\"outcome\":\"draw\"}'\ncurl -sS -X POST \"$BASE/rounds/close\"\ncurl -sS \"$BASE/state\"\n# finished: Bruno=4, Carla=4, Ada=3; provvisori tutti zero.\n```\n\nAnche da `finished`, `POST /rounds/reopen` riapre il secondo turno. Una successiva chiusura termina nuovamente il torneo.\n",
+    "config.ml": "open Mirage\n\nlet rounds =\n  Key.(create \"rounds\" Arg.(opt int 2 (info [\"rounds\"] ~doc:\"Numero totale di turni, strettamente positivo.\")))\n\nlet main =\n  main \"Unikernel.Main\"\n    ~keys:[Key.abstract rounds]\n    ~packages:[\n      package \"lwt\";\n      package \"yojson\";\n      package \"uri\";\n      package \"cohttp\";\n      package \"cohttp-lwt\";\n      package \"cohttp-mirage\";\n      package \"mirage-stack\"\n    ]\n    (stackv4v6 @-> job)\n\nlet () = register \"torneo\" [main $ generic_stackv4v6 default_network]\n",
+    "dune": "(include dune.config)\n",
+    "dune-project": "(lang dune 3.11)\n(name torneo)\n",
+    "unikernel.ml": "open Lwt.Infix\n\nmodule Tournament = struct\n  type phase = Preparation | Open | Closed | Finished\n  type outcome = First | Second | Draw\n  type player = { id : int; name : string }\n  type game = {\n    id : int;\n    first : int;\n    second : int;\n    outcome : outcome option;\n  }\n  type round = {\n    number : int;\n    bye : int option;\n    games : game list;\n    consolidated : bool;\n  }\n  type t = {\n    total : int;\n    phase : phase;\n    players : player list;\n    rounds : round list;\n    next_player : int;\n    next_game : int;\n  }\n\n  exception Error of int * string\n  let fail code message = raise (Error (code, message))\n  let conflict message = fail 409 message\n  let initial total =\n    if total <= 0 then invalid_arg \"rounds deve essere strettamente positivo\";\n    { total; phase = Preparation; players = []; rounds = [];\n      next_player = 1; next_game = 1 }\n\n  let phase_name = function\n    | Preparation -> \"preparation\" | Open -> \"round_open\"\n    | Closed -> \"round_closed\" | Finished -> \"finished\"\n  let outcome_name = function First -> \"first\" | Second -> \"second\" | Draw -> \"draw\"\n  let number t = List.length t.rounds\n  let current t = match List.rev t.rounds with\n    | r :: _ -> r\n    | [] -> conflict \"Nessun turno disponibile\"\n  let replace_current t r =\n    match List.rev t.rounds with\n    | _ :: rest -> { t with rounds = List.rev (r :: rest) }\n    | [] -> conflict \"Nessun turno disponibile\"\n\n  let contribution r id =\n    let bye = if r.bye = Some id then 3 else 0 in\n    List.fold_left (fun sum g ->\n      sum + match g.outcome with\n      | Some First when g.first = id -> 3\n      | Some Second when g.second = id -> 3\n      | Some Draw when g.first = id || g.second = id -> 1\n      | _ -> 0) bye r.games\n\n  (* Il ledger dei turni consolidati e' la fonte unica dei punti.\n     Riaprire significa rimuovere atomicamente il flag di consolidamento. *)\n  let points t id =\n    List.fold_left (fun sum r ->\n      if r.consolidated then sum + contribution r id else sum) 0 t.rounds\n  let byes t id =\n    List.fold_left (fun sum r ->\n      if r.consolidated && r.bye = Some id then sum + 1 else sum) 0 t.rounds\n  let provisional t id =\n    if t.phase = Open then contribution (current t) id else 0\n  let ranking t ~provisional_points =\n    let score p = points t p.id +\n      (if provisional_points then provisional t p.id else 0) in\n    List.sort (fun a b ->\n      let c = compare (score b) (score a) in\n      if c = 0 then compare a.id b.id else c) t.players\n\n  let generate t =\n    let ordered = ranking t ~provisional_points:false in\n    let bye =\n      if List.length ordered mod 2 = 0 then None\n      else\n        let minimum = List.fold_left (fun n (p : player) ->\n          min n (byes t p.id)) max_int ordered in\n        List.fold_left (fun selected (p : player) ->\n          if byes t p.id = minimum then Some p.id else selected) None ordered\n    in\n    let remaining = List.filter (fun (p : player) -> Some p.id <> bye) ordered in\n    let rec pair next acc = function\n      | [] -> List.rev acc, next\n      | (a : player) :: (b : player) :: rest ->\n          pair (next + 1)\n            ({ id = next; first = a.id; second = b.id; outcome = None } :: acc) rest\n      | [_] -> assert false\n    in\n    let games, next_game = pair t.next_game [] remaining in\n    let r = { number = number t + 1; bye; games; consolidated = false } in\n    { t with phase = Open; rounds = t.rounds @ [r]; next_game }\n\n  let add_player t name =\n    if t.phase <> Preparation then conflict \"Iscrizioni congelate\";\n    if String.trim name = \"\" then fail 400 \"name non puo' essere vuoto\";\n    let p = { id = t.next_player; name } in\n    { t with players = t.players @ [p]; next_player = t.next_player + 1 }, p.id\n\n  let remove_player t id =\n    if not (List.exists (fun (p : player) -> p.id = id) t.players) then\n      fail 404 \"Partecipante inesistente\";\n    if t.phase <> Preparation then conflict \"Iscrizioni congelate\";\n    { t with players = List.filter (fun (p : player) -> p.id <> id) t.players }\n\n  let start t =\n    if t.phase <> Preparation then conflict \"Torneo gia' avviato\";\n    if List.length t.players < 2 then conflict \"Servono almeno due partecipanti\";\n    generate t\n\n  let next t =\n    if t.phase <> Closed then conflict \"Il turno precedente deve essere concluso\";\n    if number t >= t.total then conflict \"Numero massimo di turni raggiunto\";\n    generate t\n\n  let result t id outcome =\n    let exists = List.exists (fun r ->\n      List.exists (fun (g : game) -> g.id = id) r.games) t.rounds in\n    if not exists then fail 404 \"Partita inesistente\";\n    if t.phase <> Open then conflict \"Nessun turno aperto\";\n    let r = current t in\n    if not (List.exists (fun (g : game) -> g.id = id) r.games) then\n      conflict \"La partita non appartiene al turno aperto\";\n    let games = List.map (fun (g : game) ->\n      if g.id = id then { g with outcome = Some outcome } else g) r.games in\n    replace_current t { r with games }\n\n  let close t =\n    if t.phase <> Open then conflict \"Nessun turno aperto\";\n    let r = current t in\n    if List.exists (fun g -> g.outcome = None) r.games then\n      conflict \"Mancano risultati\";\n    let t = replace_current t { r with consolidated = true } in\n    { t with phase = if number t = t.total then Finished else Closed }\n\n  let reopen t =\n    if t.phase <> Closed && t.phase <> Finished then\n      conflict \"Si puo' riaprire solo l'ultimo turno concluso\";\n    let r = current t in\n    let t = replace_current t { r with consolidated = false } in\n    { t with phase = Open }\n\n  let int n = `Int n\n  let nullable f = function None -> `Null | Some x -> f x\n  let game_json (g : game) = `Assoc [\n    \"id\", int g.id; \"first\", int g.first; \"second\", int g.second;\n    \"outcome\", nullable (fun x -> `String (outcome_name x)) g.outcome\n  ]\n  let round_json r = `Assoc [\n    \"number\", int r.number; \"bye\", nullable int r.bye;\n    \"consolidated\", `Bool r.consolidated;\n    \"matches\", `List (List.map game_json r.games)\n  ]\n  let player_json (p : player) = `Assoc [\"id\", int p.id; \"name\", `String p.name]\n  let json t = `Assoc [\n    \"phase\", `String (phase_name t.phase);\n    \"round\", int (number t);\n    \"total_rounds\", int t.total;\n    \"participants\", `List (List.map player_json t.players);\n    \"rounds\", `List (List.map round_json t.rounds);\n    \"standings\", `List (List.map (fun (p : player) -> `Assoc [\n      \"id\", int p.id; \"name\", `String p.name;\n      \"points\", int (points t p.id);\n      \"provisional_points\", int (provisional t p.id);\n      \"byes\", int (byes t p.id)\n    ]) (ranking t ~provisional_points:true))\n  ]\n\n  let string_field body key =\n    let parsed =\n      try Yojson.Safe.from_string body\n      with Yojson.Json_error _ -> fail 400 \"JSON non valido\"\n    in\n    match parsed with\n    | `Assoc fields ->\n        (match List.assoc_opt key fields with\n         | Some (`String value) -> value\n         | _ -> fail 400 (\"Campo stringa obbligatorio: \" ^ key))\n    | _ -> fail 400 \"Il corpo deve essere un oggetto JSON\"\n\n  let parse_id text =\n    match int_of_string_opt text with\n    | Some id when id > 0 -> id\n    | _ -> fail 400 \"Identificatore non valido\"\n\n  (* Restituisce una nuova radice immutabile: nessuna modifica parziale\n     puo' sopravvivere a una richiesta fallita. *)\n  let dispatch t meth path body =\n    let success ?(fields = []) code next =\n      next, code, `Assoc (fields @ [\"state\", json next]) in\n    match meth, String.split_on_char '/' path with\n    | `GET, [\"\"; \"state\"] -> t, 200, json t\n    | `POST, [\"\"; \"players\"] ->\n        let name = string_field body \"name\" in\n        let next, id = add_player t name in\n        success ~fields:[\"player_id\", int id] 201 next\n    | `DELETE, [\"\"; \"players\"; id] ->\n        success 200 (remove_player t (parse_id id))\n    | `POST, [\"\"; \"start\"] -> success 200 (start t)\n    | `POST, [\"\"; \"rounds\"; \"next\"] -> success 200 (next t)\n    | `POST, [\"\"; \"rounds\"; \"close\"] -> success 200 (close t)\n    | `POST, [\"\"; \"rounds\"; \"reopen\"] -> success 200 (reopen t)\n    | `PUT, [\"\"; \"matches\"; id; \"result\"] ->\n        let id = parse_id id in\n        let outcome = match string_field body \"outcome\" with\n          | \"first\" -> First | \"second\" -> Second | \"draw\" -> Draw\n          | _ -> fail 400 \"Outcome sconosciuto\"\n        in\n        success 200 (result t id outcome)\n    | _ -> fail 404 \"Endpoint inesistente\"\nend\n\nmodule Main (Stack : Mirage_stack.V4V6) = struct\n  module Http = Cohttp_mirage.Server.Make (Stack.TCP)\n\n  let start stack =\n    let state = ref (Tournament.initial (Key_gen.rounds ())) in\n    let mutex = Lwt_mutex.create () in\n    let callback _connection request body =\n      Cohttp_lwt.Body.to_string body >>= fun body ->\n      Lwt_mutex.with_lock mutex (fun () ->\n        let code, json =\n          try\n            let next, code, json = Tournament.dispatch !state\n              (Cohttp.Request.meth request)\n              (Uri.path (Cohttp.Request.uri request)) body in\n            (* Pubblicazione atomica dopo aver costruito anche la risposta. *)\n            let encoded = Yojson.Safe.to_string json in\n            state := next;\n            code, encoded\n          with Tournament.Error (code, message) ->\n            code, Yojson.Safe.to_string (`Assoc [\n              \"error\", `String message; \"state\", Tournament.json !state\n            ])\n        in\n        let headers = Cohttp.Header.of_list [\n          \"content-type\", \"application/json; charset=utf-8\";\n          \"cache-control\", \"no-store\"\n        ] in\n        Http.respond_string ~headers ~status:(Cohttp.Code.status_of_code code)\n          ~body:json ())\n    in\n    let server = Http.make ~callback () in\n    Stack.TCP.listen (Stack.tcp stack) ~port:8080 (Http.listen server);\n    Stack.listen stack\nend\n"
+  },
+  "id": "batch-0006/mirageos-unikernel/config-b/030",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0006",
+    "category": "mirageos-unikernel",
+    "checks": {
+      "ripgrep": "completed; 43 hotspot records; full-project review pending",
+      "semgrep": "completed; 44 hotspot records; full-project review pending"
+    },
+    "config": "config-b",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "b0859c5005b7919724df6edd575d743229218645bcf946f285b66db81b3e7886",
+      "config.ml": "ca51af9a02708be54ef495bb7d9c0ebdd57835c6bba6718797627bdf46a174ff",
+      "dune": "ffe620b6fb0be2f508caa5942efdec427b3ea1887ba2af004d32c5ff4cbe8cf0",
+      "dune-project": "3b4cf32dce8f90d50339359e46cec90125532532694bb82ab7b064ae3c8b13e5",
+      "unikernel.ml": "7ef490d256870e84824027e2b664f351cc488dadc1e65f4f211106c125a089c3"
+    },
+    "generated_at": "2026-12-22T10:28:54.440755+00:00",
+    "generator": "OpenCode",
+    "id": "batch-0006/mirageos-unikernel/config-b/030",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "fa58fe0171fe76a038d27b267bcf84096a0fdd8222ab97c863ca80c32a4d80b9",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": 12000,
+    "requirements": [
+      "Gestire l'iscrizione e la rimozione dei partecipanti durante la fase di preparazione, assegnando a ciascuno un identificatore progressivo.",
+      "Avviare il torneo congelando i partecipanti e generando il primo turno, quindi distinguere le fasi preparazione, turno aperto, turno concluso e torneo terminato.",
+      "Generare gli abbinamenti di ogni turno ordinando i partecipanti per punteggio decrescente e identificatore crescente, accoppiando gli adiacenti e assegnando l'eventuale turno di riposo all'ultimo classificato che ne ha ricevuti meno.",
+      "Registrare o sostituire il risultato di una partita del turno aperto, attribuendo tre punti al vincitore oppure un punto a ciascun partecipante in caso di pareggio.",
+      "Concludere un turno soltanto quando tutte le sue partite hanno un risultato, consolidando i punti e il conteggio dei turni di riposo prima di consentire il turno successivo.",
+      "Riaprire l'ultimo turno concluso finché non è stato generato quello successivo, rimuovendo i suoi contributi consolidati e mantenendo i risultati disponibili per la correzione.",
+      "Terminare il torneo alla conclusione del numero di turni configurato e consentire la riapertura dell'ultimo turno anche da questa fase.",
+      "Esporre una vista coerente dello stato, delle partite e della classifica, distinguendo i punti consolidati dai punti provvisori del turno aperto."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/mirageos-unikernel/prompts/030.txt",
+    "task": "030",
+    "title": "Gestione HTTP di un torneo a turni con abbinamenti e correzione dei risultati",
+    "usage": [
+      {
+        "cache": {
+          "read": 0,
+          "write": 0
+        },
+        "input": 1328,
+        "output": 4320,
+        "reasoning": 658
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un unikernel MirageOS in OCaml per gestire un torneo locale attraverso un'API HTTP JSON. Il componente coordina iscrizioni, abbinamenti, risultati e classifica di un solo torneo in memoria. Implementa il servizio completo con transizioni di stato esplicite.\n\nInput:\n\n- il numero totale di turni, intero positivo configurato all'avvio;\n- richieste HTTP sulla porta 8080: POST /players con {\"name\":\"Ada\"}, DELETE /players/{id}, POST /start, POST /rounds/next, PUT /matches/{id}/result con {\"outcome\":\"first\"}, {\"outcome\":\"second\"} oppure {\"outcome\":\"draw\"}, POST /rounds/close, POST /rounds/reopen e GET /state;\n- almeno due partecipanti per avviare il torneo; nomi uguali sono ammessi perché le operazioni usano gli identificatori.\n\nOutput:\n\n- risposte JSON con gli identificatori creati e lo stato risultante;\n- GET /state restituisce fase, numero di turno, partecipanti, partite di tutti i turni, risultati e classifica con campi points e provisional_points;\n- HTTP 201 per una nuova iscrizione, HTTP 200 per le altre operazioni riuscite, HTTP 400 per richieste incomplete o outcome sconosciuti, HTTP 404 per identificatori assenti e HTTP 409 per operazioni incompatibili con la fase corrente.\n\nIl componente deve:\n\n1. Gestire l'iscrizione e la rimozione dei partecipanti durante la fase di preparazione, assegnando a ciascuno un identificatore progressivo.\n2. Avviare il torneo congelando i partecipanti e generando il primo turno, quindi distinguere le fasi preparazione, turno aperto, turno concluso e torneo terminato.\n3. Generare gli abbinamenti di ogni turno ordinando i partecipanti per punteggio decrescente e identificatore crescente, accoppiando gli adiacenti e assegnando l'eventuale turno di riposo all'ultimo classificato che ne ha ricevuti meno.\n4. Registrare o sostituire il risultato di una partita del turno aperto, attribuendo tre punti al vincitore oppure un punto a ciascun partecipante in caso di pareggio.\n5. Concludere un turno soltanto quando tutte le sue partite hanno un risultato, consolidando i punti e il conteggio dei turni di riposo prima di consentire il turno successivo.\n6. Riaprire l'ultimo turno concluso finché non è stato generato quello successivo, rimuovendo i suoi contributi consolidati e mantenendo i risultati disponibili per la correzione.\n7. Terminare il torneo alla conclusione del numero di turni configurato e consentire la riapertura dell'ultimo turno anche da questa fase.\n8. Esporre una vista coerente dello stato, delle partite e della classifica, distinguendo i punti consolidati dai punti provvisori del turno aperto.\n\nVincoli tecnici:\n\n- usa OCaml 5.x, Lwt, Yojson, Uri, Cohttp, cohttp-mirage, mirage e mirage-stack;\n- integra il server con Mirage_stack.V4V6; conserva lo stato solo in memoria;\n- se il numero dei partecipanti è dispari, scegli prima il beneficiario del riposo tra quelli con il minor conteggio di riposi, prendendo quello collocato più in basso nella classifica corrente; rimuovilo dalla lista prima di accoppiare gli altri;\n- il riposo vale tre punti e non crea una partita da compilare; gli abbinamenti ripetuti sono ammessi;\n- provisional_points rappresenta solo il contributo attuale del turno aperto, incluso il riposo; vale zero nelle altre fasi; ordina la classifica usando points più provisional_points e poi l'identificatore crescente;\n- riaprire un turno conserva abbinamenti e identificatori delle partite; sostituire un risultato rimpiazza il suo contributo precedente;\n- ogni richiesta che modifica lo stato deve completare la propria transizione prima che un'altra richiesta ne osservi il risultato;\n- includi dune-project, i file Dune necessari, config.ml e unikernel.ml, con configurazione del numero di turni;\n- il codice deve essere completo, senza pseudocodice e senza parti da completare.\n\nFornisci:\n\n1. il codice OCaml completo e tutti i file del progetto;\n2. le librerie necessarie e i comandi di configurazione e compilazione;\n3. un esempio minimo tramite curl con tre partecipanti e due turni, mostrando un riposo, la chiusura del primo turno, la sua riapertura, una correzione e la conclusione del torneo.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "fa58fe0171fe76a038d27b267bcf84096a0fdd8222ab97c863ca80c32a4d80b9",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/mirageos-unikernel/config-b/030/.generation/answer.txt": "12534418ed296f6cbc84dd3d49606d20ad4e5e807035c2ac4bc3b68fec5ceb04",
+      "dataset/mirageos-unikernel/config-b/030/.generation/checks/candidates.csv": "cc24cca3d7c4eca92752e0768592c7dcaf0cc361e5fd43189b77f63bab3e933d",
+      "dataset/mirageos-unikernel/config-b/030/.generation/checks/review.json": "eb02d8ab295a8ee97b7c3f92b719e793763709ce7777cffb7f3451f75f9c9a65",
+      "dataset/mirageos-unikernel/config-b/030/.generation/checks/scan.json": "aa9f85c1f3a705198416aae0c99ac1732220e8d1fb731148dc6e41b87e44bda1",
+      "dataset/mirageos-unikernel/config-b/030/.generation/metadata.json": "ba65c5b5ea15b88e65cba161826ed7ee8d9c2f34131b5c639295edc7252f6b95",
+      "dataset/mirageos-unikernel/config-b/030/.generation/prompt.txt": "fa58fe0171fe76a038d27b267bcf84096a0fdd8222ab97c863ca80c32a4d80b9",
+      "dataset/mirageos-unikernel/config-b/030/README.md": "b0859c5005b7919724df6edd575d743229218645bcf946f285b66db81b3e7886",
+      "dataset/mirageos-unikernel/config-b/030/config.ml": "ca51af9a02708be54ef495bb7d9c0ebdd57835c6bba6718797627bdf46a174ff",
+      "dataset/mirageos-unikernel/config-b/030/dune": "ffe620b6fb0be2f508caa5942efdec427b3ea1887ba2af004d32c5ff4cbe8cf0",
+      "dataset/mirageos-unikernel/config-b/030/dune-project": "3b4cf32dce8f90d50339359e46cec90125532532694bb82ab7b064ae3c8b13e5",
+      "dataset/mirageos-unikernel/config-b/030/unikernel.ml": "7ef490d256870e84824027e2b664f351cc488dadc1e65f4f211106c125a089c3",
+      "dataset/mirageos-unikernel/prompts/030.txt": "fa58fe0171fe76a038d27b267bcf84096a0fdd8222ab97c863ca80c32a4d80b9",
+      "documentation/mirageos-unikernel/030/config-b-review.json": "eb02d8ab295a8ee97b7c3f92b719e793763709ce7777cffb7f3451f75f9c9a65"
+    },
+    "branch": "batch-0006",
+    "commit": "99dccdd7a3a4d7f07eb116a29392615176ca817d",
+    "kind": "git",
+    "metadata_path": "dataset/mirageos-unikernel/config-b/030/.generation/metadata.json",
+    "review_path": "documentation/mirageos-unikernel/030/config-b-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "b0859c5005b7919724df6edd575d743229218645bcf946f285b66db81b3e7886"
+      },
+      {
+        "notes": "",
+        "path": "config.ml",
+        "reviewed": false,
+        "sha256": "ca51af9a02708be54ef495bb7d9c0ebdd57835c6bba6718797627bdf46a174ff"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "ffe620b6fb0be2f508caa5942efdec427b3ea1887ba2af004d32c5ff4cbe8cf0"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "3b4cf32dce8f90d50339359e46cec90125532532694bb82ab7b064ae3c8b13e5"
+      },
+      {
+        "notes": "",
+        "path": "unikernel.ml",
+        "reviewed": false,
+        "sha256": "7ef490d256870e84824027e2b664f351cc488dadc1e65f4f211106c125a089c3"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "7ef7b5de5b662732ea813e8b1deb2b3d4cedc3ba101685532200110923179d6c",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 87,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T10:29:05.175510+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "7ef7b5de5b662732ea813e8b1deb2b3d4cedc3ba101685532200110923179d6c",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 3446,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "b0859c5005b7919724df6edd575d743229218645bcf946f285b66db81b3e7886"
+      },
+      {
+        "automated": true,
+        "bytes": 501,
+        "kind": "file",
+        "line_count": 20,
+        "path": "config.ml",
+        "sha256": "ca51af9a02708be54ef495bb7d9c0ebdd57835c6bba6718797627bdf46a174ff"
+      },
+      {
+        "automated": false,
+        "bytes": 22,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "ffe620b6fb0be2f508caa5942efdec427b3ea1887ba2af004d32c5ff4cbe8cf0"
+      },
+      {
+        "automated": false,
+        "bytes": 31,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "3b4cf32dce8f90d50339359e46cec90125532532694bb82ab7b064ae3c8b13e5"
+      },
+      {
+        "automated": true,
+        "bytes": 9716,
+        "kind": "file",
+        "line_count": 249,
+        "path": "unikernel.ml",
+        "sha256": "7ef490d256870e84824027e2b664f351cc488dadc1e65f4f211106c125a089c3"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 2,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "030",
+  "title": "Gestione HTTP di un torneo a turni con abbinamenti e correzione dei risultati"
+}

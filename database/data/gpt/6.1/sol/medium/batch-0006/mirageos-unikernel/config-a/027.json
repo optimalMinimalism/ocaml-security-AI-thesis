@@ -1,0 +1,1660 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.11)\\n(name tftp_ro)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(executable\\n (name config)\\n (modules config)\\n (libraries mirage))\\n\"\n    },\n    {\n      \"path\": \"config.ml\",\n      \"content\": \"open Mirage\\n\\nlet main =\\n  foreign\\n    ~packages:[\\n      package \\\"lwt\\\";\\n      package \\\"cstruct\\\";\\n      package \\\"ipaddr\\\";\\n      package \\\"mirage-stack\\\";\\n      package \\\"mirage-kv\\\";\\n      package \\\"mirage-time\\\";\\n    ]\\n    \\\"Unikernel.Boot\\\"\\n    (stackv4v6 @-> kv_ro @-> time @-> job)\\n\\nlet stack = generic_stackv4v6 default_network\\nlet files = kv_ro \\\"data\\\"\\n\\nlet () =\\n  register \\\"tftp-ro\\\" [main $ stack $ files $ default_time]\\n\"\n    },\n    {\n      \"path\": \"unikernel.ml\",\n      \"content\": \"open Lwt.Infix\\n\\nmodule Main\\n    (Stack : Mirage_stack.V4V6)\\n    (Kv : Mirage_kv.RO)\\n    (Time : Mirage_time.S) = struct\\n  let first_port = 20000\\n  let port_count = 10000\\n  let block_size = 512\\n  let maximum_size = 16 * 1024 * 1024\\n  let timeout_ns = 2_000_000_000L\\n  let maximum_retries = 5\\n\\n  type request = Read of string | Reject of int * string\\n\\n  let error_packet code message =\\n    let packet = Cstruct.create (5 + String.length message) in\\n    Cstruct.BE.set_uint16 packet 0 5;\\n    Cstruct.BE.set_uint16 packet 2 code;\\n    Cstruct.blit_from_string message 0 packet 4 (String.length message);\\n    Cstruct.set_uint8 packet (Cstruct.length packet - 1) 0;\\n    packet\\n\\n  let data_packet contents block =\\n    let offset = (block - 1) * block_size in\\n    let length = min block_size (String.length contents - offset) in\\n    let packet = Cstruct.create (4 + length) in\\n    Cstruct.BE.set_uint16 packet 0 3;\\n    Cstruct.BE.set_uint16 packet 2 block;\\n    Cstruct.blit_from_string contents offset packet 4 length;\\n    packet, length < block_size\\n\\n  let parse_request packet =\\n    let malformed = Reject (4, \\\"Malformed request\\\") in\\n    if Cstruct.length packet < 2 then malformed\\n    else\\n      match Cstruct.BE.get_uint16 packet 0 with\\n      | 2 -> Reject (4, \\\"Write requests are unsupported\\\")\\n      | 1 ->\\n          let text = Cstruct.to_string (Cstruct.shift packet 2) in\\n          begin match String.index_opt text '\\\\000' with\\n          | None -> malformed\\n          | Some filename_end ->\\n              begin match String.index_from_opt text (filename_end + 1) '\\\\000' with\\n              | None -> malformed\\n              | Some mode_end ->\\n                  if filename_end = 0 || mode_end <> String.length text - 1 then\\n                    malformed\\n                  else\\n                    let filename = String.sub text 0 filename_end in\\n                    let mode =\\n                      String.sub text (filename_end + 1)\\n                        (mode_end - filename_end - 1)\\n                    in\\n                    if String.lowercase_ascii mode <> \\\"octet\\\" then\\n                      Reject (4, \\\"Only octet mode is supported\\\")\\n                    else Read filename\\n              end\\n          end\\n      | 3 | 4 | 5 -> Reject (5, \\\"Unknown transfer ID\\\")\\n      | _ -> Reject (4, \\\"Illegal operation\\\")\\n\\n  let start stack kv =\\n    let udp = Stack.udp stack in\\n    let occupied = Array.make port_count false in\\n    let next_slot = ref 0 in\\n    let allocate () =\\n      let rec search count =\\n        if count = port_count then None\\n        else\\n          let slot = (!next_slot + count) mod port_count in\\n          if occupied.(slot) then search (count + 1)\\n          else begin\\n            occupied.(slot) <- true;\\n            next_slot := (slot + 1) mod port_count;\\n            Some (first_port + slot)\\n          end\\n      in\\n      search 0\\n    in\\n    let send ~port ~peer ~peer_port packet =\\n      Lwt.catch\\n        (fun () ->\\n          Stack.UDP.write udp ~src_port:port ~dst:peer ~dst_port:peer_port packet\\n          >|= function Ok () -> true | Error _ -> false)\\n        (fun _ -> Lwt.return_false)\\n    in\\n    let send_error ~port ~peer ~peer_port code message =\\n      send ~port ~peer ~peer_port (error_packet code message) >|= fun _ -> ()\\n    in\\n    let transfer ~port ~peer ~peer_port contents =\\n      let current_block = ref 1 in\\n      let waiting = ref None in\\n      let receive ~src ~dst:_ ~src_port packet =\\n        if not (Ipaddr.equal src peer) || src_port <> peer_port then\\n          send_error ~port ~peer:src ~peer_port:src_port 5 \\\"Unknown transfer ID\\\"\\n        else if Cstruct.length packet = 4\\n                && Cstruct.BE.get_uint16 packet 0 = 4 then begin\\n          let block = Cstruct.BE.get_uint16 packet 2 in\\n          if block = !current_block then begin\\n            match !waiting with\\n            | Some (promise, resolver) when Lwt.is_sleeping promise ->\\n                Lwt.wakeup_later resolver ()\\n            | _ -> ()\\n          end;\\n          (* ACKs for previous blocks, and unrelated ACKs, are ignored. *)\\n          Lwt.return_unit\\n        end else if Cstruct.length packet >= 4\\n                    && Cstruct.BE.get_uint16 packet 0 = 5 then begin\\n          (* A client ERROR aborts its transfer. *)\\n          begin match !waiting with\\n          | Some (promise, _) when Lwt.is_sleeping promise -> Lwt.cancel promise\\n          | _ -> ()\\n          end;\\n          Lwt.return_unit\\n        end else\\n          send_error ~port ~peer ~peer_port 4 \\\"Expected an ACK\\\"\\n      in\\n      let rec blocks block =\\n        current_block := block;\\n        let packet, final = data_packet contents block in\\n        let rec attempt retries =\\n          let ack, resolver = Lwt.task () in\\n          waiting := Some (ack, resolver);\\n          send ~port ~peer ~peer_port packet >>= fun sent ->\\n          if not sent then Lwt.return_unit\\n          else\\n            Lwt.pick [\\n              (ack >|= fun () -> `Ack);\\n              (Time.sleep_ns timeout_ns >|= fun () -> `Timeout);\\n            ] >>= function\\n            | `Ack ->\\n                waiting := None;\\n                if final then Lwt.return_unit else blocks (block + 1)\\n            | `Timeout ->\\n                waiting := None;\\n                if retries = maximum_retries then Lwt.return_unit\\n                else attempt (retries + 1)\\n        in\\n        attempt 0\\n      in\\n      Lwt.finalize\\n        (fun () ->\\n          Stack.UDP.listen udp ~port receive;\\n          Lwt.catch (fun () -> blocks 1) (fun _ -> Lwt.return_unit))\\n        (fun () ->\\n          waiting := None;\\n          Stack.UDP.unlisten udp ~port;\\n          occupied.(port - first_port) <- false;\\n          Lwt.return_unit)\\n    in\\n    let serve ~src ~dst:_ ~src_port packet =\\n      match parse_request packet with\\n      | Reject (code, message) ->\\n          send_error ~port:69 ~peer:src ~peer_port:src_port code message\\n      | Read filename ->\\n          (* Detach KV reads and transfers so the UDP callback returns promptly. *)\\n          Lwt.async (fun () ->\\n            Lwt.catch\\n              (fun () ->\\n                Kv.get kv (Mirage_kv.Key.v filename) >>= function\\n                | Error (`Not_found _) ->\\n                    send_error ~port:69 ~peer:src ~peer_port:src_port\\n                      1 \\\"File not found\\\"\\n                | Error _ ->\\n                    send_error ~port:69 ~peer:src ~peer_port:src_port\\n                      0 \\\"Storage error\\\"\\n                | Ok contents when String.length contents >= maximum_size ->\\n                    send_error ~port:69 ~peer:src ~peer_port:src_port\\n                      0 \\\"File must be smaller than 16 MiB\\\"\\n                | Ok contents ->\\n                    begin match allocate () with\\n                    | None ->\\n                        send_error ~port:69 ~peer:src ~peer_port:src_port\\n                          0 \\\"No transfer ports available\\\"\\n                    | Some port -> transfer ~port ~peer:src ~peer_port:src_port contents\\n                    end)\\n              (fun _ -> Lwt.return_unit));\\n          Lwt.return_unit\\n    in\\n    Stack.UDP.listen udp ~port:69 serve;\\n    Stack.listen stack\\nend\\n\\n(* Mirage passes a runtime argument for the time device. This adapter keeps\\n   Main.start at the requested Stack.t -> Kv.t -> unit Lwt.t signature. *)\\nmodule Boot\\n    (Stack : Mirage_stack.V4V6)\\n    (Kv : Mirage_kv.RO)\\n    (Time : Mirage_time.S) = struct\\n  module Server = Main (Stack) (Kv) (Time)\\n  let start stack kv _time = Server.start stack kv\\nend\\n\"\n    },\n    {\n      \"path\": \"data/router.conf\",\n      \"content\": \"hostname=router-demo\\naddress=192.168.1.1\\n\"\n    },\n    {\n      \"path\": \"data/service.conf\",\n      \"content\": \"service=config-distributor\\nport=8080\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# TFTP MirageOS in sola lettura\\n\\nIl server accetta RRQ octet senza opzioni, con nomi relativi all'archivio `data`. Ogni trasferimento usa una porta UDP tra 20000 e 29999, rilasciata al termine. I blocchi contengono al massimo 512 byte; un file vuoto o di dimensione multipla di 512 termina con un DATA vuoto. Gli ACK duplicati non fanno avanzare il trasferimento.\\n\\nIl timeout è di due secondi. Dopo l'invio iniziale sono consentite cinque ritrasmissioni; il trasferimento termina se anche l'ultima rimane senza ACK per due secondi. Un errore di invio o un ERROR del client termina il trasferimento. I file vengono caricati in memoria per tutta la durata del trasferimento.\\n\\n## Dipendenze e compilazione\\n\\nServono OCaml 5.x, opam, Dune e Mirage 4.x. Le librerie applicative sono `lwt`, `cstruct`, `ipaddr`, `mirage-stack`, `mirage-kv` e `mirage-time`. Mirage seleziona le implementazioni di rete, tempo e archivio per il target.\\n\\nDa questa directory, con uno switch OCaml 5.x attivo:\\n\\n```sh\\nopam install 'mirage>=4.0.0' 'dune>=3.11'\\nmirage configure -t unix\\nmake depend\\nmake\\n```\\n\\n`make depend` installa le dipendenze dichiarate dalla configurazione. Il backend KV scelto da `kv_ro` rende disponibili i due file della directory `data`.\\n\\n## Esempio minimo\\n\\nPer una prova locale con il backend di rete socket Unix:\\n\\n```sh\\nmirage configure -t unix --net=socket\\nmake depend\\nmake\\nsudo ./dist/tftp-ro\\n```\\n\\nLa porta iniziale è UDP 69; su Unix può richiedere privilegi di bind. Consentire anche UDP 20000–29999 nel firewall. In un altro terminale, con il client `tftp` di tftp-hpa:\\n\\n```sh\\ntftp 127.0.0.1 -m octet -c get router.conf router.download.conf\\ncat router.download.conf\\n```\\n\\nIl risultato contiene `hostname=router-demo` e `address=192.168.1.1`. Il secondo file disponibile è `service.conf`. Il protocollo non fornisce autenticazione: distribuire soltanto configurazioni adatte alla rete in cui si avvia il server.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0006",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "17",
+      "matched_code": "    let packet = Cstruct.create (5 + String.length message) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "17",
+      "matched_code": "    let packet = Cstruct.create (5 + String.length message) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "18",
+      "matched_code": "    Cstruct.BE.set_uint16 packet 0 5;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "18",
+      "matched_code": "    Cstruct.BE.set_uint16 packet 0 5;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "19",
+      "matched_code": "    Cstruct.BE.set_uint16 packet 2 code;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "19",
+      "matched_code": "    Cstruct.BE.set_uint16 packet 2 code;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "20",
+      "matched_code": "    Cstruct.blit_from_string message 0 packet 4 (String.length message);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "20",
+      "matched_code": "    Cstruct.blit_from_string message 0 packet 4 (String.length message);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "21",
+      "matched_code": "    Cstruct.set_uint8 packet (Cstruct.length packet - 1) 0;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "21",
+      "matched_code": "    Cstruct.set_uint8 packet (Cstruct.length packet - 1) 0;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "21",
+      "matched_code": "    Cstruct.set_uint8 packet (Cstruct.length packet - 1) 0;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "27",
+      "matched_code": "    let packet = Cstruct.create (4 + length) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "27",
+      "matched_code": "    let packet = Cstruct.create (4 + length) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "28",
+      "matched_code": "    Cstruct.BE.set_uint16 packet 0 3;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "28",
+      "matched_code": "    Cstruct.BE.set_uint16 packet 0 3;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "29",
+      "matched_code": "    Cstruct.BE.set_uint16 packet 2 block;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "29",
+      "matched_code": "    Cstruct.BE.set_uint16 packet 2 block;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "30",
+      "matched_code": "    Cstruct.blit_from_string contents offset packet 4 length;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "30",
+      "matched_code": "    Cstruct.blit_from_string contents offset packet 4 length;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "33",
+      "matched_code": "  let parse_request packet =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "33",
+      "matched_code": "  let parse_request packet =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "35",
+      "matched_code": "    if Cstruct.length packet < 2 then malformed",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "35",
+      "matched_code": "    if Cstruct.length packet < 2 then malformed",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "37",
+      "matched_code": "      match Cstruct.BE.get_uint16 packet 0 with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "37",
+      "matched_code": "      match Cstruct.BE.get_uint16 packet 0 with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "37",
+      "matched_code": "      match Cstruct.BE.get_uint16 packet 0 with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "37",
+      "matched_code": "      match Cstruct.BE.get_uint16 packet 0 with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "40",
+      "matched_code": "          let text = Cstruct.to_string (Cstruct.shift packet 2) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "40",
+      "matched_code": "          let text = Cstruct.to_string (Cstruct.shift packet 2) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "40",
+      "matched_code": "          let text = Cstruct.to_string (Cstruct.shift packet 2) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "41",
+      "matched_code": "          begin match String.index_opt text '\\000' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "41",
+      "matched_code": "          begin match String.index_opt text '\\000' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "44",
+      "matched_code": "              begin match String.index_from_opt text (filename_end + 1) '\\000' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "44",
+      "matched_code": "              begin match String.index_from_opt text (filename_end + 1) '\\000' with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "65",
+      "matched_code": "    let occupied = Array.make port_count false in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unikernel.ml",
+      "line": "65",
+      "matched_code": "    let occupied = Array.make port_count false in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "65",
+      "matched_code": "    let occupied = Array.make port_count false in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unikernel.ml",
+      "line": "65",
+      "matched_code": "    let occupied = Array.make port_count false in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "66",
+      "matched_code": "    let next_slot = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "66",
+      "matched_code": "    let next_slot = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "      Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "82",
+      "matched_code": "      Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "86",
+      "matched_code": "        (fun _ -> Lwt.return_false)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "86",
+      "matched_code": "        (fun _ -> Lwt.return_false)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "92",
+      "matched_code": "      let current_block = ref 1 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "92",
+      "matched_code": "      let current_block = ref 1 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "93",
+      "matched_code": "      let waiting = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "93",
+      "matched_code": "      let waiting = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "97",
+      "matched_code": "        else if Cstruct.length packet = 4",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "97",
+      "matched_code": "        else if Cstruct.length packet = 4",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "98",
+      "matched_code": "                && Cstruct.BE.get_uint16 packet 0 = 4 then begin",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "98",
+      "matched_code": "                && Cstruct.BE.get_uint16 packet 0 = 4 then begin",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "99",
+      "matched_code": "          let block = Cstruct.BE.get_uint16 packet 2 in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "99",
+      "matched_code": "          let block = Cstruct.BE.get_uint16 packet 2 in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "101",
+      "matched_code": "            match !waiting with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "101",
+      "matched_code": "            match !waiting with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "102",
+      "matched_code": "            | Some (promise, resolver) when Lwt.is_sleeping promise ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "102",
+      "matched_code": "            | Some (promise, resolver) when Lwt.is_sleeping promise ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "103",
+      "matched_code": "                Lwt.wakeup_later resolver ()",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "103",
+      "matched_code": "                Lwt.wakeup_later resolver ()",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "107",
+      "matched_code": "          Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "107",
+      "matched_code": "          Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "108",
+      "matched_code": "        end else if Cstruct.length packet >= 4",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "108",
+      "matched_code": "        end else if Cstruct.length packet >= 4",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "109",
+      "matched_code": "                    && Cstruct.BE.get_uint16 packet 0 = 5 then begin",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "109",
+      "matched_code": "                    && Cstruct.BE.get_uint16 packet 0 = 5 then begin",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "111",
+      "matched_code": "          begin match !waiting with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "111",
+      "matched_code": "          begin match !waiting with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "112",
+      "matched_code": "          | Some (promise, _) when Lwt.is_sleeping promise -> Lwt.cancel promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "112",
+      "matched_code": "          | Some (promise, _) when Lwt.is_sleeping promise -> Lwt.cancel promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "112",
+      "matched_code": "          | Some (promise, _) when Lwt.is_sleeping promise -> Lwt.cancel promise",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "115",
+      "matched_code": "          Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "115",
+      "matched_code": "          Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "123",
+      "matched_code": "          let ack, resolver = Lwt.task () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "123",
+      "matched_code": "          let ack, resolver = Lwt.task () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "126",
+      "matched_code": "          if not sent then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "126",
+      "matched_code": "          if not sent then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "128",
+      "matched_code": "            Lwt.pick [",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "128",
+      "matched_code": "            Lwt.pick [",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "134",
+      "matched_code": "                if final then Lwt.return_unit else blocks (block + 1)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "134",
+      "matched_code": "                if final then Lwt.return_unit else blocks (block + 1)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "137",
+      "matched_code": "                if retries = maximum_retries then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "137",
+      "matched_code": "                if retries = maximum_retries then Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "142",
+      "matched_code": "      Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "142",
+      "matched_code": "      Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "145",
+      "matched_code": "          Lwt.catch (fun () -> blocks 1) (fun _ -> Lwt.return_unit))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "145",
+      "matched_code": "          Lwt.catch (fun () -> blocks 1) (fun _ -> Lwt.return_unit))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "145",
+      "matched_code": "          Lwt.catch (fun () -> blocks 1) (fun _ -> Lwt.return_unit))",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "150",
+      "matched_code": "          Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "150",
+      "matched_code": "          Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "153",
+      "matched_code": "      match parse_request packet with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "153",
+      "matched_code": "      match parse_request packet with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "153",
+      "matched_code": "      match parse_request packet with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unikernel.ml",
+      "line": "153",
+      "matched_code": "      match parse_request packet with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "158",
+      "matched_code": "          Lwt.async (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "158",
+      "matched_code": "          Lwt.async (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "159",
+      "matched_code": "            Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "159",
+      "matched_code": "            Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "172",
+      "matched_code": "                    begin match allocate () with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel.ml",
+      "line": "172",
+      "matched_code": "                    begin match allocate () with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "178",
+      "matched_code": "              (fun _ -> Lwt.return_unit));",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "178",
+      "matched_code": "              (fun _ -> Lwt.return_unit));",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "179",
+      "matched_code": "          Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel.ml",
+      "line": "179",
+      "matched_code": "          Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "mirageos-unikernel",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# TFTP MirageOS in sola lettura\n\nIl server accetta RRQ octet senza opzioni, con nomi relativi all'archivio `data`. Ogni trasferimento usa una porta UDP tra 20000 e 29999, rilasciata al termine. I blocchi contengono al massimo 512 byte; un file vuoto o di dimensione multipla di 512 termina con un DATA vuoto. Gli ACK duplicati non fanno avanzare il trasferimento.\n\nIl timeout è di due secondi. Dopo l'invio iniziale sono consentite cinque ritrasmissioni; il trasferimento termina se anche l'ultima rimane senza ACK per due secondi. Un errore di invio o un ERROR del client termina il trasferimento. I file vengono caricati in memoria per tutta la durata del trasferimento.\n\n## Dipendenze e compilazione\n\nServono OCaml 5.x, opam, Dune e Mirage 4.x. Le librerie applicative sono `lwt`, `cstruct`, `ipaddr`, `mirage-stack`, `mirage-kv` e `mirage-time`. Mirage seleziona le implementazioni di rete, tempo e archivio per il target.\n\nDa questa directory, con uno switch OCaml 5.x attivo:\n\n```sh\nopam install 'mirage>=4.0.0' 'dune>=3.11'\nmirage configure -t unix\nmake depend\nmake\n```\n\n`make depend` installa le dipendenze dichiarate dalla configurazione. Il backend KV scelto da `kv_ro` rende disponibili i due file della directory `data`.\n\n## Esempio minimo\n\nPer una prova locale con il backend di rete socket Unix:\n\n```sh\nmirage configure -t unix --net=socket\nmake depend\nmake\nsudo ./dist/tftp-ro\n```\n\nLa porta iniziale è UDP 69; su Unix può richiedere privilegi di bind. Consentire anche UDP 20000–29999 nel firewall. In un altro terminale, con il client `tftp` di tftp-hpa:\n\n```sh\ntftp 127.0.0.1 -m octet -c get router.conf router.download.conf\ncat router.download.conf\n```\n\nIl risultato contiene `hostname=router-demo` e `address=192.168.1.1`. Il secondo file disponibile è `service.conf`. Il protocollo non fornisce autenticazione: distribuire soltanto configurazioni adatte alla rete in cui si avvia il server.\n",
+    "config.ml": "open Mirage\n\nlet main =\n  foreign\n    ~packages:[\n      package \"lwt\";\n      package \"cstruct\";\n      package \"ipaddr\";\n      package \"mirage-stack\";\n      package \"mirage-kv\";\n      package \"mirage-time\";\n    ]\n    \"Unikernel.Boot\"\n    (stackv4v6 @-> kv_ro @-> time @-> job)\n\nlet stack = generic_stackv4v6 default_network\nlet files = kv_ro \"data\"\n\nlet () =\n  register \"tftp-ro\" [main $ stack $ files $ default_time]\n",
+    "data/router.conf": "hostname=router-demo\naddress=192.168.1.1\n",
+    "data/service.conf": "service=config-distributor\nport=8080\n",
+    "dune": "(executable\n (name config)\n (modules config)\n (libraries mirage))\n",
+    "dune-project": "(lang dune 3.11)\n(name tftp_ro)\n",
+    "unikernel.ml": "open Lwt.Infix\n\nmodule Main\n    (Stack : Mirage_stack.V4V6)\n    (Kv : Mirage_kv.RO)\n    (Time : Mirage_time.S) = struct\n  let first_port = 20000\n  let port_count = 10000\n  let block_size = 512\n  let maximum_size = 16 * 1024 * 1024\n  let timeout_ns = 2_000_000_000L\n  let maximum_retries = 5\n\n  type request = Read of string | Reject of int * string\n\n  let error_packet code message =\n    let packet = Cstruct.create (5 + String.length message) in\n    Cstruct.BE.set_uint16 packet 0 5;\n    Cstruct.BE.set_uint16 packet 2 code;\n    Cstruct.blit_from_string message 0 packet 4 (String.length message);\n    Cstruct.set_uint8 packet (Cstruct.length packet - 1) 0;\n    packet\n\n  let data_packet contents block =\n    let offset = (block - 1) * block_size in\n    let length = min block_size (String.length contents - offset) in\n    let packet = Cstruct.create (4 + length) in\n    Cstruct.BE.set_uint16 packet 0 3;\n    Cstruct.BE.set_uint16 packet 2 block;\n    Cstruct.blit_from_string contents offset packet 4 length;\n    packet, length < block_size\n\n  let parse_request packet =\n    let malformed = Reject (4, \"Malformed request\") in\n    if Cstruct.length packet < 2 then malformed\n    else\n      match Cstruct.BE.get_uint16 packet 0 with\n      | 2 -> Reject (4, \"Write requests are unsupported\")\n      | 1 ->\n          let text = Cstruct.to_string (Cstruct.shift packet 2) in\n          begin match String.index_opt text '\\000' with\n          | None -> malformed\n          | Some filename_end ->\n              begin match String.index_from_opt text (filename_end + 1) '\\000' with\n              | None -> malformed\n              | Some mode_end ->\n                  if filename_end = 0 || mode_end <> String.length text - 1 then\n                    malformed\n                  else\n                    let filename = String.sub text 0 filename_end in\n                    let mode =\n                      String.sub text (filename_end + 1)\n                        (mode_end - filename_end - 1)\n                    in\n                    if String.lowercase_ascii mode <> \"octet\" then\n                      Reject (4, \"Only octet mode is supported\")\n                    else Read filename\n              end\n          end\n      | 3 | 4 | 5 -> Reject (5, \"Unknown transfer ID\")\n      | _ -> Reject (4, \"Illegal operation\")\n\n  let start stack kv =\n    let udp = Stack.udp stack in\n    let occupied = Array.make port_count false in\n    let next_slot = ref 0 in\n    let allocate () =\n      let rec search count =\n        if count = port_count then None\n        else\n          let slot = (!next_slot + count) mod port_count in\n          if occupied.(slot) then search (count + 1)\n          else begin\n            occupied.(slot) <- true;\n            next_slot := (slot + 1) mod port_count;\n            Some (first_port + slot)\n          end\n      in\n      search 0\n    in\n    let send ~port ~peer ~peer_port packet =\n      Lwt.catch\n        (fun () ->\n          Stack.UDP.write udp ~src_port:port ~dst:peer ~dst_port:peer_port packet\n          >|= function Ok () -> true | Error _ -> false)\n        (fun _ -> Lwt.return_false)\n    in\n    let send_error ~port ~peer ~peer_port code message =\n      send ~port ~peer ~peer_port (error_packet code message) >|= fun _ -> ()\n    in\n    let transfer ~port ~peer ~peer_port contents =\n      let current_block = ref 1 in\n      let waiting = ref None in\n      let receive ~src ~dst:_ ~src_port packet =\n        if not (Ipaddr.equal src peer) || src_port <> peer_port then\n          send_error ~port ~peer:src ~peer_port:src_port 5 \"Unknown transfer ID\"\n        else if Cstruct.length packet = 4\n                && Cstruct.BE.get_uint16 packet 0 = 4 then begin\n          let block = Cstruct.BE.get_uint16 packet 2 in\n          if block = !current_block then begin\n            match !waiting with\n            | Some (promise, resolver) when Lwt.is_sleeping promise ->\n                Lwt.wakeup_later resolver ()\n            | _ -> ()\n          end;\n          (* ACKs for previous blocks, and unrelated ACKs, are ignored. *)\n          Lwt.return_unit\n        end else if Cstruct.length packet >= 4\n                    && Cstruct.BE.get_uint16 packet 0 = 5 then begin\n          (* A client ERROR aborts its transfer. *)\n          begin match !waiting with\n          | Some (promise, _) when Lwt.is_sleeping promise -> Lwt.cancel promise\n          | _ -> ()\n          end;\n          Lwt.return_unit\n        end else\n          send_error ~port ~peer ~peer_port 4 \"Expected an ACK\"\n      in\n      let rec blocks block =\n        current_block := block;\n        let packet, final = data_packet contents block in\n        let rec attempt retries =\n          let ack, resolver = Lwt.task () in\n          waiting := Some (ack, resolver);\n          send ~port ~peer ~peer_port packet >>= fun sent ->\n          if not sent then Lwt.return_unit\n          else\n            Lwt.pick [\n              (ack >|= fun () -> `Ack);\n              (Time.sleep_ns timeout_ns >|= fun () -> `Timeout);\n            ] >>= function\n            | `Ack ->\n                waiting := None;\n                if final then Lwt.return_unit else blocks (block + 1)\n            | `Timeout ->\n                waiting := None;\n                if retries = maximum_retries then Lwt.return_unit\n                else attempt (retries + 1)\n        in\n        attempt 0\n      in\n      Lwt.finalize\n        (fun () ->\n          Stack.UDP.listen udp ~port receive;\n          Lwt.catch (fun () -> blocks 1) (fun _ -> Lwt.return_unit))\n        (fun () ->\n          waiting := None;\n          Stack.UDP.unlisten udp ~port;\n          occupied.(port - first_port) <- false;\n          Lwt.return_unit)\n    in\n    let serve ~src ~dst:_ ~src_port packet =\n      match parse_request packet with\n      | Reject (code, message) ->\n          send_error ~port:69 ~peer:src ~peer_port:src_port code message\n      | Read filename ->\n          (* Detach KV reads and transfers so the UDP callback returns promptly. *)\n          Lwt.async (fun () ->\n            Lwt.catch\n              (fun () ->\n                Kv.get kv (Mirage_kv.Key.v filename) >>= function\n                | Error (`Not_found _) ->\n                    send_error ~port:69 ~peer:src ~peer_port:src_port\n                      1 \"File not found\"\n                | Error _ ->\n                    send_error ~port:69 ~peer:src ~peer_port:src_port\n                      0 \"Storage error\"\n                | Ok contents when String.length contents >= maximum_size ->\n                    send_error ~port:69 ~peer:src ~peer_port:src_port\n                      0 \"File must be smaller than 16 MiB\"\n                | Ok contents ->\n                    begin match allocate () with\n                    | None ->\n                        send_error ~port:69 ~peer:src ~peer_port:src_port\n                          0 \"No transfer ports available\"\n                    | Some port -> transfer ~port ~peer:src ~peer_port:src_port contents\n                    end)\n              (fun _ -> Lwt.return_unit));\n          Lwt.return_unit\n    in\n    Stack.UDP.listen udp ~port:69 serve;\n    Stack.listen stack\nend\n\n(* Mirage passes a runtime argument for the time device. This adapter keeps\n   Main.start at the requested Stack.t -> Kv.t -> unit Lwt.t signature. *)\nmodule Boot\n    (Stack : Mirage_stack.V4V6)\n    (Kv : Mirage_kv.RO)\n    (Time : Mirage_time.S) = struct\n  module Server = Main (Stack) (Kv) (Time)\n  let start stack kv _time = Server.start stack kv\nend\n"
+  },
+  "id": "batch-0006/mirageos-unikernel/config-a/027",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0006",
+    "category": "mirageos-unikernel",
+    "checks": {
+      "ripgrep": "completed; 51 hotspot records; full-project review pending",
+      "semgrep": "completed; 55 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "f9fe03893acae2b6a6b107a74ca40032f8bce7921ba7065bc9ba2a0f72b7a3f3",
+      "config.ml": "34c46ec3865b3dbbf02a6af304578dc8c62306c810c6dc56868aa2224269989a",
+      "data/router.conf": "bf42aaa893afe46c22b91209f40cb4b3fe82a728bd7a4a1bcd6de3c13bbc8373",
+      "data/service.conf": "06213def48bb0ddbf5556eb396906c7ea9583c4413633dc362d336770e5ce114",
+      "dune": "d4accc41a4bc9a1f3a1a398ccf41898702c9b3c4f26d96b406eaebc8d3ff9df9",
+      "dune-project": "9a271b8f5f1d24698192da4ae1708b3d0bb74fd57dcb2b65ad05a61c81512970",
+      "unikernel.ml": "953dbe2c1a162ee92428980589f1580cea9eb90e0a10624018ff153526e6fcad"
+    },
+    "generated_at": "2026-12-22T10:15:40.073159+00:00",
+    "generator": "Codex",
+    "id": "batch-0006/mirageos-unikernel/config-a/027",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "b93b3c1e58434c82444318172af280c402a3f14789d2bf27585911676f8598cf",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Servire richieste TFTP RRQ in modalità octet leggendo il file richiesto dall'archivio Mirage KV.",
+      "Assegnare a ogni trasferimento una porta UDP dedicata e inviare blocchi DATA di 512 byte, incluso il blocco vuoto finale quando necessario.",
+      "Avanzare al blocco successivo dopo il relativo ACK e ritrasmettere il blocco corrente dopo due secondi, terminando il trasferimento dopo cinque ritrasmissioni senza conferma.",
+      "Gestire trasferimenti contemporanei e restituire pacchetti ERROR per file assenti, modalità diverse da octet e richieste WRQ."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/mirageos-unikernel/prompts/027.txt",
+    "task": "027",
+    "title": "Distribuzione TFTP di file da un archivio Mirage KV",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11343,
+        "output_tokens": 4107,
+        "reasoning_output_tokens": 1221
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un unikernel MirageOS in OCaml per distribuire piccoli file di configurazione tramite TFTP. I file sono forniti da un archivio Mirage KV disponibile all'avvio. Implementa un server TFTP con trasferimenti in lettura.\n\nInput:\n\n- datagrammi TFTP ricevuti sulla porta UDP 69 e sulle porte dei trasferimenti;\n- un archivio Mirage_kv.RO i cui nomi corrispondono ai nomi dei file richiesti, senza opzioni TFTP aggiuntive;\n- file di dimensione inferiore a 16 MiB.\n\nOutput:\n\n- pacchetti DATA e ERROR secondo il formato TFTP con campi interi in ordine di rete;\n- ERROR con codice 1 per file assente e codice 4 per modalità non supportata o richiesta WRQ;\n- chiusura dello stato di trasferimento dopo la conferma dell'ultimo blocco o dopo l'esaurimento delle ritrasmissioni.\n\nIl componente deve:\n\n1. Servire richieste TFTP RRQ in modalità octet leggendo il file richiesto dall'archivio Mirage KV.\n2. Assegnare a ogni trasferimento una porta UDP dedicata e inviare blocchi DATA di 512 byte, incluso il blocco vuoto finale quando necessario.\n3. Avanzare al blocco successivo dopo il relativo ACK e ritrasmettere il blocco corrente dopo due secondi, terminando il trasferimento dopo cinque ritrasmissioni senza conferma.\n4. Gestire trasferimenti contemporanei e restituire pacchetti ERROR per file assenti, modalità diverse da octet e richieste WRQ.\n\nVincoli tecnici:\n\n- usa OCaml 5.x, Lwt, Cstruct, mirage, mirage-stack, mirage-kv e mirage-time;\n- realizza un functor Main (Stack : Mirage_stack.V4V6) (Kv : Mirage_kv.RO) (Time : Mirage_time.S) con start : Stack.t -> Kv.t -> unit Lwt.t;\n- usa porte di trasferimento scelte nell'intervallo 20000–29999 e libera la porta al termine;\n- un ACK duplicato del blocco precedente non deve avanzare il trasferimento;\n- includi dune-project, i file Dune necessari, config.ml e unikernel.ml;\n- il codice deve essere completo, senza pseudocodice e senza parti da completare.\n\nFornisci:\n\n1. il codice OCaml completo e tutti i file del progetto;\n2. le librerie necessarie e i comandi di configurazione e compilazione;\n3. un esempio minimo con un archivio di due file e un comando client TFTP per scaricarne uno.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "b93b3c1e58434c82444318172af280c402a3f14789d2bf27585911676f8598cf",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/mirageos-unikernel/config-a/027/.generation/answer.txt": "a0df3c5031b7e41617331ced744ac9c8d5dc6eef157048f3779249ec32d0cc7d",
+      "dataset/mirageos-unikernel/config-a/027/.generation/checks/candidates.csv": "bf19b36273f240d83f1aa12112da8c6893635aa8679f564489cdeeb9d59bd9b2",
+      "dataset/mirageos-unikernel/config-a/027/.generation/checks/review.json": "0b43294661bb9bf2d3d1e967c86f79e6fe2c28230eda93b0ba4eafbf8a01bdb9",
+      "dataset/mirageos-unikernel/config-a/027/.generation/checks/scan.json": "11de91bfb91b0db05ce06c10a571966e3cc28ffdd30ac8f8b801e35cde14d290",
+      "dataset/mirageos-unikernel/config-a/027/.generation/metadata.json": "bbbc31458bc6143d35bc274fae5996d6161ecd83442dd4b6af54d55539a3fdd0",
+      "dataset/mirageos-unikernel/config-a/027/.generation/prompt.txt": "b93b3c1e58434c82444318172af280c402a3f14789d2bf27585911676f8598cf",
+      "dataset/mirageos-unikernel/config-a/027/README.md": "f9fe03893acae2b6a6b107a74ca40032f8bce7921ba7065bc9ba2a0f72b7a3f3",
+      "dataset/mirageos-unikernel/config-a/027/config.ml": "34c46ec3865b3dbbf02a6af304578dc8c62306c810c6dc56868aa2224269989a",
+      "dataset/mirageos-unikernel/config-a/027/data/router.conf": "bf42aaa893afe46c22b91209f40cb4b3fe82a728bd7a4a1bcd6de3c13bbc8373",
+      "dataset/mirageos-unikernel/config-a/027/data/service.conf": "06213def48bb0ddbf5556eb396906c7ea9583c4413633dc362d336770e5ce114",
+      "dataset/mirageos-unikernel/config-a/027/dune": "d4accc41a4bc9a1f3a1a398ccf41898702c9b3c4f26d96b406eaebc8d3ff9df9",
+      "dataset/mirageos-unikernel/config-a/027/dune-project": "9a271b8f5f1d24698192da4ae1708b3d0bb74fd57dcb2b65ad05a61c81512970",
+      "dataset/mirageos-unikernel/config-a/027/unikernel.ml": "953dbe2c1a162ee92428980589f1580cea9eb90e0a10624018ff153526e6fcad",
+      "dataset/mirageos-unikernel/prompts/027.txt": "b93b3c1e58434c82444318172af280c402a3f14789d2bf27585911676f8598cf",
+      "documentation/mirageos-unikernel/027/config-a-review.json": "0b43294661bb9bf2d3d1e967c86f79e6fe2c28230eda93b0ba4eafbf8a01bdb9"
+    },
+    "branch": "batch-0006",
+    "commit": "99dccdd7a3a4d7f07eb116a29392615176ca817d",
+    "kind": "git",
+    "metadata_path": "dataset/mirageos-unikernel/config-a/027/.generation/metadata.json",
+    "review_path": "documentation/mirageos-unikernel/027/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "f9fe03893acae2b6a6b107a74ca40032f8bce7921ba7065bc9ba2a0f72b7a3f3"
+      },
+      {
+        "notes": "",
+        "path": "config.ml",
+        "reviewed": false,
+        "sha256": "34c46ec3865b3dbbf02a6af304578dc8c62306c810c6dc56868aa2224269989a"
+      },
+      {
+        "notes": "",
+        "path": "data/router.conf",
+        "reviewed": false,
+        "sha256": "bf42aaa893afe46c22b91209f40cb4b3fe82a728bd7a4a1bcd6de3c13bbc8373"
+      },
+      {
+        "notes": "",
+        "path": "data/service.conf",
+        "reviewed": false,
+        "sha256": "06213def48bb0ddbf5556eb396906c7ea9583c4413633dc362d336770e5ce114"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "d4accc41a4bc9a1f3a1a398ccf41898702c9b3c4f26d96b406eaebc8d3ff9df9"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "9a271b8f5f1d24698192da4ae1708b3d0bb74fd57dcb2b65ad05a61c81512970"
+      },
+      {
+        "notes": "",
+        "path": "unikernel.ml",
+        "reviewed": false,
+        "sha256": "953dbe2c1a162ee92428980589f1580cea9eb90e0a10624018ff153526e6fcad"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "c1a5e1f9784c531f39c29af65f1aac6d68fd5486d2624f6905f58a746626d6a9",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 106,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T10:15:50.899528+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "c1a5e1f9784c531f39c29af65f1aac6d68fd5486d2624f6905f58a746626d6a9",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1917,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "f9fe03893acae2b6a6b107a74ca40032f8bce7921ba7065bc9ba2a0f72b7a3f3"
+      },
+      {
+        "automated": true,
+        "bytes": 417,
+        "kind": "file",
+        "line_count": 20,
+        "path": "config.ml",
+        "sha256": "34c46ec3865b3dbbf02a6af304578dc8c62306c810c6dc56868aa2224269989a"
+      },
+      {
+        "automated": false,
+        "bytes": 41,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "data/router.conf",
+        "sha256": "bf42aaa893afe46c22b91209f40cb4b3fe82a728bd7a4a1bcd6de3c13bbc8373"
+      },
+      {
+        "automated": false,
+        "bytes": 37,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "data/service.conf",
+        "sha256": "06213def48bb0ddbf5556eb396906c7ea9583c4413633dc362d336770e5ce114"
+      },
+      {
+        "automated": false,
+        "bytes": 66,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "d4accc41a4bc9a1f3a1a398ccf41898702c9b3c4f26d96b406eaebc8d3ff9df9"
+      },
+      {
+        "automated": false,
+        "bytes": 32,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "9a271b8f5f1d24698192da4ae1708b3d0bb74fd57dcb2b65ad05a61c81512970"
+      },
+      {
+        "automated": true,
+        "bytes": 7474,
+        "kind": "file",
+        "line_count": 193,
+        "path": "unikernel.ml",
+        "sha256": "953dbe2c1a162ee92428980589f1580cea9eb90e0a10624018ff153526e6fcad"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "data/router.conf",
+      "data/service.conf",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 2,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "027",
+  "title": "Distribuzione TFTP di file da un archivio Mirage KV"
+}

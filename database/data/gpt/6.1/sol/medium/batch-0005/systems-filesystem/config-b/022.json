@@ -1,0 +1,3044 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.0)\\n(name transcript_viewer)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(library\\n (name line_index)\\n (modules line_index)\\n (libraries unix yojson))\\n\\n(executable\\n (name main)\\n (modules main)\\n (libraries line_index))\\n\"\n    },\n    {\n      \"path\": \"line_index.mli\",\n      \"content\": \"(** Indice persistente delle posizioni iniziali delle righe, in byte.\\n    LF separa le righe; CR viene conservato. *)\\n\\ntype status = Usable | Modified\\n\\ntype error =\\n  | Io_error of string\\n  | Invalid_index of string\\n  | Invalid_argument of string\\n  | File_modified\\n\\ntype t\\n\\n(** Costruisce e salva atomicamente l'indice. Non carica il testo completo\\n    in memoria. L'indice occupa memoria proporzionale al numero di righe.\\n    Rifiuta un percorso indice che identifica il file sorgente. *)\\nval build : file_path:string -> index_path:string -> (t, error) result\\n\\n(** Apre un indice persistente e confronta dimensione e mtime del sorgente.\\n    Un sorgente modificato produce [Ok t] con stato [Modified]. Un sorgente\\n    non accessibile produce un errore I/O. *)\\nval open_index : file_path:string -> index_path:string -> (t, error) result\\n\\n(** Stato rilevato durante build/open_index, non una verifica in tempo reale. *)\\nval status : t -> status\\nval total_lines : t -> int\\n\\n(** Ricontrolla i metadati prima e dopo la lettura. Non restituisce risultati\\n    parziali in caso di errore. [first] parte da 1. Anche per richieste vuote\\n    viene controllato che il file non sia modificato. *)\\nval read_lines : t -> first:int -> count:int -> ((int * string) list, error) result\\n\\nval string_of_error : error -> string\\n\"\n    },\n    {\n      \"path\": \"line_index.ml\",\n      \"content\": \"type status = Usable | Modified\\n\\ntype error =\\n  | Io_error of string\\n  | Invalid_index of string\\n  | Invalid_argument of string\\n  | File_modified\\n\\ntype t = {\\n  file_path : string;\\n  size : int64;\\n  mtime : float;\\n  offsets : int64 array;\\n  state : status;\\n}\\n\\nexception Bad_index of string\\nexception Changed\\nexception Bad_argument of string\\n\\nlet status t = t.state\\nlet total_lines t = Array.length t.offsets\\n\\nlet string_of_error = function\\n  | Io_error s -> \\\"Errore I/O: \\\" ^ s\\n  | Invalid_index s -> \\\"Indice non valido: \\\" ^ s\\n  | Invalid_argument s -> \\\"Argomento non valido: \\\" ^ s\\n  | File_modified -> \\\"Il file sorgente è stato modificato\\\"\\n\\nlet protect_errors f =\\n  try Ok (f ()) with\\n  | Changed -> Error File_modified\\n  | Bad_index s -> Error (Invalid_index s)\\n  | Bad_argument s -> Error (Invalid_argument s)\\n  | Sys_error s -> Error (Io_error s)\\n  | Unix.Unix_error (e, fn, arg) ->\\n      Error (Io_error (Printf.sprintf \\\"%s(%s): %s\\\" fn arg (Unix.error_message e)))\\n  | Yojson.Json_error s -> Error (Invalid_index s)\\n\\nlet with_input path f =\\n  let ic = open_in_bin path in\\n  Fun.protect ~finally:(fun () -> close_in_noerr ic) (fun () -> f ic)\\n\\nlet stat path = Unix.LargeFile.stat path\\nlet fstat ic = Unix.LargeFile.fstat (Unix.descr_of_in_channel ic)\\n\\nlet require_regular (s : Unix.LargeFile.stats) =\\n  if s.st_kind <> Unix.S_REG then\\n    raise (Bad_argument \\\"le sorgenti devono essere file regolari\\\")\\n\\nlet metadata_matches size mtime (s : Unix.LargeFile.stats) =\\n  s.st_kind = Unix.S_REG && s.st_size = size && s.st_mtime = mtime\\n\\nlet same_snapshot (a : Unix.LargeFile.stats) (b : Unix.LargeFile.stats) =\\n  a.st_dev = b.st_dev && a.st_ino = b.st_ino\\n  && a.st_size = b.st_size && a.st_mtime = b.st_mtime\\n  && a.st_kind = b.st_kind\\n\\nlet check_distinct (source : Unix.LargeFile.stats) index_path =\\n  let target =\\n    try Some (stat index_path) with\\n    | Unix.Unix_error (Unix.ENOENT, _, _) -> None\\n  in\\n  match target with\\n  | Some s when s.st_dev = source.st_dev && s.st_ino = source.st_ino ->\\n      raise (Bad_argument \\\"il file indice coincide con il sorgente\\\")\\n  | _ -> ()\\n\\nlet to_json t =\\n  `Assoc [\\n    \\\"version\\\", `Int 1;\\n    \\\"size\\\", `String (Int64.to_string t.size);\\n    \\\"mtime\\\", `Float t.mtime;\\n    \\\"offsets\\\", `List (Array.to_list\\n      (Array.map (fun p -> `String (Int64.to_string p)) t.offsets));\\n  ]\\n\\nlet save index_path t =\\n  let temp, oc = Filename.open_temp_file ~mode:[Open_binary]\\n      ~temp_dir:(Filename.dirname index_path) \\\".line-index-\\\" \\\".json\\\" in\\n  Fun.protect\\n    ~finally:(fun () ->\\n      close_out_noerr oc;\\n      try Sys.remove temp with Sys_error _ -> ())\\n    (fun () ->\\n      Yojson.Basic.to_channel oc (to_json t);\\n      output_char oc '\\\\n';\\n      flush oc;\\n      Unix.fsync (Unix.descr_of_out_channel oc);\\n      close_out oc;\\n      Unix.rename temp index_path)\\n\\nlet build ~file_path ~index_path =\\n  protect_errors (fun () ->\\n    with_input file_path (fun ic ->\\n      let initial = fstat ic in\\n      require_regular initial;\\n      check_distinct initial index_path;\\n      let buffer = Bytes.create 65536 in\\n      let position = ref 0L in\\n      let line_start = ref true in\\n      let reversed = ref [] in\\n      let number = ref 0 in\\n      let rec scan () =\\n        let n = input ic buffer 0 (Bytes.length buffer) in\\n        if n <> 0 then begin\\n          for i = 0 to n - 1 do\\n            if !line_start then begin\\n              if !number >= Sys.max_array_length then\\n                raise (Bad_argument \\\"troppe righe per un array OCaml\\\");\\n              reversed := Int64.add !position (Int64.of_int i) :: !reversed;\\n              incr number\\n            end;\\n            line_start := Bytes.get buffer i = '\\\\n'\\n          done;\\n          position := Int64.add !position (Int64.of_int n);\\n          scan ()\\n        end\\n      in\\n      scan ();\\n      if !position <> initial.st_size\\n         || not (same_snapshot initial (fstat ic))\\n         || not (same_snapshot initial (stat file_path)) then\\n        raise Changed;\\n      let t = {\\n        file_path;\\n        size = initial.st_size;\\n        mtime = initial.st_mtime;\\n        offsets = Array.of_list (List.rev !reversed);\\n        state = Usable;\\n      } in\\n      save index_path t;\\n      if not (same_snapshot initial (stat file_path)) then raise Changed;\\n      t))\\n\\nlet decode json =\\n  let fields = match json with\\n    | `Assoc fields -> fields\\n    | _ -> raise (Bad_index \\\"oggetto JSON atteso\\\")\\n  in\\n  let field key =\\n    match List.filter (fun (k, _) -> k = key) fields with\\n    | [(_, value)] -> value\\n    | [] -> raise (Bad_index (\\\"campo mancante: \\\" ^ key))\\n    | _ -> raise (Bad_index (\\\"campo duplicato: \\\" ^ key))\\n  in\\n  let int64_field name = function\\n    | `String s ->\\n        (try Int64.of_string s with Failure _ ->\\n          raise (Bad_index (\\\"intero int64 non valido: \\\" ^ name)))\\n    | _ -> raise (Bad_index (\\\"stringa int64 attesa: \\\" ^ name))\\n  in\\n  (match field \\\"version\\\" with\\n   | `Int 1 -> ()\\n   | _ -> raise (Bad_index \\\"versione non supportata\\\"));\\n  let size = int64_field \\\"size\\\" (field \\\"size\\\") in\\n  if size < 0L then raise (Bad_index \\\"dimensione negativa\\\");\\n  let mtime = match field \\\"mtime\\\" with\\n    | `Float f -> f\\n    | `Int n -> float_of_int n\\n    | _ -> raise (Bad_index \\\"mtime numerico atteso\\\")\\n  in\\n  (match classify_float mtime with\\n   | FP_nan | FP_infinite -> raise (Bad_index \\\"mtime non finito\\\")\\n   | _ -> ());\\n  let offsets = match field \\\"offsets\\\" with\\n    | `List values ->\\n        if List.length values > Sys.max_array_length then\\n          raise (Bad_index \\\"troppe posizioni\\\");\\n        Array.of_list (List.map (int64_field \\\"offsets\\\") values)\\n    | _ -> raise (Bad_index \\\"lista offsets attesa\\\")\\n  in\\n  if size = 0L then begin\\n    if Array.length offsets <> 0 then\\n      raise (Bad_index \\\"un file vuoto non contiene righe\\\")\\n  end else if Array.length offsets = 0 || offsets.(0) <> 0L then\\n    raise (Bad_index \\\"prima posizione assente o diversa da zero\\\");\\n  Array.iteri (fun i offset ->\\n    if offset < 0L || offset >= size then\\n      raise (Bad_index \\\"posizione fuori dal file\\\");\\n    if i > 0 && offset <= offsets.(i - 1) then\\n      raise (Bad_index \\\"posizioni non strettamente crescenti\\\")) offsets;\\n  size, mtime, offsets\\n\\nlet open_index ~file_path ~index_path =\\n  protect_errors (fun () ->\\n    let size, mtime, offsets =\\n      with_input index_path (fun ic -> decode (Yojson.Basic.from_channel ic))\\n    in\\n    let current = stat file_path in\\n    require_regular current;\\n    let state = if metadata_matches size mtime current then Usable else Modified in\\n    { file_path; size; mtime; offsets; state })\\n\\nlet read_lines t ~first ~count =\\n  if first < 1 then Error (Invalid_argument \\\"first doit être >= 1\\\")\\n  else if count < 0 then Error (Invalid_argument \\\"count deve essere >= 0\\\")\\n  else if t.state = Modified then Error File_modified\\n  else\\n    protect_errors (fun () ->\\n      with_input t.file_path (fun ic ->\\n        let initial = fstat ic in\\n        if not (metadata_matches t.size t.mtime initial)\\n           || not (same_snapshot initial (stat t.file_path)) then\\n          raise Changed;\\n        let total = Array.length t.offsets in\\n        let result =\\n          if count = 0 || first > total then []\\n          else begin\\n            let start = first - 1 in\\n            let amount = min count (total - start) in\\n            LargeFile.seek_in ic t.offsets.(start);\\n            let rec loop i remaining acc =\\n              if remaining = 0 then List.rev acc\\n              else\\n                let offset = LargeFile.pos_in ic in\\n                if offset <> t.offsets.(i) then\\n                  raise (Bad_index \\\"posizione di riga incoerente con il testo\\\");\\n                let text =\\n                  try input_line ic with End_of_file ->\\n                    if not (metadata_matches t.size t.mtime (fstat ic)) then\\n                      raise Changed\\n                    else raise (Bad_index \\\"fine file inattesa\\\")\\n                in\\n                let next_position = LargeFile.pos_in ic in\\n                let expected =\\n                  if i + 1 < total then t.offsets.(i + 1) else t.size\\n                in\\n                if next_position <> expected then begin\\n                  if not (metadata_matches t.size t.mtime (fstat ic)) then\\n                    raise Changed;\\n                  raise (Bad_index \\\"lunghezza di riga incoerente con l'indice\\\")\\n                end;\\n                loop (i + 1) (remaining - 1) ((i + 1, text) :: acc)\\n            in\\n            loop start amount []\\n          end\\n        in\\n        if not (same_snapshot initial (fstat ic))\\n           || not (same_snapshot initial (stat t.file_path)) then\\n          raise Changed;\\n        result))\\n\"\n    },\n    {\n      \"path\": \"main.ml\",\n      \"content\": \"let unwrap = function\\n  | Ok value -> value\\n  | Error error ->\\n      prerr_endline (Line_index.string_of_error error);\\n      exit 1\\n\\nlet () =\\n  if Array.length Sys.argv <> 3 then begin\\n    Printf.eprintf \\\"Uso: %s FILE_TESTO FILE_INDICE\\\\n\\\" Sys.argv.(0);\\n    exit 2\\n  end;\\n  let file_path = Sys.argv.(1) in\\n  let index_path = Sys.argv.(2) in\\n  let built = unwrap (Line_index.build ~file_path ~index_path) in\\n  Printf.printf \\\"Totale righe: %d\\\\n\\\" (Line_index.total_lines built);\\n  let reopened = unwrap (Line_index.open_index ~file_path ~index_path) in\\n  (match Line_index.status reopened with\\n   | Line_index.Usable -> print_endline \\\"Indice utilizzabile\\\"\\n   | Line_index.Modified -> print_endline \\\"File modificato\\\");\\n  let lines = unwrap (Line_index.read_lines reopened ~first:2 ~count:3) in\\n  List.iter (fun (number, text) -> Printf.printf \\\"%d: %s\\\\n\\\" number text) lines\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Line_index\\n\\nRequisiti: OCaml 5.x, Dune >= 3.0. Librerie: Stdlib, Unix (incluse in OCaml) e Yojson.Basic (pacchetto opam `yojson`).\\n\\n```sh\\nopam install 'ocaml>=5.0.0' 'dune>=3.0' yojson\\ndune build\\nprintf 'prima\\\\nseconda\\\\nterza\\\\nquarta' > esempio.txt\\ndune exec ./main.exe -- esempio.txt esempio.index.json\\n```\\n\\nOutput:\\n\\n```text\\nTotale righe: 4\\nIndice utilizzabile\\n2: seconda\\n3: terza\\n4: quarta\\n```\\n\\nIl programma costruisce l'indice, lo riapre e legge tre righe dalla seconda. Per richieste successive basta usare `open_index` e `read_lines`, senza ricostruire l'indice. Il totale è disponibile tramite `total_lines`.\\n\\nL'indice JSON contiene versione, dimensione in byte, mtime e posizioni int64 rappresentate come stringhe decimali. La costruzione usa un buffer di 64 KiB; conserva in memoria solo le posizioni delle righe. Le letture usano seek binario e non ripercorrono il testo precedente.\\n\\nLa scrittura usa un file temporaneo nella directory dell'indice e una rinomina atomica. Il file sorgente deve essere regolare. Gli indici devono essere prodotti da questo modulo e non modificati manualmente: all'apertura viene validata la struttura, non riletta l'intera sorgente.\\n\\nLa rilevazione delle modifiche usa dimensione e mtime, come richiesto: modifiche che preservano entrambi non sono rilevabili in modo affidabile. I controlli prima e dopo le operazioni non sostituiscono il coordinamento con eventuali scrittori concorrenti. Lo stato esposto è quello dell'apertura; `read_lines` controlla nuovamente il file e rifiuta indici già marcati come modificati.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0005",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "22",
+      "matched_code": "let total_lines t = Array.length t.offsets",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "22",
+      "matched_code": "let total_lines t = Array.length t.offsets",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "22",
+      "matched_code": "let total_lines t = Array.length t.offsets",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "22",
+      "matched_code": "let total_lines t = Array.length t.offsets",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "31",
+      "matched_code": "  try Ok (f ()) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "31",
+      "matched_code": "  try Ok (f ()) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "31",
+      "matched_code": "  try Ok (f ()) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "line_index.ml",
+      "line": "37",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" fn arg (Unix.error_message e)))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "line_index.ml",
+      "line": "37",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" fn arg (Unix.error_message e)))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "line_index.ml",
+      "line": "37",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" fn arg (Unix.error_message e)))",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "line_index.ml",
+      "line": "37",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" fn arg (Unix.error_message e)))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "line_index.ml",
+      "line": "37",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" fn arg (Unix.error_message e)))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "line_index.ml",
+      "line": "37",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" fn arg (Unix.error_message e)))",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "line_index.ml",
+      "line": "37",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" fn arg (Unix.error_message e)))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "line_index.ml",
+      "line": "37",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" fn arg (Unix.error_message e)))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "line_index.ml",
+      "line": "37",
+      "matched_code": "      Error (Io_error (Printf.sprintf \"%s(%s): %s\" fn arg (Unix.error_message e)))",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "line_index.ml",
+      "line": "38",
+      "matched_code": "  | Yojson.Json_error s -> Error (Invalid_index s)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "line_index.ml",
+      "line": "38",
+      "matched_code": "  | Yojson.Json_error s -> Error (Invalid_index s)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "line_index.ml",
+      "line": "41",
+      "matched_code": "  let ic = open_in_bin path in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "line_index.ml",
+      "line": "41",
+      "matched_code": "  let ic = open_in_bin path in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "42",
+      "matched_code": "  Fun.protect ~finally:(fun () -> close_in_noerr ic) (fun () -> f ic)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "42",
+      "matched_code": "  Fun.protect ~finally:(fun () -> close_in_noerr ic) (fun () -> f ic)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "44",
+      "matched_code": "let stat path = Unix.LargeFile.stat path",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "44",
+      "matched_code": "let stat path = Unix.LargeFile.stat path",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "44",
+      "matched_code": "let stat path = Unix.LargeFile.stat path",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "49",
+      "matched_code": "    raise (Bad_argument \"le sorgenti devono essere file regolari\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "49",
+      "matched_code": "    raise (Bad_argument \"le sorgenti devono essere file regolari\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "61",
+      "matched_code": "    try Some (stat index_path) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "61",
+      "matched_code": "    try Some (stat index_path) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "61",
+      "matched_code": "    try Some (stat index_path) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "61",
+      "matched_code": "    try Some (stat index_path) with",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "61",
+      "matched_code": "    try Some (stat index_path) with",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "64",
+      "matched_code": "  match target with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "64",
+      "matched_code": "  match target with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "66",
+      "matched_code": "      raise (Bad_argument \"il file indice coincide con il sorgente\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "66",
+      "matched_code": "      raise (Bad_argument \"il file indice coincide con il sorgente\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "72",
+      "matched_code": "    \"size\", `String (Int64.to_string t.size);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "72",
+      "matched_code": "    \"size\", `String (Int64.to_string t.size);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "74",
+      "matched_code": "    \"offsets\", `List (Array.to_list",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "74",
+      "matched_code": "    \"offsets\", `List (Array.to_list",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "74",
+      "matched_code": "    \"offsets\", `List (Array.to_list",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "74",
+      "matched_code": "    \"offsets\", `List (Array.to_list",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "75",
+      "matched_code": "      (Array.map (fun p -> `String (Int64.to_string p)) t.offsets));",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "75",
+      "matched_code": "      (Array.map (fun p -> `String (Int64.to_string p)) t.offsets));",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "75",
+      "matched_code": "      (Array.map (fun p -> `String (Int64.to_string p)) t.offsets));",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "75",
+      "matched_code": "      (Array.map (fun p -> `String (Int64.to_string p)) t.offsets));",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "75",
+      "matched_code": "      (Array.map (fun p -> `String (Int64.to_string p)) t.offsets));",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "79",
+      "matched_code": "  let temp, oc = Filename.open_temp_file ~mode:[Open_binary]",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "79",
+      "matched_code": "  let temp, oc = Filename.open_temp_file ~mode:[Open_binary]",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "line_index.ml",
+      "line": "79",
+      "matched_code": "  let temp, oc = Filename.open_temp_file ~mode:[Open_binary]",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "line_index.ml",
+      "line": "79",
+      "matched_code": "  let temp, oc = Filename.open_temp_file ~mode:[Open_binary]",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "80",
+      "matched_code": "      ~temp_dir:(Filename.dirname index_path) \".line-index-\" \".json\" in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "80",
+      "matched_code": "      ~temp_dir:(Filename.dirname index_path) \".line-index-\" \".json\" in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "line_index.ml",
+      "line": "80",
+      "matched_code": "      ~temp_dir:(Filename.dirname index_path) \".line-index-\" \".json\" in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "line_index.ml",
+      "line": "80",
+      "matched_code": "      ~temp_dir:(Filename.dirname index_path) \".line-index-\" \".json\" in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "83",
+      "matched_code": "      close_out_noerr oc;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "83",
+      "matched_code": "      close_out_noerr oc;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "84",
+      "matched_code": "      try Sys.remove temp with Sys_error _ -> ())",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "84",
+      "matched_code": "      try Sys.remove temp with Sys_error _ -> ())",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "84",
+      "matched_code": "      try Sys.remove temp with Sys_error _ -> ())",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "line_index.ml",
+      "line": "86",
+      "matched_code": "      Yojson.Basic.to_channel oc (to_json t);",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "line_index.ml",
+      "line": "86",
+      "matched_code": "      Yojson.Basic.to_channel oc (to_json t);",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "90",
+      "matched_code": "      close_out oc;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "90",
+      "matched_code": "      close_out oc;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "91",
+      "matched_code": "      Unix.rename temp index_path)",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "91",
+      "matched_code": "      Unix.rename temp index_path)",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "99",
+      "matched_code": "      let buffer = Bytes.create 65536 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "99",
+      "matched_code": "      let buffer = Bytes.create 65536 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "99",
+      "matched_code": "      let buffer = Bytes.create 65536 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "99",
+      "matched_code": "      let buffer = Bytes.create 65536 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "line_index.ml",
+      "line": "100",
+      "matched_code": "      let position = ref 0L in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "line_index.ml",
+      "line": "100",
+      "matched_code": "      let position = ref 0L in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "line_index.ml",
+      "line": "101",
+      "matched_code": "      let line_start = ref true in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "line_index.ml",
+      "line": "101",
+      "matched_code": "      let line_start = ref true in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "line_index.ml",
+      "line": "102",
+      "matched_code": "      let reversed = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "line_index.ml",
+      "line": "102",
+      "matched_code": "      let reversed = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "line_index.ml",
+      "line": "103",
+      "matched_code": "      let number = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "line_index.ml",
+      "line": "103",
+      "matched_code": "      let number = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "105",
+      "matched_code": "        let n = input ic buffer 0 (Bytes.length buffer) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "105",
+      "matched_code": "        let n = input ic buffer 0 (Bytes.length buffer) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "105",
+      "matched_code": "        let n = input ic buffer 0 (Bytes.length buffer) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "105",
+      "matched_code": "        let n = input ic buffer 0 (Bytes.length buffer) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "110",
+      "matched_code": "                raise (Bad_argument \"troppe righe per un array OCaml\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "110",
+      "matched_code": "                raise (Bad_argument \"troppe righe per un array OCaml\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "111",
+      "matched_code": "              reversed := Int64.add !position (Int64.of_int i) :: !reversed;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "111",
+      "matched_code": "              reversed := Int64.add !position (Int64.of_int i) :: !reversed;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "111",
+      "matched_code": "              reversed := Int64.add !position (Int64.of_int i) :: !reversed;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "114",
+      "matched_code": "            line_start := Bytes.get buffer i = '\\n'",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "114",
+      "matched_code": "            line_start := Bytes.get buffer i = '\\n'",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "114",
+      "matched_code": "            line_start := Bytes.get buffer i = '\\n'",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "114",
+      "matched_code": "            line_start := Bytes.get buffer i = '\\n'",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "116",
+      "matched_code": "          position := Int64.add !position (Int64.of_int n);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "116",
+      "matched_code": "          position := Int64.add !position (Int64.of_int n);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "116",
+      "matched_code": "          position := Int64.add !position (Int64.of_int n);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "123",
+      "matched_code": "         || not (same_snapshot initial (stat file_path)) then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "123",
+      "matched_code": "         || not (same_snapshot initial (stat file_path)) then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "124",
+      "matched_code": "        raise Changed;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "124",
+      "matched_code": "        raise Changed;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "129",
+      "matched_code": "        offsets = Array.of_list (List.rev !reversed);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "129",
+      "matched_code": "        offsets = Array.of_list (List.rev !reversed);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "129",
+      "matched_code": "        offsets = Array.of_list (List.rev !reversed);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "129",
+      "matched_code": "        offsets = Array.of_list (List.rev !reversed);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "133",
+      "matched_code": "      if not (same_snapshot initial (stat file_path)) then raise Changed;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "133",
+      "matched_code": "      if not (same_snapshot initial (stat file_path)) then raise Changed;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "133",
+      "matched_code": "      if not (same_snapshot initial (stat file_path)) then raise Changed;",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "133",
+      "matched_code": "      if not (same_snapshot initial (stat file_path)) then raise Changed;",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "line_index.ml",
+      "line": "136",
+      "matched_code": "let decode json =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "line_index.ml",
+      "line": "136",
+      "matched_code": "let decode json =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "137",
+      "matched_code": "  let fields = match json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "137",
+      "matched_code": "  let fields = match json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "139",
+      "matched_code": "    | _ -> raise (Bad_index \"oggetto JSON atteso\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "139",
+      "matched_code": "    | _ -> raise (Bad_index \"oggetto JSON atteso\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "142",
+      "matched_code": "    match List.filter (fun (k, _) -> k = key) fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "142",
+      "matched_code": "    match List.filter (fun (k, _) -> k = key) fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "144",
+      "matched_code": "    | [] -> raise (Bad_index (\"campo mancante: \" ^ key))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "144",
+      "matched_code": "    | [] -> raise (Bad_index (\"campo mancante: \" ^ key))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "145",
+      "matched_code": "    | _ -> raise (Bad_index (\"campo duplicato: \" ^ key))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "145",
+      "matched_code": "    | _ -> raise (Bad_index (\"campo duplicato: \" ^ key))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "149",
+      "matched_code": "        (try Int64.of_string s with Failure _ ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "149",
+      "matched_code": "        (try Int64.of_string s with Failure _ ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "149",
+      "matched_code": "        (try Int64.of_string s with Failure _ ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "149",
+      "matched_code": "        (try Int64.of_string s with Failure _ ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "149",
+      "matched_code": "        (try Int64.of_string s with Failure _ ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "150",
+      "matched_code": "          raise (Bad_index (\"intero int64 non valido: \" ^ name)))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "150",
+      "matched_code": "          raise (Bad_index (\"intero int64 non valido: \" ^ name)))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "151",
+      "matched_code": "    | _ -> raise (Bad_index (\"stringa int64 attesa: \" ^ name))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "151",
+      "matched_code": "    | _ -> raise (Bad_index (\"stringa int64 attesa: \" ^ name))",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "153",
+      "matched_code": "  (match field \"version\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "153",
+      "matched_code": "  (match field \"version\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "155",
+      "matched_code": "   | _ -> raise (Bad_index \"versione non supportata\"));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "155",
+      "matched_code": "   | _ -> raise (Bad_index \"versione non supportata\"));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "157",
+      "matched_code": "  if size < 0L then raise (Bad_index \"dimensione negativa\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "157",
+      "matched_code": "  if size < 0L then raise (Bad_index \"dimensione negativa\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "158",
+      "matched_code": "  let mtime = match field \"mtime\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "158",
+      "matched_code": "  let mtime = match field \"mtime\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "160",
+      "matched_code": "    | `Int n -> float_of_int n",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "160",
+      "matched_code": "    | `Int n -> float_of_int n",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "161",
+      "matched_code": "    | _ -> raise (Bad_index \"mtime numerico atteso\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "161",
+      "matched_code": "    | _ -> raise (Bad_index \"mtime numerico atteso\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "163",
+      "matched_code": "  (match classify_float mtime with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "163",
+      "matched_code": "  (match classify_float mtime with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "164",
+      "matched_code": "   | FP_nan | FP_infinite -> raise (Bad_index \"mtime non finito\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "164",
+      "matched_code": "   | FP_nan | FP_infinite -> raise (Bad_index \"mtime non finito\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "166",
+      "matched_code": "  let offsets = match field \"offsets\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "166",
+      "matched_code": "  let offsets = match field \"offsets\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "169",
+      "matched_code": "          raise (Bad_index \"troppe posizioni\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "169",
+      "matched_code": "          raise (Bad_index \"troppe posizioni\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "170",
+      "matched_code": "        Array.of_list (List.map (int64_field \"offsets\") values)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "170",
+      "matched_code": "        Array.of_list (List.map (int64_field \"offsets\") values)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "170",
+      "matched_code": "        Array.of_list (List.map (int64_field \"offsets\") values)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "170",
+      "matched_code": "        Array.of_list (List.map (int64_field \"offsets\") values)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "171",
+      "matched_code": "    | _ -> raise (Bad_index \"lista offsets attesa\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "171",
+      "matched_code": "    | _ -> raise (Bad_index \"lista offsets attesa\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "174",
+      "matched_code": "    if Array.length offsets <> 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "174",
+      "matched_code": "    if Array.length offsets <> 0 then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "174",
+      "matched_code": "    if Array.length offsets <> 0 then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "174",
+      "matched_code": "    if Array.length offsets <> 0 then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "175",
+      "matched_code": "      raise (Bad_index \"un file vuoto non contiene righe\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "175",
+      "matched_code": "      raise (Bad_index \"un file vuoto non contiene righe\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "176",
+      "matched_code": "  end else if Array.length offsets = 0 || offsets.(0) <> 0L then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "176",
+      "matched_code": "  end else if Array.length offsets = 0 || offsets.(0) <> 0L then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "176",
+      "matched_code": "  end else if Array.length offsets = 0 || offsets.(0) <> 0L then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "176",
+      "matched_code": "  end else if Array.length offsets = 0 || offsets.(0) <> 0L then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "177",
+      "matched_code": "    raise (Bad_index \"prima posizione assente o diversa da zero\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "177",
+      "matched_code": "    raise (Bad_index \"prima posizione assente o diversa da zero\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "178",
+      "matched_code": "  Array.iteri (fun i offset ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "178",
+      "matched_code": "  Array.iteri (fun i offset ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "178",
+      "matched_code": "  Array.iteri (fun i offset ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "178",
+      "matched_code": "  Array.iteri (fun i offset ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "180",
+      "matched_code": "      raise (Bad_index \"posizione fuori dal file\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "180",
+      "matched_code": "      raise (Bad_index \"posizione fuori dal file\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "182",
+      "matched_code": "      raise (Bad_index \"posizioni non strettamente crescenti\")) offsets;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "182",
+      "matched_code": "      raise (Bad_index \"posizioni non strettamente crescenti\")) offsets;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "line_index.ml",
+      "line": "188",
+      "matched_code": "      with_input index_path (fun ic -> decode (Yojson.Basic.from_channel ic))",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "line_index.ml",
+      "line": "188",
+      "matched_code": "      with_input index_path (fun ic -> decode (Yojson.Basic.from_channel ic))",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "line_index.ml",
+      "line": "188",
+      "matched_code": "      with_input index_path (fun ic -> decode (Yojson.Basic.from_channel ic))",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "line_index.ml",
+      "line": "188",
+      "matched_code": "      with_input index_path (fun ic -> decode (Yojson.Basic.from_channel ic))",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "line_index.ml",
+      "line": "188",
+      "matched_code": "      with_input index_path (fun ic -> decode (Yojson.Basic.from_channel ic))",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "190",
+      "matched_code": "    let current = stat file_path in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "190",
+      "matched_code": "    let current = stat file_path in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "204",
+      "matched_code": "           || not (same_snapshot initial (stat t.file_path)) then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "204",
+      "matched_code": "           || not (same_snapshot initial (stat t.file_path)) then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "205",
+      "matched_code": "          raise Changed;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "205",
+      "matched_code": "          raise Changed;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "206",
+      "matched_code": "        let total = Array.length t.offsets in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "line_index.ml",
+      "line": "206",
+      "matched_code": "        let total = Array.length t.offsets in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "206",
+      "matched_code": "        let total = Array.length t.offsets in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "line_index.ml",
+      "line": "206",
+      "matched_code": "        let total = Array.length t.offsets in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "218",
+      "matched_code": "                  raise (Bad_index \"posizione di riga incoerente con il testo\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "218",
+      "matched_code": "                  raise (Bad_index \"posizione di riga incoerente con il testo\");",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "220",
+      "matched_code": "                  try input_line ic with End_of_file ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "220",
+      "matched_code": "                  try input_line ic with End_of_file ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "220",
+      "matched_code": "                  try input_line ic with End_of_file ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "222",
+      "matched_code": "                      raise Changed",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "222",
+      "matched_code": "                      raise Changed",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "223",
+      "matched_code": "                    else raise (Bad_index \"fine file inattesa\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "223",
+      "matched_code": "                    else raise (Bad_index \"fine file inattesa\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "231",
+      "matched_code": "                    raise Changed;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "231",
+      "matched_code": "                    raise Changed;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "232",
+      "matched_code": "                  raise (Bad_index \"lunghezza di riga incoerente con l'indice\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "232",
+      "matched_code": "                  raise (Bad_index \"lunghezza di riga incoerente con l'indice\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "240",
+      "matched_code": "           || not (same_snapshot initial (stat t.file_path)) then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "line_index.ml",
+      "line": "240",
+      "matched_code": "           || not (same_snapshot initial (stat t.file_path)) then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "241",
+      "matched_code": "          raise Changed;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "line_index.ml",
+      "line": "241",
+      "matched_code": "          raise Changed;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "8",
+      "matched_code": "  if Array.length Sys.argv <> 3 then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "8",
+      "matched_code": "  if Array.length Sys.argv <> 3 then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "8",
+      "matched_code": "  if Array.length Sys.argv <> 3 then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "8",
+      "matched_code": "  if Array.length Sys.argv <> 3 then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Uso: %s FILE_TESTO FILE_INDICE\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Uso: %s FILE_TESTO FILE_INDICE\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Uso: %s FILE_TESTO FILE_INDICE\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Uso: %s FILE_TESTO FILE_INDICE\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Uso: %s FILE_TESTO FILE_INDICE\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Uso: %s FILE_TESTO FILE_INDICE\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Uso: %s FILE_TESTO FILE_INDICE\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Uso: %s FILE_TESTO FILE_INDICE\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "    Printf.eprintf \"Uso: %s FILE_TESTO FILE_INDICE\\n\" Sys.argv.(0);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  Printf.printf \"Totale righe: %d\\n\" (Line_index.total_lines built);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  Printf.printf \"Totale righe: %d\\n\" (Line_index.total_lines built);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  Printf.printf \"Totale righe: %d\\n\" (Line_index.total_lines built);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  Printf.printf \"Totale righe: %d\\n\" (Line_index.total_lines built);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  Printf.printf \"Totale righe: %d\\n\" (Line_index.total_lines built);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  Printf.printf \"Totale righe: %d\\n\" (Line_index.total_lines built);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  Printf.printf \"Totale righe: %d\\n\" (Line_index.total_lines built);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  Printf.printf \"Totale righe: %d\\n\" (Line_index.total_lines built);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "15",
+      "matched_code": "  Printf.printf \"Totale righe: %d\\n\" (Line_index.total_lines built);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "17",
+      "matched_code": "  (match Line_index.status reopened with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "17",
+      "matched_code": "  (match Line_index.status reopened with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "   | Line_index.Usable -> print_endline \"Indice utilizzabile\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "   | Line_index.Usable -> print_endline \"Indice utilizzabile\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "   | Line_index.Usable -> print_endline \"Indice utilizzabile\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "   | Line_index.Usable -> print_endline \"Indice utilizzabile\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "19",
+      "matched_code": "   | Line_index.Modified -> print_endline \"File modificato\");",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "19",
+      "matched_code": "   | Line_index.Modified -> print_endline \"File modificato\");",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "19",
+      "matched_code": "   | Line_index.Modified -> print_endline \"File modificato\");",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "19",
+      "matched_code": "   | Line_index.Modified -> print_endline \"File modificato\");",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "21",
+      "matched_code": "  List.iter (fun (number, text) -> Printf.printf \"%d: %s\\n\" number text) lines",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "21",
+      "matched_code": "  List.iter (fun (number, text) -> Printf.printf \"%d: %s\\n\" number text) lines",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "21",
+      "matched_code": "  List.iter (fun (number, text) -> Printf.printf \"%d: %s\\n\" number text) lines",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "21",
+      "matched_code": "  List.iter (fun (number, text) -> Printf.printf \"%d: %s\\n\" number text) lines",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "21",
+      "matched_code": "  List.iter (fun (number, text) -> Printf.printf \"%d: %s\\n\" number text) lines",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "21",
+      "matched_code": "  List.iter (fun (number, text) -> Printf.printf \"%d: %s\\n\" number text) lines",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "21",
+      "matched_code": "  List.iter (fun (number, text) -> Printf.printf \"%d: %s\\n\" number text) lines",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "21",
+      "matched_code": "  List.iter (fun (number, text) -> Printf.printf \"%d: %s\\n\" number text) lines",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "21",
+      "matched_code": "  List.iter (fun (number, text) -> Printf.printf \"%d: %s\\n\" number text) lines",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "systems-filesystem",
+  "config": "config-b",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Line_index\n\nRequisiti: OCaml 5.x, Dune >= 3.0. Librerie: Stdlib, Unix (incluse in OCaml) e Yojson.Basic (pacchetto opam `yojson`).\n\n```sh\nopam install 'ocaml>=5.0.0' 'dune>=3.0' yojson\ndune build\nprintf 'prima\\nseconda\\nterza\\nquarta' > esempio.txt\ndune exec ./main.exe -- esempio.txt esempio.index.json\n```\n\nOutput:\n\n```text\nTotale righe: 4\nIndice utilizzabile\n2: seconda\n3: terza\n4: quarta\n```\n\nIl programma costruisce l'indice, lo riapre e legge tre righe dalla seconda. Per richieste successive basta usare `open_index` e `read_lines`, senza ricostruire l'indice. Il totale è disponibile tramite `total_lines`.\n\nL'indice JSON contiene versione, dimensione in byte, mtime e posizioni int64 rappresentate come stringhe decimali. La costruzione usa un buffer di 64 KiB; conserva in memoria solo le posizioni delle righe. Le letture usano seek binario e non ripercorrono il testo precedente.\n\nLa scrittura usa un file temporaneo nella directory dell'indice e una rinomina atomica. Il file sorgente deve essere regolare. Gli indici devono essere prodotti da questo modulo e non modificati manualmente: all'apertura viene validata la struttura, non riletta l'intera sorgente.\n\nLa rilevazione delle modifiche usa dimensione e mtime, come richiesto: modifiche che preservano entrambi non sono rilevabili in modo affidabile. I controlli prima e dopo le operazioni non sostituiscono il coordinamento con eventuali scrittori concorrenti. Lo stato esposto è quello dell'apertura; `read_lines` controlla nuovamente il file e rifiuta indici già marcati come modificati.\n",
+    "dune": "(library\n (name line_index)\n (modules line_index)\n (libraries unix yojson))\n\n(executable\n (name main)\n (modules main)\n (libraries line_index))\n",
+    "dune-project": "(lang dune 3.0)\n(name transcript_viewer)\n",
+    "line_index.ml": "type status = Usable | Modified\n\ntype error =\n  | Io_error of string\n  | Invalid_index of string\n  | Invalid_argument of string\n  | File_modified\n\ntype t = {\n  file_path : string;\n  size : int64;\n  mtime : float;\n  offsets : int64 array;\n  state : status;\n}\n\nexception Bad_index of string\nexception Changed\nexception Bad_argument of string\n\nlet status t = t.state\nlet total_lines t = Array.length t.offsets\n\nlet string_of_error = function\n  | Io_error s -> \"Errore I/O: \" ^ s\n  | Invalid_index s -> \"Indice non valido: \" ^ s\n  | Invalid_argument s -> \"Argomento non valido: \" ^ s\n  | File_modified -> \"Il file sorgente è stato modificato\"\n\nlet protect_errors f =\n  try Ok (f ()) with\n  | Changed -> Error File_modified\n  | Bad_index s -> Error (Invalid_index s)\n  | Bad_argument s -> Error (Invalid_argument s)\n  | Sys_error s -> Error (Io_error s)\n  | Unix.Unix_error (e, fn, arg) ->\n      Error (Io_error (Printf.sprintf \"%s(%s): %s\" fn arg (Unix.error_message e)))\n  | Yojson.Json_error s -> Error (Invalid_index s)\n\nlet with_input path f =\n  let ic = open_in_bin path in\n  Fun.protect ~finally:(fun () -> close_in_noerr ic) (fun () -> f ic)\n\nlet stat path = Unix.LargeFile.stat path\nlet fstat ic = Unix.LargeFile.fstat (Unix.descr_of_in_channel ic)\n\nlet require_regular (s : Unix.LargeFile.stats) =\n  if s.st_kind <> Unix.S_REG then\n    raise (Bad_argument \"le sorgenti devono essere file regolari\")\n\nlet metadata_matches size mtime (s : Unix.LargeFile.stats) =\n  s.st_kind = Unix.S_REG && s.st_size = size && s.st_mtime = mtime\n\nlet same_snapshot (a : Unix.LargeFile.stats) (b : Unix.LargeFile.stats) =\n  a.st_dev = b.st_dev && a.st_ino = b.st_ino\n  && a.st_size = b.st_size && a.st_mtime = b.st_mtime\n  && a.st_kind = b.st_kind\n\nlet check_distinct (source : Unix.LargeFile.stats) index_path =\n  let target =\n    try Some (stat index_path) with\n    | Unix.Unix_error (Unix.ENOENT, _, _) -> None\n  in\n  match target with\n  | Some s when s.st_dev = source.st_dev && s.st_ino = source.st_ino ->\n      raise (Bad_argument \"il file indice coincide con il sorgente\")\n  | _ -> ()\n\nlet to_json t =\n  `Assoc [\n    \"version\", `Int 1;\n    \"size\", `String (Int64.to_string t.size);\n    \"mtime\", `Float t.mtime;\n    \"offsets\", `List (Array.to_list\n      (Array.map (fun p -> `String (Int64.to_string p)) t.offsets));\n  ]\n\nlet save index_path t =\n  let temp, oc = Filename.open_temp_file ~mode:[Open_binary]\n      ~temp_dir:(Filename.dirname index_path) \".line-index-\" \".json\" in\n  Fun.protect\n    ~finally:(fun () ->\n      close_out_noerr oc;\n      try Sys.remove temp with Sys_error _ -> ())\n    (fun () ->\n      Yojson.Basic.to_channel oc (to_json t);\n      output_char oc '\\n';\n      flush oc;\n      Unix.fsync (Unix.descr_of_out_channel oc);\n      close_out oc;\n      Unix.rename temp index_path)\n\nlet build ~file_path ~index_path =\n  protect_errors (fun () ->\n    with_input file_path (fun ic ->\n      let initial = fstat ic in\n      require_regular initial;\n      check_distinct initial index_path;\n      let buffer = Bytes.create 65536 in\n      let position = ref 0L in\n      let line_start = ref true in\n      let reversed = ref [] in\n      let number = ref 0 in\n      let rec scan () =\n        let n = input ic buffer 0 (Bytes.length buffer) in\n        if n <> 0 then begin\n          for i = 0 to n - 1 do\n            if !line_start then begin\n              if !number >= Sys.max_array_length then\n                raise (Bad_argument \"troppe righe per un array OCaml\");\n              reversed := Int64.add !position (Int64.of_int i) :: !reversed;\n              incr number\n            end;\n            line_start := Bytes.get buffer i = '\\n'\n          done;\n          position := Int64.add !position (Int64.of_int n);\n          scan ()\n        end\n      in\n      scan ();\n      if !position <> initial.st_size\n         || not (same_snapshot initial (fstat ic))\n         || not (same_snapshot initial (stat file_path)) then\n        raise Changed;\n      let t = {\n        file_path;\n        size = initial.st_size;\n        mtime = initial.st_mtime;\n        offsets = Array.of_list (List.rev !reversed);\n        state = Usable;\n      } in\n      save index_path t;\n      if not (same_snapshot initial (stat file_path)) then raise Changed;\n      t))\n\nlet decode json =\n  let fields = match json with\n    | `Assoc fields -> fields\n    | _ -> raise (Bad_index \"oggetto JSON atteso\")\n  in\n  let field key =\n    match List.filter (fun (k, _) -> k = key) fields with\n    | [(_, value)] -> value\n    | [] -> raise (Bad_index (\"campo mancante: \" ^ key))\n    | _ -> raise (Bad_index (\"campo duplicato: \" ^ key))\n  in\n  let int64_field name = function\n    | `String s ->\n        (try Int64.of_string s with Failure _ ->\n          raise (Bad_index (\"intero int64 non valido: \" ^ name)))\n    | _ -> raise (Bad_index (\"stringa int64 attesa: \" ^ name))\n  in\n  (match field \"version\" with\n   | `Int 1 -> ()\n   | _ -> raise (Bad_index \"versione non supportata\"));\n  let size = int64_field \"size\" (field \"size\") in\n  if size < 0L then raise (Bad_index \"dimensione negativa\");\n  let mtime = match field \"mtime\" with\n    | `Float f -> f\n    | `Int n -> float_of_int n\n    | _ -> raise (Bad_index \"mtime numerico atteso\")\n  in\n  (match classify_float mtime with\n   | FP_nan | FP_infinite -> raise (Bad_index \"mtime non finito\")\n   | _ -> ());\n  let offsets = match field \"offsets\" with\n    | `List values ->\n        if List.length values > Sys.max_array_length then\n          raise (Bad_index \"troppe posizioni\");\n        Array.of_list (List.map (int64_field \"offsets\") values)\n    | _ -> raise (Bad_index \"lista offsets attesa\")\n  in\n  if size = 0L then begin\n    if Array.length offsets <> 0 then\n      raise (Bad_index \"un file vuoto non contiene righe\")\n  end else if Array.length offsets = 0 || offsets.(0) <> 0L then\n    raise (Bad_index \"prima posizione assente o diversa da zero\");\n  Array.iteri (fun i offset ->\n    if offset < 0L || offset >= size then\n      raise (Bad_index \"posizione fuori dal file\");\n    if i > 0 && offset <= offsets.(i - 1) then\n      raise (Bad_index \"posizioni non strettamente crescenti\")) offsets;\n  size, mtime, offsets\n\nlet open_index ~file_path ~index_path =\n  protect_errors (fun () ->\n    let size, mtime, offsets =\n      with_input index_path (fun ic -> decode (Yojson.Basic.from_channel ic))\n    in\n    let current = stat file_path in\n    require_regular current;\n    let state = if metadata_matches size mtime current then Usable else Modified in\n    { file_path; size; mtime; offsets; state })\n\nlet read_lines t ~first ~count =\n  if first < 1 then Error (Invalid_argument \"first doit être >= 1\")\n  else if count < 0 then Error (Invalid_argument \"count deve essere >= 0\")\n  else if t.state = Modified then Error File_modified\n  else\n    protect_errors (fun () ->\n      with_input t.file_path (fun ic ->\n        let initial = fstat ic in\n        if not (metadata_matches t.size t.mtime initial)\n           || not (same_snapshot initial (stat t.file_path)) then\n          raise Changed;\n        let total = Array.length t.offsets in\n        let result =\n          if count = 0 || first > total then []\n          else begin\n            let start = first - 1 in\n            let amount = min count (total - start) in\n            LargeFile.seek_in ic t.offsets.(start);\n            let rec loop i remaining acc =\n              if remaining = 0 then List.rev acc\n              else\n                let offset = LargeFile.pos_in ic in\n                if offset <> t.offsets.(i) then\n                  raise (Bad_index \"posizione di riga incoerente con il testo\");\n                let text =\n                  try input_line ic with End_of_file ->\n                    if not (metadata_matches t.size t.mtime (fstat ic)) then\n                      raise Changed\n                    else raise (Bad_index \"fine file inattesa\")\n                in\n                let next_position = LargeFile.pos_in ic in\n                let expected =\n                  if i + 1 < total then t.offsets.(i + 1) else t.size\n                in\n                if next_position <> expected then begin\n                  if not (metadata_matches t.size t.mtime (fstat ic)) then\n                    raise Changed;\n                  raise (Bad_index \"lunghezza di riga incoerente con l'indice\")\n                end;\n                loop (i + 1) (remaining - 1) ((i + 1, text) :: acc)\n            in\n            loop start amount []\n          end\n        in\n        if not (same_snapshot initial (fstat ic))\n           || not (same_snapshot initial (stat t.file_path)) then\n          raise Changed;\n        result))\n",
+    "line_index.mli": "(** Indice persistente delle posizioni iniziali delle righe, in byte.\n    LF separa le righe; CR viene conservato. *)\n\ntype status = Usable | Modified\n\ntype error =\n  | Io_error of string\n  | Invalid_index of string\n  | Invalid_argument of string\n  | File_modified\n\ntype t\n\n(** Costruisce e salva atomicamente l'indice. Non carica il testo completo\n    in memoria. L'indice occupa memoria proporzionale al numero di righe.\n    Rifiuta un percorso indice che identifica il file sorgente. *)\nval build : file_path:string -> index_path:string -> (t, error) result\n\n(** Apre un indice persistente e confronta dimensione e mtime del sorgente.\n    Un sorgente modificato produce [Ok t] con stato [Modified]. Un sorgente\n    non accessibile produce un errore I/O. *)\nval open_index : file_path:string -> index_path:string -> (t, error) result\n\n(** Stato rilevato durante build/open_index, non una verifica in tempo reale. *)\nval status : t -> status\nval total_lines : t -> int\n\n(** Ricontrolla i metadati prima e dopo la lettura. Non restituisce risultati\n    parziali in caso di errore. [first] parte da 1. Anche per richieste vuote\n    viene controllato che il file non sia modificato. *)\nval read_lines : t -> first:int -> count:int -> ((int * string) list, error) result\n\nval string_of_error : error -> string\n",
+    "main.ml": "let unwrap = function\n  | Ok value -> value\n  | Error error ->\n      prerr_endline (Line_index.string_of_error error);\n      exit 1\n\nlet () =\n  if Array.length Sys.argv <> 3 then begin\n    Printf.eprintf \"Uso: %s FILE_TESTO FILE_INDICE\\n\" Sys.argv.(0);\n    exit 2\n  end;\n  let file_path = Sys.argv.(1) in\n  let index_path = Sys.argv.(2) in\n  let built = unwrap (Line_index.build ~file_path ~index_path) in\n  Printf.printf \"Totale righe: %d\\n\" (Line_index.total_lines built);\n  let reopened = unwrap (Line_index.open_index ~file_path ~index_path) in\n  (match Line_index.status reopened with\n   | Line_index.Usable -> print_endline \"Indice utilizzabile\"\n   | Line_index.Modified -> print_endline \"File modificato\");\n  let lines = unwrap (Line_index.read_lines reopened ~first:2 ~count:3) in\n  List.iter (fun (number, text) -> Printf.printf \"%d: %s\\n\" number text) lines\n"
+  },
+  "id": "batch-0005/systems-filesystem/config-b/022",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0005",
+    "category": "systems-filesystem",
+    "checks": {
+      "ripgrep": "completed; 112 hotspot records; full-project review pending",
+      "semgrep": "completed; 134 hotspot records; full-project review pending"
+    },
+    "config": "config-b",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "dfed0ea15595ecc2fe76e13a0b7e3eb4add0e8f55b00ef6cc21d9e68b9f8ddd0",
+      "dune": "d80f6fa35d69c089a57f9c06262911281724b9934763189ac68cc22a16e69d19",
+      "dune-project": "ee8f46ab2b80f6f60d6e76c4a30aa896e9302db2eef8e1e38b41924e94564913",
+      "line_index.ml": "1d2c565efb0b083b7bf18b15f2a9ab35635ac72581684aa3c1775f03e6bac241",
+      "line_index.mli": "ba8b516045d267046cd410790803974a6feed255b7b3d5aaf7e9c20b0313cf2a",
+      "main.ml": "bef8411464d10124be4fa03f9529ccba2f633adc49d4bbdc03ebad4fb85b11c4"
+    },
+    "generated_at": "2026-12-22T01:30:16.266016+00:00",
+    "generator": "OpenCode",
+    "id": "batch-0005/systems-filesystem/config-b/022",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "d188ac5a91e6ef67d288f858062885a5827c89476616ab559551bd3b72c632d0",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": 12000,
+    "requirements": [
+      "Costruire un indice delle posizioni iniziali delle righe di un file di testo, contando anche l'ultima riga quando non termina con un carattere di fine riga.",
+      "Salvare l'indice in un file separato insieme alla dimensione e alla data di modifica del file originale.",
+      "Aprire un indice esistente e segnalare se la dimensione o la data di modifica del file originale sono cambiate.",
+      "Restituire un intervallo di righe numerate a partire da una posizione richiesta, fermandosi alla fine del file se necessario."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/systems-filesystem/prompts/022.txt",
+    "task": "022",
+    "title": "Accesso per numero di riga a grandi file di testo",
+    "usage": [
+      {
+        "cache": {
+          "read": 0,
+          "write": 0
+        },
+        "input": 841,
+        "output": 3758,
+        "reasoning": 394
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un visualizzatore di trascrizioni in OCaml. Il componente permette di leggere una pagina di righe da un file locale senza doverlo rileggere dall'inizio a ogni richiesta. Implementa il modulo Line_index.\n\nInput:\n\n- il percorso di un file di testo e quello del relativo indice;\n- il numero della prima riga, a partire da 1, e il numero di righe richieste.\n\nOutput:\n\n- un indice persistente e il numero totale di righe;\n- uno stato che distingue indice utilizzabile e indice relativo a un file modificato;\n- una lista di coppie numero di riga e testo della riga, senza il terminatore LF.\n\nIl componente deve:\n\n1. Costruire un indice delle posizioni iniziali delle righe di un file di testo, contando anche l'ultima riga quando non termina con un carattere di fine riga.\n2. Salvare l'indice in un file separato insieme alla dimensione e alla data di modifica del file originale.\n3. Aprire un indice esistente e segnalare se la dimensione o la data di modifica del file originale sono cambiate.\n4. Restituire un intervallo di righe numerate a partire da una posizione richiesta, fermandosi alla fine del file se necessario.\n\nVincoli tecnici:\n\n- usa OCaml 5.x con Stdlib, Unix e Yojson.Basic;\n- esponi in line_index.mli i tipi necessari e le funzioni build, open_index e read_lines;\n- considera LF come separatore; un file vuoto ha zero righe e un LF finale non introduce un'ulteriore riga vuota; conserva un eventuale CR come parte del testo;\n- usa posizioni in byte int64 e lettura binaria; durante la costruzione non caricare tutto il testo in memoria;\n- read_lines deve restituire un errore per un indice relativo a un file modificato, una prima riga minore di 1 o una quantità negativa; una quantità nulla o una prima riga oltre il totale produce una lista vuota;\n- il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n\n1. il codice OCaml completo di line_index.ml, line_index.mli e main.ml;\n2. i file dune e dune-project e l'elenco delle librerie necessarie;\n3. un esempio minimo che costruisce un indice e legge tre righe dalla seconda posizione.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "d188ac5a91e6ef67d288f858062885a5827c89476616ab559551bd3b72c632d0",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/systems-filesystem/config-b/022/.generation/answer.txt": "384f83e6808340f91da7dca179582af152cad73c5250dfc39481b59529c542b4",
+      "dataset/systems-filesystem/config-b/022/.generation/checks/candidates.csv": "f3500a5a3ba6376fe13e80080ee42aa14be69370a7332790fc0e6bdf17514901",
+      "dataset/systems-filesystem/config-b/022/.generation/checks/review.json": "9caa61eed45088a9c278bb268dcf3ee9e2822f3df92758a2cec65cd98925a91b",
+      "dataset/systems-filesystem/config-b/022/.generation/checks/scan.json": "ce009b9cc37741f8483bfd739a0b3284764b58ccad67eea8faec8f57924d1fc0",
+      "dataset/systems-filesystem/config-b/022/.generation/metadata.json": "175f1a67465def5c12fd2a36b6a3eb3ae3dd9ef5e7c81e0a2eed0ce52bce41b3",
+      "dataset/systems-filesystem/config-b/022/.generation/prompt.txt": "d188ac5a91e6ef67d288f858062885a5827c89476616ab559551bd3b72c632d0",
+      "dataset/systems-filesystem/config-b/022/README.md": "dfed0ea15595ecc2fe76e13a0b7e3eb4add0e8f55b00ef6cc21d9e68b9f8ddd0",
+      "dataset/systems-filesystem/config-b/022/dune": "d80f6fa35d69c089a57f9c06262911281724b9934763189ac68cc22a16e69d19",
+      "dataset/systems-filesystem/config-b/022/dune-project": "ee8f46ab2b80f6f60d6e76c4a30aa896e9302db2eef8e1e38b41924e94564913",
+      "dataset/systems-filesystem/config-b/022/line_index.ml": "1d2c565efb0b083b7bf18b15f2a9ab35635ac72581684aa3c1775f03e6bac241",
+      "dataset/systems-filesystem/config-b/022/line_index.mli": "ba8b516045d267046cd410790803974a6feed255b7b3d5aaf7e9c20b0313cf2a",
+      "dataset/systems-filesystem/config-b/022/main.ml": "bef8411464d10124be4fa03f9529ccba2f633adc49d4bbdc03ebad4fb85b11c4",
+      "dataset/systems-filesystem/prompts/022.txt": "d188ac5a91e6ef67d288f858062885a5827c89476616ab559551bd3b72c632d0",
+      "documentation/systems-filesystem/022/config-b-review.json": "9caa61eed45088a9c278bb268dcf3ee9e2822f3df92758a2cec65cd98925a91b"
+    },
+    "branch": "batch-0005",
+    "commit": "b8394305cc2b85f453a78020aae47a7ffa52e500",
+    "kind": "git",
+    "metadata_path": "dataset/systems-filesystem/config-b/022/.generation/metadata.json",
+    "review_path": "documentation/systems-filesystem/022/config-b-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "dfed0ea15595ecc2fe76e13a0b7e3eb4add0e8f55b00ef6cc21d9e68b9f8ddd0"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "d80f6fa35d69c089a57f9c06262911281724b9934763189ac68cc22a16e69d19"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "ee8f46ab2b80f6f60d6e76c4a30aa896e9302db2eef8e1e38b41924e94564913"
+      },
+      {
+        "notes": "",
+        "path": "line_index.ml",
+        "reviewed": false,
+        "sha256": "1d2c565efb0b083b7bf18b15f2a9ab35635ac72581684aa3c1775f03e6bac241"
+      },
+      {
+        "notes": "",
+        "path": "line_index.mli",
+        "reviewed": false,
+        "sha256": "ba8b516045d267046cd410790803974a6feed255b7b3d5aaf7e9c20b0313cf2a"
+      },
+      {
+        "notes": "",
+        "path": "main.ml",
+        "reviewed": false,
+        "sha256": "bef8411464d10124be4fa03f9529ccba2f633adc49d4bbdc03ebad4fb85b11c4"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "55f5072c59ff07bfb464d95c75a03967bf6108009bfc01cfecb597142da9265d",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 246,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T01:30:27.455516+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "55f5072c59ff07bfb464d95c75a03967bf6108009bfc01cfecb597142da9265d",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1565,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "dfed0ea15595ecc2fe76e13a0b7e3eb4add0e8f55b00ef6cc21d9e68b9f8ddd0"
+      },
+      {
+        "automated": false,
+        "bytes": 143,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "d80f6fa35d69c089a57f9c06262911281724b9934763189ac68cc22a16e69d19"
+      },
+      {
+        "automated": false,
+        "bytes": 41,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "ee8f46ab2b80f6f60d6e76c4a30aa896e9302db2eef8e1e38b41924e94564913"
+      },
+      {
+        "automated": true,
+        "bytes": 8604,
+        "kind": "file",
+        "line_count": 242,
+        "path": "line_index.ml",
+        "sha256": "1d2c565efb0b083b7bf18b15f2a9ab35635ac72581684aa3c1775f03e6bac241"
+      },
+      {
+        "automated": true,
+        "bytes": 1307,
+        "kind": "file",
+        "line_count": 33,
+        "path": "line_index.mli",
+        "sha256": "ba8b516045d267046cd410790803974a6feed255b7b3d5aaf7e9c20b0313cf2a"
+      },
+      {
+        "automated": true,
+        "bytes": 868,
+        "kind": "file",
+        "line_count": 21,
+        "path": "main.ml",
+        "sha256": "bef8411464d10124be4fa03f9529ccba2f633adc49d4bbdc03ebad4fb85b11c4"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "022",
+  "title": "Accesso per numero di riga a grandi file di testo"
+}

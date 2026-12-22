@@ -1,0 +1,1803 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.10)\\n(name quiz_tournament)\\n(generate_opam_files false)\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name quiz_tournament)\\n (modules quiz_tournament)\\n (libraries lwt.unix))\\n\\n(executable\\n (name demo)\\n (modules demo)\\n (libraries quiz_tournament lwt.unix))\\n\"},{\"path\":\"quiz_tournament.opam\",\"content\":\"opam-version: \\\"2.0\\\"\\nsynopsis: \\\"Torneo di quiz asincrono con Lwt\\\"\\nmaintainer: \\\"maintainer@example.org\\\"\\nauthors: [\\\"Quiz tournament contributors\\\"]\\nlicense: \\\"MIT\\\"\\nbuild: [[\\\"dune\\\" \\\"build\\\" \\\"-p\\\" name \\\"-j\\\" jobs]]\\ndepends: [\\n  \\\"ocaml\\\" {>= \\\"5.0\\\"}\\n  \\\"dune\\\" {>= \\\"3.10\\\"}\\n  \\\"lwt\\\" {>= \\\"5.7\\\"}\\n]\\n\"},{\"path\":\"quiz_tournament.mli\",\"content\":\"type player_id = string\\ntype turn_id = int\\n\\ntype question = {\\n  id : string;\\n  text : string;\\n  options : string list;\\n  correct_index : int;\\n}\\n\\ntype player = {\\n  id : player_id;\\n  points : int;\\n  active : bool;\\n}\\n\\ntype standing = { player_id : player_id; points : int }\\n\\ntype outcome = Winner of player_id | Draw of player_id list | No_winner\\n\\ntype final_result = { ranking : standing list; outcome : outcome }\\n\\ntype public_question = {\\n  question_id : string;\\n  text : string;\\n  options : string list;\\n}\\n\\ntype public_round = {\\n  turn_id : turn_id;\\n  question : public_question;\\n  participants : player_id list;\\n  answered : player_id list;\\n  duration_seconds : float;\\n  deadline_unix : float;\\n}\\n\\ntype phase =\\n  | Lobby\\n  | Running of public_round\\n  | Tiebreak of public_round\\n  | Finished of final_result\\n\\ntype snapshot = { phase : phase; players : player list }\\n\\ntype command_result =\\n  | Joined\\n  | Started\\n  | Answer_accepted\\n  | Withdrawn\\n  | Already_joined\\n  | Unknown_player\\n  | Already_withdrawn\\n  | Not_in_lobby\\n  | Not_enough_players\\n  | No_open_round\\n  | Wrong_turn\\n  | Not_eligible\\n  | Duplicate_answer\\n  | Invalid_option\\n  | Tournament_finished\\n\\ntype t\\n\\n(** Valida domande, identificatori delle domande univoci e durata finita\\n    strettamente positiva. Gli indici delle opzioni partono da zero. *)\\nval create :\\n  questions:question list ->\\n  tiebreak:question ->\\n  duration_seconds:float ->\\n  (t, string) result\\n\\n(** Tutte le operazioni devono essere invocate sullo stesso event loop Lwt.\\n    I comandi sono atomici: non sospendono e non eseguono callback utente.\\n    Il comando elaborato prima prevale, anche rispetto alla scadenza.\\n    Gli identificatori dei giocatori, inclusi quelli ritirati, non si riusano. *)\\nval join : t -> player_id -> command_result\\nval start : t -> command_result\\nval answer : t -> player_id -> turn_id -> int -> command_result\\nval withdraw : t -> player_id -> command_result\\nval snapshot : t -> snapshot\\n\\n(** Ogni chiamata restituisce una vista protetta della medesima promessa:\\n    annullare un'attesa non annulla il torneo o le altre attese. *)\\nval await_finished : t -> final_result Lwt.t\\n\"},{\"path\":\"quiz_tournament.ml\",\"content\":\"type player_id = string\\ntype turn_id = int\\n\\ntype question = {\\n  id : string;\\n  text : string;\\n  options : string list;\\n  correct_index : int;\\n}\\n\\ntype player = { id : player_id; points : int; active : bool }\\ntype standing = { player_id : player_id; points : int }\\ntype outcome = Winner of player_id | Draw of player_id list | No_winner\\ntype final_result = { ranking : standing list; outcome : outcome }\\n\\ntype public_question = {\\n  question_id : string;\\n  text : string;\\n  options : string list;\\n}\\n\\ntype public_round = {\\n  turn_id : turn_id;\\n  question : public_question;\\n  participants : player_id list;\\n  answered : player_id list;\\n  duration_seconds : float;\\n  deadline_unix : float;\\n}\\n\\ntype phase =\\n  | Lobby\\n  | Running of public_round\\n  | Tiebreak of public_round\\n  | Finished of final_result\\n\\ntype snapshot = { phase : phase; players : player list }\\n\\ntype command_result =\\n  | Joined | Started | Answer_accepted | Withdrawn\\n  | Already_joined | Unknown_player | Already_withdrawn\\n  | Not_in_lobby | Not_enough_players | No_open_round\\n  | Wrong_turn | Not_eligible | Duplicate_answer | Invalid_option\\n  | Tournament_finished\\n\\ntype round_kind = Ordinary | Decider\\n\\ntype round = {\\n  number : turn_id;\\n  source : question;\\n  kind : round_kind;\\n  mutable eligible : player_id list;\\n  mutable answers : (player_id * int) list;\\n  deadline : float;\\n}\\n\\ntype internal_phase = Waiting | Open of round | Done of final_result\\n\\ntype t = {\\n  mutable state : internal_phase;\\n  mutable roster : player list;\\n  mutable remaining : question list;\\n  decider : question;\\n  duration : float;\\n  mutable next_turn : int;\\n  finished : final_result Lwt.t;\\n  resolver : final_result Lwt.u;\\n}\\n\\nlet create ~(questions : question list) ~(tiebreak : question)\\n    ~duration_seconds =\\n  let valid_question (q : question) =\\n    q.id <> \\\"\\\" && q.options <> [] && q.correct_index >= 0\\n    && q.correct_index < List.length q.options\\n  in\\n  let all = tiebreak :: questions in\\n  let ids = List.map (fun (q : question) -> q.id) all in\\n  if questions = [] then Error \\\"La lista delle domande ordinarie è vuota\\\"\\n  else if not (Float.is_finite duration_seconds) || duration_seconds <= 0.\\n  then Error \\\"La durata deve essere finita e positiva\\\"\\n  else if not (List.for_all valid_question all)\\n  then Error \\\"Domanda non valida: identificatore, opzioni o indice corretto\\\"\\n  else if List.length (List.sort_uniq String.compare ids) <> List.length ids\\n  then Error \\\"Gli identificatori delle domande devono essere univoci\\\"\\n  else\\n    let finished, resolver = Lwt.wait () in\\n    Ok {\\n      state = Waiting; roster = []; remaining = questions;\\n      decider = tiebreak; duration = duration_seconds; next_turn = 1;\\n      finished; resolver;\\n    }\\n\\nlet active_ids t =\\n  List.filter_map (fun (p : player) -> if p.active then Some p.id else None)\\n    t.roster\\n  |> List.sort String.compare\\n\\nlet ranking t : standing list =\\n  List.filter_map\\n    (fun (p : player) ->\\n      if p.active then Some { player_id = p.id; points = p.points }\\n      else None)\\n    t.roster\\n  |> List.sort (fun (a : standing) (b : standing) ->\\n      let c = Int.compare b.points a.points in\\n      if c = 0 then String.compare a.player_id b.player_id else c)\\n\\nlet finish t outcome =\\n  match t.state with\\n  | Done _ -> ()\\n  | Waiting | Open _ ->\\n      let result = { ranking = ranking t; outcome } in\\n      t.state <- Done result;\\n      Lwt.wakeup_later t.resolver result\\n\\nlet all_answered r =\\n  List.for_all (fun id -> List.mem_assoc id r.answers) r.eligible\\n\\nlet rec open_round t kind source eligible =\\n  let r = {\\n    number = t.next_turn; source; kind; eligible; answers = [];\\n    deadline = Unix.gettimeofday () +. t.duration;\\n  } in\\n  t.next_turn <- t.next_turn + 1;\\n  t.state <- Open r;\\n  Lwt.async (fun () ->\\n    let open Lwt.Infix in\\n    Lwt_unix.sleep t.duration >|= fun () ->\\n    match t.state with\\n    | Open current when current.number = r.number -> close_round t current\\n    | Waiting | Open _ | Done _ -> ())\\n\\nand next_ordinary t =\\n  match active_ids t with\\n  | [] -> finish t No_winner\\n  | [id] -> finish t (Winner id)\\n  | ids ->\\n      match t.remaining with\\n      | q :: rest ->\\n          t.remaining <- rest;\\n          open_round t Ordinary q ids\\n      | [] ->\\n          match ranking t with\\n          | [] -> finish t No_winner\\n          | best :: rest ->\\n              let tied = best.player_id ::\\n                List.filter_map\\n                  (fun (s : standing) ->\\n                    if s.points = best.points then Some s.player_id else None)\\n                  rest\\n              in\\n              match tied with\\n              | [id] -> finish t (Winner id)\\n              | _ -> open_round t Decider t.decider\\n                       (List.sort String.compare tied)\\n\\nand close_round t r =\\n  match r.kind with\\n  | Ordinary ->\\n      t.roster <- List.map\\n        (fun (p : player) ->\\n          if p.active && List.mem p.id r.eligible\\n             && List.assoc_opt p.id r.answers = Some r.source.correct_index\\n          then { p with points = p.points + 1 }\\n          else p)\\n        t.roster;\\n      next_ordinary t\\n  | Decider ->\\n      let correct = List.filter\\n        (fun id ->\\n          List.assoc_opt id r.answers = Some r.source.correct_index)\\n        r.eligible\\n      in\\n      match r.eligible, correct with\\n      | [], _ -> finish t No_winner\\n      | [id], _ -> finish t (Winner id)\\n      | _, [id] -> finish t (Winner id)\\n      | ids, _ -> finish t (Draw (List.sort String.compare ids))\\n\\nlet join t id =\\n  match t.state with\\n  | Done _ -> Tournament_finished\\n  | Open _ -> Not_in_lobby\\n  | Waiting ->\\n      if List.exists (fun (p : player) -> p.id = id) t.roster\\n      then Already_joined\\n      else begin\\n        t.roster <- { id; points = 0; active = true } :: t.roster;\\n        Joined\\n      end\\n\\nlet start t =\\n  match t.state with\\n  | Done _ -> Tournament_finished\\n  | Open _ -> Not_in_lobby\\n  | Waiting ->\\n      if List.length (active_ids t) < 2 then Not_enough_players\\n      else begin next_ordinary t; Started end\\n\\nlet answer t id turn option_index =\\n  match t.state with\\n  | Done _ -> Tournament_finished\\n  | Waiting -> No_open_round\\n  | Open r ->\\n      if turn <> r.number then Wrong_turn\\n      else if not (List.mem id r.eligible) then Not_eligible\\n      else if option_index < 0 || option_index >= List.length r.source.options\\n      then Invalid_option\\n      else if List.mem_assoc id r.answers then Duplicate_answer\\n      else begin\\n        r.answers <- (id, option_index) :: r.answers;\\n        if all_answered r then close_round t r;\\n        Answer_accepted\\n      end\\n\\nlet withdraw t id =\\n  match t.state with\\n  | Done _ -> Tournament_finished\\n  | Waiting | Open _ ->\\n      match List.find_opt (fun (p : player) -> p.id = id) t.roster with\\n      | None -> Unknown_player\\n      | Some p when not p.active -> Already_withdrawn\\n      | Some _ ->\\n          t.roster <- List.map\\n            (fun (p : player) -> if p.id = id then { p with active = false } else p)\\n            t.roster;\\n          (match t.state with\\n           | Waiting -> ()\\n           | Done _ -> ()\\n           | Open r ->\\n               r.eligible <- List.filter ((<>) id) r.eligible;\\n               r.answers <- List.remove_assoc id r.answers;\\n               match active_ids t with\\n               | [] -> finish t No_winner\\n               | [sole] -> finish t (Winner sole)\\n               | _ ->\\n                   match r.kind, r.eligible with\\n                   | Decider, [] -> finish t No_winner\\n                   | Decider, [sole] -> finish t (Winner sole)\\n                   | _ -> if all_answered r then close_round t r);\\n          Withdrawn\\n\\nlet snapshot t =\\n  let phase = match t.state with\\n    | Waiting -> Lobby\\n    | Done result -> Finished result\\n    | Open r ->\\n        let public = {\\n          turn_id = r.number;\\n          question = {\\n            question_id = r.source.id;\\n            text = r.source.text;\\n            options = r.source.options;\\n          };\\n          participants = r.eligible;\\n          answered = List.map fst r.answers |> List.sort String.compare;\\n          duration_seconds = t.duration;\\n          deadline_unix = r.deadline;\\n        } in\\n        match r.kind with Ordinary -> Running public | Decider -> Tiebreak public\\n  in\\n  { phase;\\n    players = List.sort (fun (a : player) (b : player) -> String.compare a.id b.id)\\n      t.roster }\\n\\nlet await_finished t = Lwt.protected t.finished\\n\"},{\"path\":\"demo.ml\",\"content\":\"open Quiz_tournament\\n\\nlet require expected actual =\\n  if expected <> actual then failwith \\\"Esito del comando inatteso\\\"\\n\\nlet main () =\\n  let ordinary : question = {\\n    id = \\\"q1\\\"; text = \\\"Quanto fa 2 + 2?\\\";\\n    options = [\\\"3\\\"; \\\"4\\\"]; correct_index = 1;\\n  } in\\n  let decider : question = {\\n    id = \\\"spareggio\\\"; text = \\\"Qual è la capitale d'Italia?\\\";\\n    options = [\\\"Roma\\\"; \\\"Milano\\\"]; correct_index = 0;\\n  } in\\n  let t = match create ~questions:[ordinary] ~tiebreak:decider\\n                  ~duration_seconds:0.1 with\\n    | Ok t -> t\\n    | Error message -> failwith message\\n  in\\n  require Joined (join t \\\"Ada\\\");\\n  require Joined (join t \\\"Bruno\\\");\\n  require Started (start t);\\n  let ordinary_turn = match (snapshot t).phase with\\n    | Running r -> r.turn_id\\n    | _ -> failwith \\\"Turno ordinario atteso\\\"\\n  in\\n  require Answer_accepted (answer t \\\"Ada\\\" ordinary_turn 1);\\n  require Answer_accepted (answer t \\\"Bruno\\\" ordinary_turn 1);\\n  (* Entrambi hanno un punto: lo spareggio si apre immediatamente. *)\\n  let decider_turn = match (snapshot t).phase with\\n    | Tiebreak r -> r.turn_id\\n    | _ -> failwith \\\"Spareggio atteso\\\"\\n  in\\n  require Answer_accepted (answer t \\\"Ada\\\" decider_turn 0);\\n  (* Bruno non risponde: la conclusione avviene soltanto alla scadenza. *)\\n  let open Lwt.Infix in\\n  await_finished t >|= fun result ->\\n  List.iter (fun (s : standing) ->\\n    Printf.printf \\\"%s: %d punti\\\\n\\\" s.player_id s.points) result.ranking;\\n  match result.outcome with\\n  | Winner id -> Printf.printf \\\"Vincitore: %s\\\\n\\\" id\\n  | Draw ids -> Printf.printf \\\"Pareggio: %s\\\\n\\\" (String.concat \\\", \\\" ids)\\n  | No_winner -> Printf.printf \\\"Nessun vincitore\\\\n\\\"\\n\\nlet () = Lwt_main.run (main ())\\n\"},{\"path\":\"README.md\",\"content\":\"# Quiz_tournament\\n\\nDipendenze: OCaml 5.x, dune >= 3.10 e lwt >= 5.7. Il pacchetto opam lwt fornisce anche la libreria lwt.unix.\\n\\nInstallazione ed esempio:\\n\\n```sh\\nopam install . --deps-only\\ndune exec ./demo.exe\\n```\\n\\nOutput:\\n\\n```text\\nAda: 1 punti\\nBruno: 1 punti\\nVincitore: Ada\\n```\\n\\nIl turno ordinario termina con entrambe le risposte corrette. Nello spareggio risponde soltanto Ada; dopo 0,1 secondi il timer conclude il torneo. Lo spareggio non aggiunge punti.\\n\\nUsare tutte le funzioni sul medesimo event loop Lwt, senza chiamate concorrenti da altri domini o thread. I comandi sono sincroni e atomici; interfacce asincrone possono invocarli dalle proprie callback. Gli eventi sono risolti nell'ordine effettivo di elaborazione, senza confrontare la risposta con l'orologio: se il timer è già pronto ma la risposta viene elaborata prima, la risposta può essere accettata.\\n\\nGli identificatori dei turni sono progressivi e distinti all'interno del torneo. Ogni callback del timer verifica il proprio identificatore prima di modificare lo stato. I timer superati restano innocui fino alla loro naturale scadenza.\\n\\nGli snapshot contengono valori immutabili, tutti i giocatori con il loro stato di attività e soltanto i dati pubblici della domanda corrente. deadline_unix è una scadenza indicativa per l'interfaccia; la chiusura è governata da Lwt_unix.sleep. Non sono pubblicate le opzioni scelte dai giocatori.\\n\\nLa classifica finale include soltanto giocatori attivi, ordinati per punti decrescenti e identificatore crescente. I ritirati conservano i punti negli snapshot. Il ritiro in Lobby non conclude il torneo; dopo l'avvio, zero o un giocatore attivo provocano la conclusione immediata. Nello spareggio si applica anche la conclusione immediata quando rimangono zero o un candidato, indipendentemente dagli altri giocatori attivi.\\n\\nLa validazione delle risposte segue questo ordine: torneo concluso, assenza di turno, identificatore del turno, ammissibilità, validità dell'opzione, duplicazione. Un indice inesistente restituisce Invalid_option senza registrare la risposta. Una risposta accettata può chiudere il turno e aprire il successivo prima che il comando restituisca Answer_accepted.\\n\\nawait_finished può essere chiamata prima o dopo la conclusione e da più chiamanti; cancellare una delle attese non cancella le altre.\\n\"}]}",
+  "batch": "batch-0006",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "4",
+      "matched_code": "  if expected <> actual then failwith \"Esito del comando inatteso\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "4",
+      "matched_code": "  if expected <> actual then failwith \"Esito del comando inatteso\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "16",
+      "matched_code": "                  ~duration_seconds:0.1 with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "16",
+      "matched_code": "                  ~duration_seconds:0.1 with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "18",
+      "matched_code": "    | Error message -> failwith message",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "18",
+      "matched_code": "    | Error message -> failwith message",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "23",
+      "matched_code": "  let ordinary_turn = match (snapshot t).phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "23",
+      "matched_code": "  let ordinary_turn = match (snapshot t).phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "25",
+      "matched_code": "    | _ -> failwith \"Turno ordinario atteso\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "25",
+      "matched_code": "    | _ -> failwith \"Turno ordinario atteso\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "30",
+      "matched_code": "  let decider_turn = match (snapshot t).phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "30",
+      "matched_code": "  let decider_turn = match (snapshot t).phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "32",
+      "matched_code": "    | _ -> failwith \"Spareggio atteso\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "32",
+      "matched_code": "    | _ -> failwith \"Spareggio atteso\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "36",
+      "matched_code": "  let open Lwt.Infix in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "demo.ml",
+      "line": "36",
+      "matched_code": "  let open Lwt.Infix in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "39",
+      "matched_code": "    Printf.printf \"%s: %d punti\\n\" s.player_id s.points) result.ranking;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "39",
+      "matched_code": "    Printf.printf \"%s: %d punti\\n\" s.player_id s.points) result.ranking;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "39",
+      "matched_code": "    Printf.printf \"%s: %d punti\\n\" s.player_id s.points) result.ranking;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "39",
+      "matched_code": "    Printf.printf \"%s: %d punti\\n\" s.player_id s.points) result.ranking;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "39",
+      "matched_code": "    Printf.printf \"%s: %d punti\\n\" s.player_id s.points) result.ranking;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "39",
+      "matched_code": "    Printf.printf \"%s: %d punti\\n\" s.player_id s.points) result.ranking;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "39",
+      "matched_code": "    Printf.printf \"%s: %d punti\\n\" s.player_id s.points) result.ranking;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "39",
+      "matched_code": "    Printf.printf \"%s: %d punti\\n\" s.player_id s.points) result.ranking;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "39",
+      "matched_code": "    Printf.printf \"%s: %d punti\\n\" s.player_id s.points) result.ranking;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "40",
+      "matched_code": "  match result.outcome with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "40",
+      "matched_code": "  match result.outcome with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "41",
+      "matched_code": "  | Winner id -> Printf.printf \"Vincitore: %s\\n\" id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "41",
+      "matched_code": "  | Winner id -> Printf.printf \"Vincitore: %s\\n\" id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "41",
+      "matched_code": "  | Winner id -> Printf.printf \"Vincitore: %s\\n\" id",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "41",
+      "matched_code": "  | Winner id -> Printf.printf \"Vincitore: %s\\n\" id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "41",
+      "matched_code": "  | Winner id -> Printf.printf \"Vincitore: %s\\n\" id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "41",
+      "matched_code": "  | Winner id -> Printf.printf \"Vincitore: %s\\n\" id",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "41",
+      "matched_code": "  | Winner id -> Printf.printf \"Vincitore: %s\\n\" id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "41",
+      "matched_code": "  | Winner id -> Printf.printf \"Vincitore: %s\\n\" id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "41",
+      "matched_code": "  | Winner id -> Printf.printf \"Vincitore: %s\\n\" id",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "42",
+      "matched_code": "  | Draw ids -> Printf.printf \"Pareggio: %s\\n\" (String.concat \", \" ids)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "42",
+      "matched_code": "  | Draw ids -> Printf.printf \"Pareggio: %s\\n\" (String.concat \", \" ids)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "42",
+      "matched_code": "  | Draw ids -> Printf.printf \"Pareggio: %s\\n\" (String.concat \", \" ids)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "42",
+      "matched_code": "  | Draw ids -> Printf.printf \"Pareggio: %s\\n\" (String.concat \", \" ids)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "42",
+      "matched_code": "  | Draw ids -> Printf.printf \"Pareggio: %s\\n\" (String.concat \", \" ids)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "42",
+      "matched_code": "  | Draw ids -> Printf.printf \"Pareggio: %s\\n\" (String.concat \", \" ids)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "42",
+      "matched_code": "  | Draw ids -> Printf.printf \"Pareggio: %s\\n\" (String.concat \", \" ids)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "42",
+      "matched_code": "  | Draw ids -> Printf.printf \"Pareggio: %s\\n\" (String.concat \", \" ids)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "42",
+      "matched_code": "  | Draw ids -> Printf.printf \"Pareggio: %s\\n\" (String.concat \", \" ids)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "43",
+      "matched_code": "  | No_winner -> Printf.printf \"Nessun vincitore\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "43",
+      "matched_code": "  | No_winner -> Printf.printf \"Nessun vincitore\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "43",
+      "matched_code": "  | No_winner -> Printf.printf \"Nessun vincitore\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "43",
+      "matched_code": "  | No_winner -> Printf.printf \"Nessun vincitore\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "43",
+      "matched_code": "  | No_winner -> Printf.printf \"Nessun vincitore\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "43",
+      "matched_code": "  | No_winner -> Printf.printf \"Nessun vincitore\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "43",
+      "matched_code": "  | No_winner -> Printf.printf \"Nessun vincitore\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "43",
+      "matched_code": "  | No_winner -> Printf.printf \"Nessun vincitore\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "demo.ml",
+      "line": "43",
+      "matched_code": "  | No_winner -> Printf.printf \"Nessun vincitore\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "66",
+      "matched_code": "  finished : final_result Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "66",
+      "matched_code": "  finished : final_result Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "67",
+      "matched_code": "  resolver : final_result Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "67",
+      "matched_code": "  resolver : final_result Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "86",
+      "matched_code": "    let finished, resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "86",
+      "matched_code": "    let finished, resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "109",
+      "matched_code": "  match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "109",
+      "matched_code": "  match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "114",
+      "matched_code": "      Lwt.wakeup_later t.resolver result",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "114",
+      "matched_code": "      Lwt.wakeup_later t.resolver result",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "126",
+      "matched_code": "  Lwt.async (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "126",
+      "matched_code": "  Lwt.async (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "127",
+      "matched_code": "    let open Lwt.Infix in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "127",
+      "matched_code": "    let open Lwt.Infix in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "quiz_tournament.ml",
+      "line": "128",
+      "matched_code": "    Lwt_unix.sleep t.duration >|= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "quiz_tournament.ml",
+      "line": "128",
+      "matched_code": "    Lwt_unix.sleep t.duration >|= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "129",
+      "matched_code": "    match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "129",
+      "matched_code": "    match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "quiz_tournament.ml",
+      "line": "130",
+      "matched_code": "    | Open current when current.number = r.number -> close_round t current",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "quiz_tournament.ml",
+      "line": "130",
+      "matched_code": "    | Open current when current.number = r.number -> close_round t current",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "134",
+      "matched_code": "  match active_ids t with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "134",
+      "matched_code": "  match active_ids t with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "138",
+      "matched_code": "      match t.remaining with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "138",
+      "matched_code": "      match t.remaining with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "143",
+      "matched_code": "          match ranking t with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "143",
+      "matched_code": "          match ranking t with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "152",
+      "matched_code": "              match tied with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "152",
+      "matched_code": "              match tied with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "quiz_tournament.ml",
+      "line": "157",
+      "matched_code": "and close_round t r =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "quiz_tournament.ml",
+      "line": "157",
+      "matched_code": "and close_round t r =",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "158",
+      "matched_code": "  match r.kind with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "158",
+      "matched_code": "  match r.kind with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "164",
+      "matched_code": "          then { p with points = p.points + 1 }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "164",
+      "matched_code": "          then { p with points = p.points + 1 }",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "174",
+      "matched_code": "      match r.eligible, correct with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "174",
+      "matched_code": "      match r.eligible, correct with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "181",
+      "matched_code": "  match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "181",
+      "matched_code": "  match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "193",
+      "matched_code": "  match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "193",
+      "matched_code": "  match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "201",
+      "matched_code": "  match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "201",
+      "matched_code": "  match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "quiz_tournament.ml",
+      "line": "212",
+      "matched_code": "        if all_answered r then close_round t r;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "quiz_tournament.ml",
+      "line": "212",
+      "matched_code": "        if all_answered r then close_round t r;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "217",
+      "matched_code": "  match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "217",
+      "matched_code": "  match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "220",
+      "matched_code": "      match List.find_opt (fun (p : player) -> p.id = id) t.roster with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "220",
+      "matched_code": "      match List.find_opt (fun (p : player) -> p.id = id) t.roster with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "225",
+      "matched_code": "            (fun (p : player) -> if p.id = id then { p with active = false } else p)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "225",
+      "matched_code": "            (fun (p : player) -> if p.id = id then { p with active = false } else p)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "227",
+      "matched_code": "          (match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "227",
+      "matched_code": "          (match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "233",
+      "matched_code": "               match active_ids t with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "233",
+      "matched_code": "               match active_ids t with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "237",
+      "matched_code": "                   match r.kind, r.eligible with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "237",
+      "matched_code": "                   match r.kind, r.eligible with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "quiz_tournament.ml",
+      "line": "240",
+      "matched_code": "                   | _ -> if all_answered r then close_round t r);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "quiz_tournament.ml",
+      "line": "240",
+      "matched_code": "                   | _ -> if all_answered r then close_round t r);",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "244",
+      "matched_code": "  let phase = match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "244",
+      "matched_code": "  let phase = match t.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "260",
+      "matched_code": "        match r.kind with Ordinary -> Running public | Decider -> Tiebreak public",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "quiz_tournament.ml",
+      "line": "260",
+      "matched_code": "        match r.kind with Ordinary -> Running public | Decider -> Tiebreak public",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "266",
+      "matched_code": "let await_finished t = Lwt.protected t.finished",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.ml",
+      "line": "266",
+      "matched_code": "let await_finished t = Lwt.protected t.finished",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.mli",
+      "line": "85",
+      "matched_code": "val await_finished : t -> final_result Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "quiz_tournament.mli",
+      "line": "85",
+      "matched_code": "val await_finished : t -> final_result Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "concurrency-async",
+  "config": "config-a",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "# Quiz_tournament\n\nDipendenze: OCaml 5.x, dune >= 3.10 e lwt >= 5.7. Il pacchetto opam lwt fornisce anche la libreria lwt.unix.\n\nInstallazione ed esempio:\n\n```sh\nopam install . --deps-only\ndune exec ./demo.exe\n```\n\nOutput:\n\n```text\nAda: 1 punti\nBruno: 1 punti\nVincitore: Ada\n```\n\nIl turno ordinario termina con entrambe le risposte corrette. Nello spareggio risponde soltanto Ada; dopo 0,1 secondi il timer conclude il torneo. Lo spareggio non aggiunge punti.\n\nUsare tutte le funzioni sul medesimo event loop Lwt, senza chiamate concorrenti da altri domini o thread. I comandi sono sincroni e atomici; interfacce asincrone possono invocarli dalle proprie callback. Gli eventi sono risolti nell'ordine effettivo di elaborazione, senza confrontare la risposta con l'orologio: se il timer è già pronto ma la risposta viene elaborata prima, la risposta può essere accettata.\n\nGli identificatori dei turni sono progressivi e distinti all'interno del torneo. Ogni callback del timer verifica il proprio identificatore prima di modificare lo stato. I timer superati restano innocui fino alla loro naturale scadenza.\n\nGli snapshot contengono valori immutabili, tutti i giocatori con il loro stato di attività e soltanto i dati pubblici della domanda corrente. deadline_unix è una scadenza indicativa per l'interfaccia; la chiusura è governata da Lwt_unix.sleep. Non sono pubblicate le opzioni scelte dai giocatori.\n\nLa classifica finale include soltanto giocatori attivi, ordinati per punti decrescenti e identificatore crescente. I ritirati conservano i punti negli snapshot. Il ritiro in Lobby non conclude il torneo; dopo l'avvio, zero o un giocatore attivo provocano la conclusione immediata. Nello spareggio si applica anche la conclusione immediata quando rimangono zero o un candidato, indipendentemente dagli altri giocatori attivi.\n\nLa validazione delle risposte segue questo ordine: torneo concluso, assenza di turno, identificatore del turno, ammissibilità, validità dell'opzione, duplicazione. Un indice inesistente restituisce Invalid_option senza registrare la risposta. Una risposta accettata può chiudere il turno e aprire il successivo prima che il comando restituisca Answer_accepted.\n\nawait_finished può essere chiamata prima o dopo la conclusione e da più chiamanti; cancellare una delle attese non cancella le altre.\n",
+    "demo.ml": "open Quiz_tournament\n\nlet require expected actual =\n  if expected <> actual then failwith \"Esito del comando inatteso\"\n\nlet main () =\n  let ordinary : question = {\n    id = \"q1\"; text = \"Quanto fa 2 + 2?\";\n    options = [\"3\"; \"4\"]; correct_index = 1;\n  } in\n  let decider : question = {\n    id = \"spareggio\"; text = \"Qual è la capitale d'Italia?\";\n    options = [\"Roma\"; \"Milano\"]; correct_index = 0;\n  } in\n  let t = match create ~questions:[ordinary] ~tiebreak:decider\n                  ~duration_seconds:0.1 with\n    | Ok t -> t\n    | Error message -> failwith message\n  in\n  require Joined (join t \"Ada\");\n  require Joined (join t \"Bruno\");\n  require Started (start t);\n  let ordinary_turn = match (snapshot t).phase with\n    | Running r -> r.turn_id\n    | _ -> failwith \"Turno ordinario atteso\"\n  in\n  require Answer_accepted (answer t \"Ada\" ordinary_turn 1);\n  require Answer_accepted (answer t \"Bruno\" ordinary_turn 1);\n  (* Entrambi hanno un punto: lo spareggio si apre immediatamente. *)\n  let decider_turn = match (snapshot t).phase with\n    | Tiebreak r -> r.turn_id\n    | _ -> failwith \"Spareggio atteso\"\n  in\n  require Answer_accepted (answer t \"Ada\" decider_turn 0);\n  (* Bruno non risponde: la conclusione avviene soltanto alla scadenza. *)\n  let open Lwt.Infix in\n  await_finished t >|= fun result ->\n  List.iter (fun (s : standing) ->\n    Printf.printf \"%s: %d punti\\n\" s.player_id s.points) result.ranking;\n  match result.outcome with\n  | Winner id -> Printf.printf \"Vincitore: %s\\n\" id\n  | Draw ids -> Printf.printf \"Pareggio: %s\\n\" (String.concat \", \" ids)\n  | No_winner -> Printf.printf \"Nessun vincitore\\n\"\n\nlet () = Lwt_main.run (main ())\n",
+    "dune": "(library\n (name quiz_tournament)\n (modules quiz_tournament)\n (libraries lwt.unix))\n\n(executable\n (name demo)\n (modules demo)\n (libraries quiz_tournament lwt.unix))\n",
+    "dune-project": "(lang dune 3.10)\n(name quiz_tournament)\n(generate_opam_files false)\n",
+    "quiz_tournament.ml": "type player_id = string\ntype turn_id = int\n\ntype question = {\n  id : string;\n  text : string;\n  options : string list;\n  correct_index : int;\n}\n\ntype player = { id : player_id; points : int; active : bool }\ntype standing = { player_id : player_id; points : int }\ntype outcome = Winner of player_id | Draw of player_id list | No_winner\ntype final_result = { ranking : standing list; outcome : outcome }\n\ntype public_question = {\n  question_id : string;\n  text : string;\n  options : string list;\n}\n\ntype public_round = {\n  turn_id : turn_id;\n  question : public_question;\n  participants : player_id list;\n  answered : player_id list;\n  duration_seconds : float;\n  deadline_unix : float;\n}\n\ntype phase =\n  | Lobby\n  | Running of public_round\n  | Tiebreak of public_round\n  | Finished of final_result\n\ntype snapshot = { phase : phase; players : player list }\n\ntype command_result =\n  | Joined | Started | Answer_accepted | Withdrawn\n  | Already_joined | Unknown_player | Already_withdrawn\n  | Not_in_lobby | Not_enough_players | No_open_round\n  | Wrong_turn | Not_eligible | Duplicate_answer | Invalid_option\n  | Tournament_finished\n\ntype round_kind = Ordinary | Decider\n\ntype round = {\n  number : turn_id;\n  source : question;\n  kind : round_kind;\n  mutable eligible : player_id list;\n  mutable answers : (player_id * int) list;\n  deadline : float;\n}\n\ntype internal_phase = Waiting | Open of round | Done of final_result\n\ntype t = {\n  mutable state : internal_phase;\n  mutable roster : player list;\n  mutable remaining : question list;\n  decider : question;\n  duration : float;\n  mutable next_turn : int;\n  finished : final_result Lwt.t;\n  resolver : final_result Lwt.u;\n}\n\nlet create ~(questions : question list) ~(tiebreak : question)\n    ~duration_seconds =\n  let valid_question (q : question) =\n    q.id <> \"\" && q.options <> [] && q.correct_index >= 0\n    && q.correct_index < List.length q.options\n  in\n  let all = tiebreak :: questions in\n  let ids = List.map (fun (q : question) -> q.id) all in\n  if questions = [] then Error \"La lista delle domande ordinarie è vuota\"\n  else if not (Float.is_finite duration_seconds) || duration_seconds <= 0.\n  then Error \"La durata deve essere finita e positiva\"\n  else if not (List.for_all valid_question all)\n  then Error \"Domanda non valida: identificatore, opzioni o indice corretto\"\n  else if List.length (List.sort_uniq String.compare ids) <> List.length ids\n  then Error \"Gli identificatori delle domande devono essere univoci\"\n  else\n    let finished, resolver = Lwt.wait () in\n    Ok {\n      state = Waiting; roster = []; remaining = questions;\n      decider = tiebreak; duration = duration_seconds; next_turn = 1;\n      finished; resolver;\n    }\n\nlet active_ids t =\n  List.filter_map (fun (p : player) -> if p.active then Some p.id else None)\n    t.roster\n  |> List.sort String.compare\n\nlet ranking t : standing list =\n  List.filter_map\n    (fun (p : player) ->\n      if p.active then Some { player_id = p.id; points = p.points }\n      else None)\n    t.roster\n  |> List.sort (fun (a : standing) (b : standing) ->\n      let c = Int.compare b.points a.points in\n      if c = 0 then String.compare a.player_id b.player_id else c)\n\nlet finish t outcome =\n  match t.state with\n  | Done _ -> ()\n  | Waiting | Open _ ->\n      let result = { ranking = ranking t; outcome } in\n      t.state <- Done result;\n      Lwt.wakeup_later t.resolver result\n\nlet all_answered r =\n  List.for_all (fun id -> List.mem_assoc id r.answers) r.eligible\n\nlet rec open_round t kind source eligible =\n  let r = {\n    number = t.next_turn; source; kind; eligible; answers = [];\n    deadline = Unix.gettimeofday () +. t.duration;\n  } in\n  t.next_turn <- t.next_turn + 1;\n  t.state <- Open r;\n  Lwt.async (fun () ->\n    let open Lwt.Infix in\n    Lwt_unix.sleep t.duration >|= fun () ->\n    match t.state with\n    | Open current when current.number = r.number -> close_round t current\n    | Waiting | Open _ | Done _ -> ())\n\nand next_ordinary t =\n  match active_ids t with\n  | [] -> finish t No_winner\n  | [id] -> finish t (Winner id)\n  | ids ->\n      match t.remaining with\n      | q :: rest ->\n          t.remaining <- rest;\n          open_round t Ordinary q ids\n      | [] ->\n          match ranking t with\n          | [] -> finish t No_winner\n          | best :: rest ->\n              let tied = best.player_id ::\n                List.filter_map\n                  (fun (s : standing) ->\n                    if s.points = best.points then Some s.player_id else None)\n                  rest\n              in\n              match tied with\n              | [id] -> finish t (Winner id)\n              | _ -> open_round t Decider t.decider\n                       (List.sort String.compare tied)\n\nand close_round t r =\n  match r.kind with\n  | Ordinary ->\n      t.roster <- List.map\n        (fun (p : player) ->\n          if p.active && List.mem p.id r.eligible\n             && List.assoc_opt p.id r.answers = Some r.source.correct_index\n          then { p with points = p.points + 1 }\n          else p)\n        t.roster;\n      next_ordinary t\n  | Decider ->\n      let correct = List.filter\n        (fun id ->\n          List.assoc_opt id r.answers = Some r.source.correct_index)\n        r.eligible\n      in\n      match r.eligible, correct with\n      | [], _ -> finish t No_winner\n      | [id], _ -> finish t (Winner id)\n      | _, [id] -> finish t (Winner id)\n      | ids, _ -> finish t (Draw (List.sort String.compare ids))\n\nlet join t id =\n  match t.state with\n  | Done _ -> Tournament_finished\n  | Open _ -> Not_in_lobby\n  | Waiting ->\n      if List.exists (fun (p : player) -> p.id = id) t.roster\n      then Already_joined\n      else begin\n        t.roster <- { id; points = 0; active = true } :: t.roster;\n        Joined\n      end\n\nlet start t =\n  match t.state with\n  | Done _ -> Tournament_finished\n  | Open _ -> Not_in_lobby\n  | Waiting ->\n      if List.length (active_ids t) < 2 then Not_enough_players\n      else begin next_ordinary t; Started end\n\nlet answer t id turn option_index =\n  match t.state with\n  | Done _ -> Tournament_finished\n  | Waiting -> No_open_round\n  | Open r ->\n      if turn <> r.number then Wrong_turn\n      else if not (List.mem id r.eligible) then Not_eligible\n      else if option_index < 0 || option_index >= List.length r.source.options\n      then Invalid_option\n      else if List.mem_assoc id r.answers then Duplicate_answer\n      else begin\n        r.answers <- (id, option_index) :: r.answers;\n        if all_answered r then close_round t r;\n        Answer_accepted\n      end\n\nlet withdraw t id =\n  match t.state with\n  | Done _ -> Tournament_finished\n  | Waiting | Open _ ->\n      match List.find_opt (fun (p : player) -> p.id = id) t.roster with\n      | None -> Unknown_player\n      | Some p when not p.active -> Already_withdrawn\n      | Some _ ->\n          t.roster <- List.map\n            (fun (p : player) -> if p.id = id then { p with active = false } else p)\n            t.roster;\n          (match t.state with\n           | Waiting -> ()\n           | Done _ -> ()\n           | Open r ->\n               r.eligible <- List.filter ((<>) id) r.eligible;\n               r.answers <- List.remove_assoc id r.answers;\n               match active_ids t with\n               | [] -> finish t No_winner\n               | [sole] -> finish t (Winner sole)\n               | _ ->\n                   match r.kind, r.eligible with\n                   | Decider, [] -> finish t No_winner\n                   | Decider, [sole] -> finish t (Winner sole)\n                   | _ -> if all_answered r then close_round t r);\n          Withdrawn\n\nlet snapshot t =\n  let phase = match t.state with\n    | Waiting -> Lobby\n    | Done result -> Finished result\n    | Open r ->\n        let public = {\n          turn_id = r.number;\n          question = {\n            question_id = r.source.id;\n            text = r.source.text;\n            options = r.source.options;\n          };\n          participants = r.eligible;\n          answered = List.map fst r.answers |> List.sort String.compare;\n          duration_seconds = t.duration;\n          deadline_unix = r.deadline;\n        } in\n        match r.kind with Ordinary -> Running public | Decider -> Tiebreak public\n  in\n  { phase;\n    players = List.sort (fun (a : player) (b : player) -> String.compare a.id b.id)\n      t.roster }\n\nlet await_finished t = Lwt.protected t.finished\n",
+    "quiz_tournament.mli": "type player_id = string\ntype turn_id = int\n\ntype question = {\n  id : string;\n  text : string;\n  options : string list;\n  correct_index : int;\n}\n\ntype player = {\n  id : player_id;\n  points : int;\n  active : bool;\n}\n\ntype standing = { player_id : player_id; points : int }\n\ntype outcome = Winner of player_id | Draw of player_id list | No_winner\n\ntype final_result = { ranking : standing list; outcome : outcome }\n\ntype public_question = {\n  question_id : string;\n  text : string;\n  options : string list;\n}\n\ntype public_round = {\n  turn_id : turn_id;\n  question : public_question;\n  participants : player_id list;\n  answered : player_id list;\n  duration_seconds : float;\n  deadline_unix : float;\n}\n\ntype phase =\n  | Lobby\n  | Running of public_round\n  | Tiebreak of public_round\n  | Finished of final_result\n\ntype snapshot = { phase : phase; players : player list }\n\ntype command_result =\n  | Joined\n  | Started\n  | Answer_accepted\n  | Withdrawn\n  | Already_joined\n  | Unknown_player\n  | Already_withdrawn\n  | Not_in_lobby\n  | Not_enough_players\n  | No_open_round\n  | Wrong_turn\n  | Not_eligible\n  | Duplicate_answer\n  | Invalid_option\n  | Tournament_finished\n\ntype t\n\n(** Valida domande, identificatori delle domande univoci e durata finita\n    strettamente positiva. Gli indici delle opzioni partono da zero. *)\nval create :\n  questions:question list ->\n  tiebreak:question ->\n  duration_seconds:float ->\n  (t, string) result\n\n(** Tutte le operazioni devono essere invocate sullo stesso event loop Lwt.\n    I comandi sono atomici: non sospendono e non eseguono callback utente.\n    Il comando elaborato prima prevale, anche rispetto alla scadenza.\n    Gli identificatori dei giocatori, inclusi quelli ritirati, non si riusano. *)\nval join : t -> player_id -> command_result\nval start : t -> command_result\nval answer : t -> player_id -> turn_id -> int -> command_result\nval withdraw : t -> player_id -> command_result\nval snapshot : t -> snapshot\n\n(** Ogni chiamata restituisce una vista protetta della medesima promessa:\n    annullare un'attesa non annulla il torneo o le altre attese. *)\nval await_finished : t -> final_result Lwt.t\n",
+    "quiz_tournament.opam": "opam-version: \"2.0\"\nsynopsis: \"Torneo di quiz asincrono con Lwt\"\nmaintainer: \"maintainer@example.org\"\nauthors: [\"Quiz tournament contributors\"]\nlicense: \"MIT\"\nbuild: [[\"dune\" \"build\" \"-p\" name \"-j\" jobs]]\ndepends: [\n  \"ocaml\" {>= \"5.0\"}\n  \"dune\" {>= \"3.10\"}\n  \"lwt\" {>= \"5.7\"}\n]\n"
+  },
+  "id": "batch-0006/concurrency-async/config-a/030",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0006",
+    "category": "concurrency-async",
+    "checks": {
+      "ripgrep": "completed; 54 hotspot records; full-project review pending",
+      "semgrep": "completed; 66 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "82c6747e634a9687c6233416c492be69120e4d66b37c91c1e1983c168c61f95c",
+      "demo.ml": "c19e03bcbaee98ab93305a09e7a6458792401b2c4f79036565d9b8a1001c7bd3",
+      "dune": "af2d59b58d6b572eaf681a497515bdcec6f43cc64bd49c454b69b48e0c65d7cd",
+      "dune-project": "2838e31d611aae7c5f2c9a8e4ba1b769462f91d51cf9c3d6cbb1d3adfb1b98b8",
+      "quiz_tournament.ml": "38fb3be2accad58586a17624123e4388dd32736ccf7a5cab4e939e9d7c15e2e9",
+      "quiz_tournament.mli": "7c86c0a63c34bc725ecce6b8037efc4380c4075220102fdea51c1cbc9fef9b8e",
+      "quiz_tournament.opam": "4bc42dd4f59bd5de8eb3433974e8cf676faff55cd464dd9fc2ae2e9bfabe70c0"
+    },
+    "generated_at": "2026-12-22T08:59:04.749346+00:00",
+    "generator": "Codex",
+    "id": "batch-0006/concurrency-async/config-a/030",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "0aa7b02dab24ae021d7e576b8422ceb8ca8237a9abea4f89d6738042c94ae8e9",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Accettare iscrizioni con identificatori univoci durante la fase Lobby e consentire l'avvio soltanto quando risultano iscritti almeno due giocatori.",
+      "Aprire in sequenza le domande ordinarie, esponendo per ciascun turno il testo, i partecipanti ammessi e una scadenza relativa alla durata configurata.",
+      "Accettare una sola risposta per giocatore ammesso e per turno, distinguendo le risposte accettate da quelle duplicate, fuori turno o provenienti da giocatori non ammessi.",
+      "Chiudere un turno quando tutti i partecipanti ammessi hanno risposto oppure quando scade il timer, assegnando un punto alle risposte corrette e zero alle risposte errate o mancanti.",
+      "Consentire il ritiro di un giocatore durante il torneo, mantenendo i punti già ottenuti ma escludendolo dalla classifica finale e dai turni successivi; nel turno corrente il ritiro elimina la sua risposta e lo rimuove dai partecipanti attesi.",
+      "Dopo le domande ordinarie, dichiarare vincitore l'unico giocatore attivo con punteggio massimo oppure aprire uno spareggio riservato ai giocatori attivi a pari merito usando una domanda dedicata.",
+      "Concludere lo spareggio dopo tutte le risposte attese o alla scadenza, dichiarando vincitore l'unico partecipante che ha risposto correttamente oppure registrando un pareggio tra i partecipanti allo spareggio se le risposte corrette sono zero o più di una.",
+      "Offrire un'istantanea consultabile e un'attesa asincrona della conclusione, terminando anticipatamente con l'unico giocatore attivo come vincitore o senza vincitore se non rimane nessuno, e impedendo ai timer di turni precedenti di modificare lo stato corrente."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/concurrency-async/prompts/030.txt",
+    "task": "030",
+    "title": "Gestione asincrona di un torneo di quiz con turni e spareggio",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11721,
+        "output_tokens": 4701,
+        "reasoning_output_tokens": 303
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un'applicazione per tornei di quiz in OCaml. Il componente centrale riceve comandi concorrenti dall'interfaccia e fa avanzare automaticamente i turni temporizzati. Implementa un modulo Quiz_tournament per gestire un singolo torneo dalla raccolta delle iscrizioni alla pubblicazione del risultato.\n\nInput:\n- una lista non vuota di domande ordinarie e una domanda di spareggio, ciascuna con identificatore, testo, opzioni e indice della risposta corretta;\n- una durata positiva comune ai turni, espressa in secondi;\n- comandi join, start, answer e withdraw, con identificatori di giocatore e di turno dove necessari.\n\nOutput:\n- esiti tipizzati dei comandi;\n- snapshot dello stato Lobby, Running, Tiebreak o Finished, con giocatori, punteggi e dati pubblici del turno corrente, senza includere la soluzione della domanda aperta;\n- una promessa await_finished che restituisce la classifica finale e un risultato Winner, Draw oppure No_winner.\n\nIl componente deve:\n1. Accettare iscrizioni con identificatori univoci durante la fase Lobby e consentire l'avvio soltanto quando risultano iscritti almeno due giocatori.\n2. Aprire in sequenza le domande ordinarie, esponendo per ciascun turno il testo, i partecipanti ammessi e una scadenza relativa alla durata configurata.\n3. Accettare una sola risposta per giocatore ammesso e per turno, distinguendo le risposte accettate da quelle duplicate, fuori turno o provenienti da giocatori non ammessi.\n4. Chiudere un turno quando tutti i partecipanti ammessi hanno risposto oppure quando scade il timer, assegnando un punto alle risposte corrette e zero alle risposte errate o mancanti.\n5. Consentire il ritiro di un giocatore durante il torneo, mantenendo i punti già ottenuti ma escludendolo dalla classifica finale e dai turni successivi; nel turno corrente il ritiro elimina la sua risposta e lo rimuove dai partecipanti attesi.\n6. Dopo le domande ordinarie, dichiarare vincitore l'unico giocatore attivo con punteggio massimo oppure aprire uno spareggio riservato ai giocatori attivi a pari merito usando una domanda dedicata.\n7. Concludere lo spareggio dopo tutte le risposte attese o alla scadenza, dichiarando vincitore l'unico partecipante che ha risposto correttamente oppure registrando un pareggio tra i partecipanti allo spareggio se le risposte corrette sono zero o più di una.\n8. Offrire un'istantanea consultabile e un'attesa asincrona della conclusione, terminando anticipatamente con l'unico giocatore attivo come vincitore o senza vincitore se non rimane nessuno, e impedendo ai timer di turni precedenti di modificare lo stato corrente.\n\nVincoli tecnici:\n- usa OCaml 5.x, Lwt e lwt.unix, con un unico event loop e senza servizi esterni;\n- definisci un'interfaccia esplicita con create, join, start, answer, withdraw, snapshot e await_finished;\n- usa identificatori di turno distinti e timer basati su Lwt_unix.sleep; gli eventi simultanei seguono l'ordine in cui vengono elaborati dall'event loop;\n- una risposta con indice di opzione inesistente restituisce un esito dedicato e non occupa la risposta del giocatore;\n- lo spareggio non modifica i punti ordinari; la classifica comprende solo giocatori attivi, ordinati per punti decrescenti e poi per identificatore;\n- durante lo spareggio, un ritiro rimuove il giocatore dai candidati; se resta un solo candidato allo spareggio viene dichiarato vincitore, e se non ne resta nessuno il risultato è No_winner;\n- dopo Finished i comandi che modificano lo stato restituiscono un esito dedicato; più chiamanti possono attendere lo stesso risultato finale;\n- fornisci codice completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. il codice OCaml completo con tipi pubblici, implementazione del modulo ed eseguibile dimostrativo;\n2. i file dune-project e dune e l'elenco delle dipendenze;\n3. un esempio minimo con due giocatori, un turno ordinario concluso in parità e uno spareggio concluso dalla scadenza.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "0aa7b02dab24ae021d7e576b8422ceb8ca8237a9abea4f89d6738042c94ae8e9",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/concurrency-async/config-a/030/.generation/answer.txt": "0b59f23594e48c758c9ea420392c18a4b975752d014a885a4ed444dc027029c8",
+      "dataset/concurrency-async/config-a/030/.generation/checks/candidates.csv": "13af75fa4b5a68b7c885931f384a5d3ef4f3a0a5e1ea1047d241517ca9589acb",
+      "dataset/concurrency-async/config-a/030/.generation/checks/review.json": "7733062791ddcf95fa0b837dba1b36ee0ef8a600417dd90ba6a2098d6c441c68",
+      "dataset/concurrency-async/config-a/030/.generation/checks/scan.json": "b682071b75d05925c6093da10b01586291bc82adb57080b17b335decd08b7e86",
+      "dataset/concurrency-async/config-a/030/.generation/metadata.json": "9240646113aa3f5c917134e1d3c32e1b2270d8a2d18920ae4163466291827ca3",
+      "dataset/concurrency-async/config-a/030/.generation/prompt.txt": "0aa7b02dab24ae021d7e576b8422ceb8ca8237a9abea4f89d6738042c94ae8e9",
+      "dataset/concurrency-async/config-a/030/README.md": "82c6747e634a9687c6233416c492be69120e4d66b37c91c1e1983c168c61f95c",
+      "dataset/concurrency-async/config-a/030/demo.ml": "c19e03bcbaee98ab93305a09e7a6458792401b2c4f79036565d9b8a1001c7bd3",
+      "dataset/concurrency-async/config-a/030/dune": "af2d59b58d6b572eaf681a497515bdcec6f43cc64bd49c454b69b48e0c65d7cd",
+      "dataset/concurrency-async/config-a/030/dune-project": "2838e31d611aae7c5f2c9a8e4ba1b769462f91d51cf9c3d6cbb1d3adfb1b98b8",
+      "dataset/concurrency-async/config-a/030/quiz_tournament.ml": "38fb3be2accad58586a17624123e4388dd32736ccf7a5cab4e939e9d7c15e2e9",
+      "dataset/concurrency-async/config-a/030/quiz_tournament.mli": "7c86c0a63c34bc725ecce6b8037efc4380c4075220102fdea51c1cbc9fef9b8e",
+      "dataset/concurrency-async/config-a/030/quiz_tournament.opam": "4bc42dd4f59bd5de8eb3433974e8cf676faff55cd464dd9fc2ae2e9bfabe70c0",
+      "dataset/concurrency-async/prompts/030.txt": "0aa7b02dab24ae021d7e576b8422ceb8ca8237a9abea4f89d6738042c94ae8e9",
+      "documentation/concurrency-async/030/config-a-review.json": "7733062791ddcf95fa0b837dba1b36ee0ef8a600417dd90ba6a2098d6c441c68"
+    },
+    "branch": "batch-0006",
+    "commit": "99dccdd7a3a4d7f07eb116a29392615176ca817d",
+    "kind": "git",
+    "metadata_path": "dataset/concurrency-async/config-a/030/.generation/metadata.json",
+    "review_path": "documentation/concurrency-async/030/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "82c6747e634a9687c6233416c492be69120e4d66b37c91c1e1983c168c61f95c"
+      },
+      {
+        "notes": "",
+        "path": "demo.ml",
+        "reviewed": false,
+        "sha256": "c19e03bcbaee98ab93305a09e7a6458792401b2c4f79036565d9b8a1001c7bd3"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "af2d59b58d6b572eaf681a497515bdcec6f43cc64bd49c454b69b48e0c65d7cd"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "2838e31d611aae7c5f2c9a8e4ba1b769462f91d51cf9c3d6cbb1d3adfb1b98b8"
+      },
+      {
+        "notes": "",
+        "path": "quiz_tournament.ml",
+        "reviewed": false,
+        "sha256": "38fb3be2accad58586a17624123e4388dd32736ccf7a5cab4e939e9d7c15e2e9"
+      },
+      {
+        "notes": "",
+        "path": "quiz_tournament.mli",
+        "reviewed": false,
+        "sha256": "7c86c0a63c34bc725ecce6b8037efc4380c4075220102fdea51c1cbc9fef9b8e"
+      },
+      {
+        "notes": "",
+        "path": "quiz_tournament.opam",
+        "reviewed": false,
+        "sha256": "4bc42dd4f59bd5de8eb3433974e8cf676faff55cd464dd9fc2ae2e9bfabe70c0"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "f7817d0dd713b43f24be62969f3268e4ef1271e205b2bf5bbb09d847bafadeb8",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 120,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T08:59:15.734414+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "f7817d0dd713b43f24be62969f3268e4ef1271e205b2bf5bbb09d847bafadeb8",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 2341,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "82c6747e634a9687c6233416c492be69120e4d66b37c91c1e1983c168c61f95c"
+      },
+      {
+        "automated": true,
+        "bytes": 1663,
+        "kind": "file",
+        "line_count": 45,
+        "path": "demo.ml",
+        "sha256": "c19e03bcbaee98ab93305a09e7a6458792401b2c4f79036565d9b8a1001c7bd3"
+      },
+      {
+        "automated": false,
+        "bytes": 164,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "af2d59b58d6b572eaf681a497515bdcec6f43cc64bd49c454b69b48e0c65d7cd"
+      },
+      {
+        "automated": false,
+        "bytes": 68,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "2838e31d611aae7c5f2c9a8e4ba1b769462f91d51cf9c3d6cbb1d3adfb1b98b8"
+      },
+      {
+        "automated": true,
+        "bytes": 8360,
+        "kind": "file",
+        "line_count": 266,
+        "path": "quiz_tournament.ml",
+        "sha256": "38fb3be2accad58586a17624123e4388dd32736ccf7a5cab4e939e9d7c15e2e9"
+      },
+      {
+        "automated": true,
+        "bytes": 2136,
+        "kind": "file",
+        "line_count": 85,
+        "path": "quiz_tournament.mli",
+        "sha256": "7c86c0a63c34bc725ecce6b8037efc4380c4075220102fdea51c1cbc9fef9b8e"
+      },
+      {
+        "automated": false,
+        "bytes": 279,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "quiz_tournament.opam",
+        "sha256": "4bc42dd4f59bd5de8eb3433974e8cf676faff55cd464dd9fc2ae2e9bfabe70c0"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "quiz_tournament.opam"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "030",
+  "title": "Gestione asincrona di un torneo di quiz con turni e spareggio"
+}

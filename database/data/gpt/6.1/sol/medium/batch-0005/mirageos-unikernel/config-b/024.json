@@ -1,0 +1,3567 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.8)\\n(name sntp_responder)\\n(generate_opam_files false)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(env\\n (dev (flags (:standard -warn-error -A))))\\n\"\n    },\n    {\n      \"path\": \"sntp-responder.opam\",\n      \"content\": \"opam-version: \\\"2.0\\\"\\nsynopsis: \\\"IPv4 SNTP responder for MirageOS\\\"\\nmaintainer: \\\"maintainer@example.invalid\\\"\\nauthors: \\\"SNTP example\\\"\\nlicense: \\\"ISC\\\"\\nbuild: [ [\\\"dune\\\" \\\"build\\\" \\\"-p\\\" name \\\"-j\\\" jobs] ]\\ndepends: [\\n  \\\"ocaml\\\" {>= \\\"5.0\\\" & < \\\"6.0\\\"}\\n  \\\"dune\\\" {>= \\\"3.8\\\"}\\n  \\\"lwt\\\" {>= \\\"5.6\\\"}\\n  \\\"cstruct\\\" {>= \\\"6.0\\\"}\\n  \\\"ipaddr\\\" {>= \\\"5.0\\\"}\\n  \\\"mirage-clock\\\" {>= \\\"4.0\\\"}\\n  \\\"mirage-stack\\\" {>= \\\"3.0\\\"}\\n]\\n\"\n    },\n    {\n      \"path\": \"lib/dune\",\n      \"content\": \"(library\\n (name sntp_responder)\\n (public_name sntp-responder)\\n (libraries lwt cstruct ipaddr mirage-clock mirage-stack))\\n\"\n    },\n    {\n      \"path\": \"lib/sntp_responder.mli\",\n      \"content\": \"type config = {\\n  stratum : int;\\n  precision : int;\\n  reference_id : string;\\n}\\n\\ntype stats = {\\n  requests_received : int64;\\n  responses_sent : int64;\\n  packets_ignored : int64;\\n}\\n\\nval default_config : config\\n\\n(** A minimal transport interface, also used by the Unix example.\\n    [listen] registers a callback without running the network event loop.\\n    [send] returns [true] only when the UDP write succeeds. *)\\nmodule type TRANSPORT = sig\\n  type t\\n  type address\\n  val listen :\\n    t -> port:int ->\\n    (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) -> unit\\n  val send :\\n    t -> src_port:int -> dst:address -> dst_port:int ->\\n    Cstruct.t -> bool Lwt.t\\nend\\n\\nmodule type CLOCK = sig\\n  val now_d_ps : unit -> int * int64\\nend\\n\\nmodule Make_transport (T : TRANSPORT) (Clock : CLOCK) : sig\\n  type t\\n  (** Register the listener. The caller must run the transport event loop.\\n      Raises [Invalid_argument] for an invalid port or configuration. *)\\n  val start : ?port:int -> config:config -> T.t -> t\\n  val stats : t -> stats\\nend\\n\\nmodule Make (Stack : Mirage_stack.V4) (Clock : Mirage_clock.PCLOCK) : sig\\n  type t\\n  (** Register on [Stack.udp stack]. Run [Stack.listen stack] afterwards. *)\\n  val start : ?port:int -> config:config -> Stack.t -> t\\n  val stats : t -> stats\\nend\\n\"\n    },\n    {\n      \"path\": \"lib/sntp_responder.ml\",\n      \"content\": \"open Lwt.Infix\\n\\ntype config = {\\n  stratum : int;\\n  precision : int;\\n  reference_id : string;\\n}\\n\\ntype stats = {\\n  requests_received : int64;\\n  responses_sent : int64;\\n  packets_ignored : int64;\\n}\\n\\nlet default_config = {\\n  stratum = 2;\\n  precision = -20;\\n  reference_id = \\\"LOCL\\\";\\n}\\n\\nmodule type TRANSPORT = sig\\n  type t\\n  type address\\n  val listen :\\n    t -> port:int ->\\n    (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) -> unit\\n  val send :\\n    t -> src_port:int -> dst:address -> dst_port:int ->\\n    Cstruct.t -> bool Lwt.t\\nend\\n\\nmodule type CLOCK = sig\\n  val now_d_ps : unit -> int * int64\\nend\\n\\nlet validate port config =\\n  if port < 1 || port > 65535 then invalid_arg \\\"SNTP: port\\\";\\n  if config.stratum < 1 || config.stratum > 15 then\\n    invalid_arg \\\"SNTP: stratum must be 1..15\\\";\\n  if config.precision < -128 || config.precision > 127 then\\n    invalid_arg \\\"SNTP: precision must fit an int8\\\";\\n  if String.length config.reference_id <> 4 then\\n    invalid_arg \\\"SNTP: reference_id must contain exactly four bytes\\\"\\n\\nexception Clock_out_of_range\\n\\n(* POSIX days since 1970; accept [2020-01-01, 2036-01-01).\\n   This interval stays wholly inside NTP era zero. *)\\nlet ntp_timestamp (days, ps) =\\n  if days < 18262 || days >= 24106 || ps < 0L || ps >= 86400000000000000L\\n  then raise Clock_out_of_range;\\n  let whole = Int64.div ps 1000000000000L in\\n  let remainder = Int64.rem ps 1000000000000L in\\n  let seconds =\\n    Int64.add 2208988800L\\n      (Int64.add (Int64.mul (Int64.of_int days) 86400L) whole)\\n  in\\n  (* Compute floor(remainder * 2^32 / 10^12) exactly, without overflow.\\n     Each intermediate product is smaller than 10^12 * 2^16. *)\\n  let first = Int64.mul remainder 65536L in\\n  let high = Int64.div first 1000000000000L in\\n  let low =\\n    Int64.div\\n      (Int64.mul (Int64.rem first 1000000000000L) 65536L)\\n      1000000000000L\\n  in\\n  let fraction = Int64.logor (Int64.shift_left high 16) low in\\n  Int64.to_int32 seconds, Int64.to_int32 fraction\\n\\nlet put_timestamp packet offset (seconds, fraction) =\\n  Cstruct.BE.set_uint32 packet offset seconds;\\n  Cstruct.BE.set_uint32 packet (offset + 4) fraction\\n\\nmodule Make_transport (T : TRANSPORT) (Clock : CLOCK) = struct\\n  type t = {\\n    mutable received : int64;\\n    mutable sent : int64;\\n    mutable ignored : int64;\\n  }\\n\\n  let stats t = {\\n    requests_received = t.received;\\n    responses_sent = t.sent;\\n    packets_ignored = t.ignored;\\n  }\\n\\n  let ignore_packet t =\\n    t.ignored <- Int64.succ t.ignored;\\n    Lwt.return_unit\\n\\n  let make_response config request =\\n    let receive = ntp_timestamp (Clock.now_d_ps ()) in\\n    let response = Cstruct.create 48 in\\n    Cstruct.memset response 0;\\n    (* LI=0, VN=4, mode=4. *)\\n    Cstruct.set_uint8 response 0 0x24;\\n    Cstruct.set_uint8 response 1 config.stratum;\\n    Cstruct.set_uint8 response 2 (Cstruct.get_uint8 request 2);\\n    Cstruct.set_uint8 response 3 (config.precision land 0xff);\\n    (* Root delay and root dispersion remain zero. *)\\n    Cstruct.blit_from_string config.reference_id 0 response 12 4;\\n    put_timestamp response 16 receive;\\n    Cstruct.blit request 40 response 24 8;\\n    put_timestamp response 32 receive;\\n    let transmit = ntp_timestamp (Clock.now_d_ps ()) in\\n    put_timestamp response 40 transmit;\\n    response\\n\\n  let start ?(port = 123) ~config transport =\\n    validate port config;\\n    let t = { received = 0L; sent = 0L; ignored = 0L } in\\n    let callback ~src ~src_port request =\\n      t.received <- Int64.succ t.received;\\n      if Cstruct.length request < 48 then ignore_packet t\\n      else\\n        let first = Cstruct.get_uint8 request 0 in\\n        let version = (first lsr 3) land 7 in\\n        let mode = first land 7 in\\n        if version <> 4 || mode <> 3 then ignore_packet t\\n        else\\n          let response =\\n            try Some (make_response config request)\\n            with Clock_out_of_range -> None\\n          in\\n          match response with\\n          | None -> ignore_packet t\\n          | Some response ->\\n              Lwt.catch\\n                (fun () ->\\n                  T.send transport ~src_port:port ~dst:src\\n                    ~dst_port:src_port response\\n                  >|= fun success ->\\n                  if success then t.sent <- Int64.succ t.sent)\\n                (function\\n                  | Lwt.Canceled -> Lwt.fail Lwt.Canceled\\n                  | _ -> Lwt.return_unit)\\n    in\\n    T.listen transport ~port callback;\\n    t\\nend\\n\\nmodule Make (Stack : Mirage_stack.V4) (Clock : Mirage_clock.PCLOCK) = struct\\n  module Transport = struct\\n    type t = Stack.t\\n    type address = Ipaddr.V4.t\\n\\n    let listen stack ~port callback =\\n      Stack.UDP.listen (Stack.udp stack) ~port\\n        (fun ~src ~dst:_ ~src_port packet ->\\n          callback ~src ~src_port packet)\\n\\n    let send stack ~src_port ~dst ~dst_port packet =\\n      Stack.UDP.write (Stack.udp stack) ~src_port ~dst ~dst_port packet\\n      >|= function Ok () -> true | Error _ -> false\\n  end\\n\\n  include Make_transport (Transport) (Clock)\\nend\\n\"\n    },\n    {\n      \"path\": \"unikernel/config.ml\",\n      \"content\": \"open Mirage\\n\\nlet stack = generic_stackv4v6 default_network\\n\\nlet main =\\n  foreign\\n    ~packages:[ package \\\"sntp-responder\\\" ]\\n    \\\"Unikernel.Main\\\"\\n    (stackv4v6 @-> pclock @-> job)\\n\\nlet () = register \\\"sntp\\\" [ main $ stack $ default_posix_clock ]\\n\"\n    },\n    {\n      \"path\": \"unikernel/unikernel.ml\",\n      \"content\": \"open Lwt.Infix\\n\\nmodule Main\\n    (Stack : Mirage_stack.V4V6)\\n    (Clock : Mirage_clock.PCLOCK) = struct\\n  (* MirageOS 4 configurations normally construct a dual-stack device.\\n     This adapter exposes only its IPv4 traffic to the SNTP engine. *)\\n  module IPv4_transport = struct\\n    type t = Stack.t\\n    type address = Ipaddr.V4.t\\n\\n    let listen stack ~port callback =\\n      Stack.UDP.listen (Stack.udp stack) ~port\\n        (fun ~src ~dst:_ ~src_port packet ->\\n          match src with\\n          | Ipaddr.V4 src -> callback ~src ~src_port packet\\n          | Ipaddr.V6 _ -> Lwt.return_unit)\\n\\n    let send stack ~src_port ~dst ~dst_port packet =\\n      Stack.UDP.write (Stack.udp stack) ~src_port\\n        ~dst:(Ipaddr.V4 dst) ~dst_port packet\\n      >|= function Ok () -> true | Error _ -> false\\n  end\\n\\n  module Server = Sntp_responder.Make_transport (IPv4_transport) (Clock)\\n\\n  let start stack _clock =\\n    let config : Sntp_responder.config = {\\n      stratum = 2;\\n      precision = -20;\\n      reference_id = \\\"LOCL\\\";\\n    } in\\n    let service = Server.start ~port:123 ~config stack in\\n    let snapshot = Server.stats service in\\n    Logs.info (fun m ->\\n      m \\\"SNTP IPv4 :123; ricevuti=%Ld inviati=%Ld ignorati=%Ld\\\"\\n        snapshot.requests_received snapshot.responses_sent\\n        snapshot.packets_ignored);\\n    Stack.listen stack\\nend\\n\"\n    },\n    {\n      \"path\": \"unix/dune\",\n      \"content\": \"(executable\\n (name server)\\n (libraries sntp-responder lwt.unix cstruct ipaddr))\\n\"\n    },\n    {\n      \"path\": \"unix/server.ml\",\n      \"content\": \"open Lwt.Infix\\n\\nmodule Clock = struct\\n  let now_d_ps () =\\n    let now = Unix.gettimeofday () in\\n    let day = floor (now /. 86400.) in\\n    let within_day = now -. day *. 86400. in\\n    int_of_float day, Int64.of_float (floor (within_day *. 1e12))\\nend\\n\\nmodule Transport = struct\\n  type address = Unix.sockaddr\\n  type t = {\\n    socket : Lwt_unix.file_descr;\\n    mutable callback :\\n      (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) option;\\n  }\\n\\n  let listen t ~port:_ callback = t.callback <- Some callback\\n\\n  let send t ~src_port:_ ~dst ~dst_port:_ packet =\\n    let bytes = Cstruct.to_bytes packet in\\n    Lwt_unix.sendto t.socket bytes 0 (Bytes.length bytes) [] dst\\n    >|= fun n -> n = Bytes.length bytes\\n\\n  let rec run t =\\n    let buffer = Bytes.create 65535 in\\n    Lwt_unix.recvfrom t.socket buffer 0 (Bytes.length buffer) []\\n    >>= fun (length, src) ->\\n    let src_port =\\n      match src with Unix.ADDR_INET (_, port) -> port | _ -> 0\\n    in\\n    let packet = Cstruct.of_bytes (Bytes.sub buffer 0 length) in\\n    (match t.callback with\\n     | None -> Lwt.return_unit\\n     | Some callback -> callback ~src ~src_port packet)\\n    >>= fun () -> run t\\nend\\n\\nmodule Server = Sntp_responder.Make_transport (Transport) (Clock)\\n\\nlet main port =\\n  if port < 1 || port > 65535 then invalid_arg \\\"port must be 1..65535\\\";\\n  let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_DGRAM 0 in\\n  Lwt.finalize\\n    (fun () ->\\n      Lwt_unix.bind socket (Unix.ADDR_INET (Unix.inet_addr_any, port))\\n      >>= fun () ->\\n      let transport : Transport.t = { socket; callback = None } in\\n      let service =\\n        Server.start ~port ~config:Sntp_responder.default_config transport\\n      in\\n      let rec report () =\\n        Lwt_unix.sleep 10. >>= fun () ->\\n        let s = Server.stats service in\\n        Lwt_io.printf \\\"ricevuti=%Ld inviati=%Ld ignorati=%Ld\\\\n%!\\\"\\n          s.requests_received s.responses_sent s.packets_ignored\\n        >>= report\\n      in\\n      Lwt_io.printf \\\"SNTP IPv4 sulla porta %d\\\\n%!\\\" port >>= fun () ->\\n      Lwt.join [ Transport.run transport; report () ])\\n    (fun () -> Lwt_unix.close socket)\\n\\nlet () =\\n  let port = if Array.length Sys.argv > 1 then int_of_string Sys.argv.(1) else 123 in\\n  Lwt_main.run (main port)\\n\"\n    },\n    {\n      \"path\": \"client/dune\",\n      \"content\": \"(executable\\n (name client)\\n (libraries lwt.unix cstruct))\\n\"\n    },\n    {\n      \"path\": \"client/client.ml\",\n      \"content\": \"open Lwt.Infix\\n\\nlet unsigned32 value =\\n  Int64.logand (Int64.of_int32 value) 0xffffffffL\\n\\nlet set_transmit packet =\\n  let now = Unix.gettimeofday () in\\n  let whole = floor now in\\n  let seconds = Int64.add (Int64.of_float whole) 2208988800L in\\n  let fraction = Int64.of_float ((now -. whole) *. 4294967296.) in\\n  Cstruct.BE.set_uint32 packet 40 (Int64.to_int32 seconds);\\n  Cstruct.BE.set_uint32 packet 44 (Int64.to_int32 fraction)\\n\\nlet print_timestamp name packet offset =\\n  let seconds = unsigned32 (Cstruct.BE.get_uint32 packet offset) in\\n  let fraction = unsigned32 (Cstruct.BE.get_uint32 packet (offset + 4)) in\\n  let posix =\\n    Int64.to_float (Int64.sub seconds 2208988800L)\\n    +. Int64.to_float fraction /. 4294967296.\\n  in\\n  Printf.printf \\\"%s: NTP=%Ld + %Ld/2^32; POSIX=%.9f\\\\n\\\"\\n    name seconds fraction posix\\n\\nlet main host port =\\n  let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_DGRAM 0 in\\n  Lwt.finalize\\n    (fun () ->\\n      let remote = Unix.ADDR_INET (Unix.inet_addr_of_string host, port) in\\n      Lwt_unix.connect socket remote >>= fun () ->\\n      let request = Cstruct.create 48 in\\n      Cstruct.memset request 0;\\n      Cstruct.set_uint8 request 0 0x23;\\n      Cstruct.set_uint8 request 2 6;\\n      set_transmit request;\\n      let bytes = Cstruct.to_bytes request in\\n      Lwt_unix.send socket bytes 0 48 [] >>= fun count ->\\n      if count <> 48 then Lwt.fail_with \\\"invio UDP incompleto\\\"\\n      else\\n        let receive () =\\n          let buffer = Bytes.create 65535 in\\n          Lwt_unix.recv socket buffer 0 (Bytes.length buffer) []\\n          >>= fun length ->\\n          if length <> 48 then Lwt.fail_with \\\"lunghezza risposta non valida\\\"\\n          else\\n            let reply = Cstruct.of_bytes (Bytes.sub buffer 0 length) in\\n            if Cstruct.get_uint8 reply 0 <> 0x24 then\\n              Lwt.fail_with \\\"versione/modalità risposta non valida\\\"\\n            else if Cstruct.to_string (Cstruct.sub reply 24 8)\\n                    <> Cstruct.to_string (Cstruct.sub request 40 8) then\\n              Lwt.fail_with \\\"originate non corrisponde alla richiesta\\\"\\n            else begin\\n              Printf.printf \\\"stratum=%d\\\\n\\\" (Cstruct.get_uint8 reply 1);\\n              print_timestamp \\\"reference\\\" reply 16;\\n              print_timestamp \\\"originate\\\" reply 24;\\n              print_timestamp \\\"receive\\\" reply 32;\\n              print_timestamp \\\"transmit\\\" reply 40;\\n              Lwt.return_unit\\n            end\\n        in\\n        Lwt.pick [\\n          receive ();\\n          (Lwt_unix.sleep 3. >>= fun () -> Lwt.fail_with \\\"timeout SNTP\\\")\\n        ])\\n    (fun () -> Lwt_unix.close socket)\\n\\nlet () =\\n  let host = if Array.length Sys.argv > 1 then Sys.argv.(1) else \\\"127.0.0.1\\\" in\\n  let port = if Array.length Sys.argv > 2 then int_of_string Sys.argv.(2) else 123 in\\n  Lwt_main.run (main host port)\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Risponditore SNTP IPv4\\n\\n## Compilazione ed esempio Unix\\n\\nDa un ambiente con opam inizializzato:\\n\\n```sh\\nopam switch create . 5.2.1\\n eval $(opam env)\\nopam install . --deps-only -y\\ndune build unix/server.exe client/client.exe\\n```\\n\\nIn due terminali, con l'ambiente opam attivo:\\n\\n```sh\\ndune exec unix/server.exe -- 8123\\n```\\n\\n```sh\\ndune exec client/client.exe -- 127.0.0.1 8123\\n```\\n\\nLa porta predefinita è 123; su Unix può richiedere privilegi aggiuntivi. Il server Unix riutilizza lo stesso motore del componente Mirage e stampa le statistiche ogni dieci secondi. Il suo adattatore di orologio usa `Unix.gettimeofday`; nell'unikernel viene usato `Mirage_clock.PCLOCK`.\\n\\n## Unikernel MirageOS 4\\n\\nMirageOS 4 non offre il vecchio target `unix`: l'eseguibile sopra costituisce il target di esecuzione Unix di questo progetto. Per costruire invece un vero unikernel, per esempio HVT:\\n\\n```sh\\nopam pin add -y sntp-responder .\\nopam install 'mirage>=4.0.0&<5.0.0'\\ncd unikernel\\nmirage configure -t hvt\\nmake depend\\nmake\\n```\\n\\nMirage genera i propri file dune nella directory `unikernel`. L'avvio dell'immagine HVT richiede il consueto dispositivo di rete Solo5 e la configurazione IP dell'ambiente; non è necessario per l'esempio Unix.\\n\\n`unikernel/config.ml` usa lo stack dual-stack standard di MirageOS 4. L'adattatore in `unikernel.ml` inoltra al servizio esclusivamente datagrammi IPv4. La libreria espone inoltre direttamente il functor richiesto per uno stack `Mirage_stack.V4`:\\n\\n```ocaml\\nmodule Ntp = Sntp_responder.Make (Stack) (Clock)\\n\\nlet start stack =\\n  let config : Sntp_responder.config = {\\n    stratum = 2;\\n    precision = -20;\\n    reference_id = \\\"LOCL\\\";\\n  } in\\n  let service = Ntp.start ~port:123 ~config stack in\\n  let snapshot = Ntp.stats service in\\n  ignore snapshot;\\n  Stack.listen stack\\n```\\n\\n`start` registra il listener; il chiamante deve eseguire il ciclo di rete dello stack. Conservando `service`, il codice dell'unikernel può richiamare `stats` in qualsiasi momento. Non registrare un secondo listener sulla stessa porta.\\n\\n## Semantica\\n\\n- `requests_received`: tutti i datagrammi IPv4 consegnati al listener, compresi quelli non validi.\\n- `responses_sent`: scritture UDP terminate con successo; non implica ricezione da parte del client.\\n- `packets_ignored`: datagrammi con lunghezza, versione o modalità non accettate, oppure non servibili perché l'orologio è fuori dall'intervallo ammesso.\\n\\nGli errori d'invio non incrementano né `responses_sent` né `packets_ignored`. I contatori sono `int64`; gli snapshot sono record immutabili. Il componente è pensato per il normale event loop Lwt su un singolo dominio, non per accessi concorrenti da domini OCaml diversi.\\n\\nSono ammesse date dal 2020-01-01 incluso al 2036-01-01 escluso. La conversione usa l'era NTP zero e aritmetica intera senza overflow nei prodotti della frazione. Receive e transmit derivano da due letture distinte, che possono comunque produrre valori uguali per la risoluzione dell'orologio. I byte oltre i primi 48 della richiesta vengono ignorati.\\n\\nIl server presuppone che l'orologio sia sincronizzato: lo stratum e il reference identifier sono configurati, non misurati. Questo esempio non implementa autenticazione né limitazione del traffico; esporlo soltanto sulla rete prevista per il servizio.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0005",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "4",
+      "matched_code": "  Int64.logand (Int64.of_int32 value) 0xffffffffL",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "4",
+      "matched_code": "  Int64.logand (Int64.of_int32 value) 0xffffffffL",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "4",
+      "matched_code": "  Int64.logand (Int64.of_int32 value) 0xffffffffL",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "9",
+      "matched_code": "  let seconds = Int64.add (Int64.of_float whole) 2208988800L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "9",
+      "matched_code": "  let seconds = Int64.add (Int64.of_float whole) 2208988800L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "9",
+      "matched_code": "  let seconds = Int64.add (Int64.of_float whole) 2208988800L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "10",
+      "matched_code": "  let fraction = Int64.of_float ((now -. whole) *. 4294967296.) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "10",
+      "matched_code": "  let fraction = Int64.of_float ((now -. whole) *. 4294967296.) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "11",
+      "matched_code": "  Cstruct.BE.set_uint32 packet 40 (Int64.to_int32 seconds);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "11",
+      "matched_code": "  Cstruct.BE.set_uint32 packet 40 (Int64.to_int32 seconds);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "11",
+      "matched_code": "  Cstruct.BE.set_uint32 packet 40 (Int64.to_int32 seconds);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "11",
+      "matched_code": "  Cstruct.BE.set_uint32 packet 40 (Int64.to_int32 seconds);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "12",
+      "matched_code": "  Cstruct.BE.set_uint32 packet 44 (Int64.to_int32 fraction)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "12",
+      "matched_code": "  Cstruct.BE.set_uint32 packet 44 (Int64.to_int32 fraction)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "12",
+      "matched_code": "  Cstruct.BE.set_uint32 packet 44 (Int64.to_int32 fraction)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "12",
+      "matched_code": "  Cstruct.BE.set_uint32 packet 44 (Int64.to_int32 fraction)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "15",
+      "matched_code": "  let seconds = unsigned32 (Cstruct.BE.get_uint32 packet offset) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "15",
+      "matched_code": "  let seconds = unsigned32 (Cstruct.BE.get_uint32 packet offset) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "16",
+      "matched_code": "  let fraction = unsigned32 (Cstruct.BE.get_uint32 packet (offset + 4)) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "16",
+      "matched_code": "  let fraction = unsigned32 (Cstruct.BE.get_uint32 packet (offset + 4)) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "18",
+      "matched_code": "    Int64.to_float (Int64.sub seconds 2208988800L)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "18",
+      "matched_code": "    Int64.to_float (Int64.sub seconds 2208988800L)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "18",
+      "matched_code": "    Int64.to_float (Int64.sub seconds 2208988800L)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "19",
+      "matched_code": "    +. Int64.to_float fraction /. 4294967296.",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "19",
+      "matched_code": "    +. Int64.to_float fraction /. 4294967296.",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "client/client.ml",
+      "line": "21",
+      "matched_code": "  Printf.printf \"%s: NTP=%Ld + %Ld/2^32; POSIX=%.9f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "client/client.ml",
+      "line": "21",
+      "matched_code": "  Printf.printf \"%s: NTP=%Ld + %Ld/2^32; POSIX=%.9f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "client/client.ml",
+      "line": "21",
+      "matched_code": "  Printf.printf \"%s: NTP=%Ld + %Ld/2^32; POSIX=%.9f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "client/client.ml",
+      "line": "21",
+      "matched_code": "  Printf.printf \"%s: NTP=%Ld + %Ld/2^32; POSIX=%.9f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "client/client.ml",
+      "line": "21",
+      "matched_code": "  Printf.printf \"%s: NTP=%Ld + %Ld/2^32; POSIX=%.9f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "client/client.ml",
+      "line": "21",
+      "matched_code": "  Printf.printf \"%s: NTP=%Ld + %Ld/2^32; POSIX=%.9f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "client/client.ml",
+      "line": "21",
+      "matched_code": "  Printf.printf \"%s: NTP=%Ld + %Ld/2^32; POSIX=%.9f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "client/client.ml",
+      "line": "21",
+      "matched_code": "  Printf.printf \"%s: NTP=%Ld + %Ld/2^32; POSIX=%.9f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "client/client.ml",
+      "line": "21",
+      "matched_code": "  Printf.printf \"%s: NTP=%Ld + %Ld/2^32; POSIX=%.9f\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "26",
+      "matched_code": "  Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "26",
+      "matched_code": "  Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "outbound",
+      "file": "client/client.ml",
+      "line": "29",
+      "matched_code": "      Lwt_unix.connect socket remote >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.outbound",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "outbound",
+      "file": "client/client.ml",
+      "line": "29",
+      "matched_code": "      Lwt_unix.connect socket remote >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.outbound",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "30",
+      "matched_code": "      let request = Cstruct.create 48 in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "30",
+      "matched_code": "      let request = Cstruct.create 48 in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "31",
+      "matched_code": "      Cstruct.memset request 0;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "31",
+      "matched_code": "      Cstruct.memset request 0;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "32",
+      "matched_code": "      Cstruct.set_uint8 request 0 0x23;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "32",
+      "matched_code": "      Cstruct.set_uint8 request 0 0x23;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "33",
+      "matched_code": "      Cstruct.set_uint8 request 2 6;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "33",
+      "matched_code": "      Cstruct.set_uint8 request 2 6;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "35",
+      "matched_code": "      let bytes = Cstruct.to_bytes request in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "35",
+      "matched_code": "      let bytes = Cstruct.to_bytes request in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "37",
+      "matched_code": "      if count <> 48 then Lwt.fail_with \"invio UDP incompleto\"",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "37",
+      "matched_code": "      if count <> 48 then Lwt.fail_with \"invio UDP incompleto\"",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "40",
+      "matched_code": "          let buffer = Bytes.create 65535 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "40",
+      "matched_code": "          let buffer = Bytes.create 65535 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "40",
+      "matched_code": "          let buffer = Bytes.create 65535 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "40",
+      "matched_code": "          let buffer = Bytes.create 65535 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "41",
+      "matched_code": "          Lwt_unix.recv socket buffer 0 (Bytes.length buffer) []",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "41",
+      "matched_code": "          Lwt_unix.recv socket buffer 0 (Bytes.length buffer) []",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "41",
+      "matched_code": "          Lwt_unix.recv socket buffer 0 (Bytes.length buffer) []",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "41",
+      "matched_code": "          Lwt_unix.recv socket buffer 0 (Bytes.length buffer) []",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "43",
+      "matched_code": "          if length <> 48 then Lwt.fail_with \"lunghezza risposta non valida\"",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "43",
+      "matched_code": "          if length <> 48 then Lwt.fail_with \"lunghezza risposta non valida\"",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "45",
+      "matched_code": "            let reply = Cstruct.of_bytes (Bytes.sub buffer 0 length) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "45",
+      "matched_code": "            let reply = Cstruct.of_bytes (Bytes.sub buffer 0 length) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "45",
+      "matched_code": "            let reply = Cstruct.of_bytes (Bytes.sub buffer 0 length) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "45",
+      "matched_code": "            let reply = Cstruct.of_bytes (Bytes.sub buffer 0 length) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "45",
+      "matched_code": "            let reply = Cstruct.of_bytes (Bytes.sub buffer 0 length) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "45",
+      "matched_code": "            let reply = Cstruct.of_bytes (Bytes.sub buffer 0 length) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "46",
+      "matched_code": "            if Cstruct.get_uint8 reply 0 <> 0x24 then",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "46",
+      "matched_code": "            if Cstruct.get_uint8 reply 0 <> 0x24 then",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "47",
+      "matched_code": "              Lwt.fail_with \"versione/modalità risposta non valida\"",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "47",
+      "matched_code": "              Lwt.fail_with \"versione/modalità risposta non valida\"",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "48",
+      "matched_code": "            else if Cstruct.to_string (Cstruct.sub reply 24 8)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "48",
+      "matched_code": "            else if Cstruct.to_string (Cstruct.sub reply 24 8)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "48",
+      "matched_code": "            else if Cstruct.to_string (Cstruct.sub reply 24 8)",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "49",
+      "matched_code": "                    <> Cstruct.to_string (Cstruct.sub request 40 8) then",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "49",
+      "matched_code": "                    <> Cstruct.to_string (Cstruct.sub request 40 8) then",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "49",
+      "matched_code": "                    <> Cstruct.to_string (Cstruct.sub request 40 8) then",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "50",
+      "matched_code": "              Lwt.fail_with \"originate non corrisponde alla richiesta\"",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "50",
+      "matched_code": "              Lwt.fail_with \"originate non corrisponde alla richiesta\"",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "client/client.ml",
+      "line": "52",
+      "matched_code": "              Printf.printf \"stratum=%d\\n\" (Cstruct.get_uint8 reply 1);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "client/client.ml",
+      "line": "52",
+      "matched_code": "              Printf.printf \"stratum=%d\\n\" (Cstruct.get_uint8 reply 1);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "client/client.ml",
+      "line": "52",
+      "matched_code": "              Printf.printf \"stratum=%d\\n\" (Cstruct.get_uint8 reply 1);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "client/client.ml",
+      "line": "52",
+      "matched_code": "              Printf.printf \"stratum=%d\\n\" (Cstruct.get_uint8 reply 1);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "client/client.ml",
+      "line": "52",
+      "matched_code": "              Printf.printf \"stratum=%d\\n\" (Cstruct.get_uint8 reply 1);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "client/client.ml",
+      "line": "52",
+      "matched_code": "              Printf.printf \"stratum=%d\\n\" (Cstruct.get_uint8 reply 1);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "client/client.ml",
+      "line": "52",
+      "matched_code": "              Printf.printf \"stratum=%d\\n\" (Cstruct.get_uint8 reply 1);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "client/client.ml",
+      "line": "52",
+      "matched_code": "              Printf.printf \"stratum=%d\\n\" (Cstruct.get_uint8 reply 1);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "client/client.ml",
+      "line": "52",
+      "matched_code": "              Printf.printf \"stratum=%d\\n\" (Cstruct.get_uint8 reply 1);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "52",
+      "matched_code": "              Printf.printf \"stratum=%d\\n\" (Cstruct.get_uint8 reply 1);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "client/client.ml",
+      "line": "52",
+      "matched_code": "              Printf.printf \"stratum=%d\\n\" (Cstruct.get_uint8 reply 1);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "57",
+      "matched_code": "              Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "57",
+      "matched_code": "              Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "60",
+      "matched_code": "        Lwt.pick [",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "60",
+      "matched_code": "        Lwt.pick [",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "62",
+      "matched_code": "          (Lwt_unix.sleep 3. >>= fun () -> Lwt.fail_with \"timeout SNTP\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "client/client.ml",
+      "line": "62",
+      "matched_code": "          (Lwt_unix.sleep 3. >>= fun () -> Lwt.fail_with \"timeout SNTP\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "62",
+      "matched_code": "          (Lwt_unix.sleep 3. >>= fun () -> Lwt.fail_with \"timeout SNTP\")",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "62",
+      "matched_code": "          (Lwt_unix.sleep 3. >>= fun () -> Lwt.fail_with \"timeout SNTP\")",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "64",
+      "matched_code": "    (fun () -> Lwt_unix.close socket)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "64",
+      "matched_code": "    (fun () -> Lwt_unix.close socket)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "67",
+      "matched_code": "  let host = if Array.length Sys.argv > 1 then Sys.argv.(1) else \"127.0.0.1\" in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "67",
+      "matched_code": "  let host = if Array.length Sys.argv > 1 then Sys.argv.(1) else \"127.0.0.1\" in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "67",
+      "matched_code": "  let host = if Array.length Sys.argv > 1 then Sys.argv.(1) else \"127.0.0.1\" in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "67",
+      "matched_code": "  let host = if Array.length Sys.argv > 1 then Sys.argv.(1) else \"127.0.0.1\" in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "68",
+      "matched_code": "  let port = if Array.length Sys.argv > 2 then int_of_string Sys.argv.(2) else 123 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "68",
+      "matched_code": "  let port = if Array.length Sys.argv > 2 then int_of_string Sys.argv.(2) else 123 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "client/client.ml",
+      "line": "68",
+      "matched_code": "  let port = if Array.length Sys.argv > 2 then int_of_string Sys.argv.(2) else 123 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "68",
+      "matched_code": "  let port = if Array.length Sys.argv > 2 then int_of_string Sys.argv.(2) else 123 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "client/client.ml",
+      "line": "68",
+      "matched_code": "  let port = if Array.length Sys.argv > 2 then int_of_string Sys.argv.(2) else 123 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "26",
+      "matched_code": "    (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) -> unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "26",
+      "matched_code": "    (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) -> unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "26",
+      "matched_code": "    (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) -> unit",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "26",
+      "matched_code": "    (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) -> unit",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "29",
+      "matched_code": "    Cstruct.t -> bool Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "29",
+      "matched_code": "    Cstruct.t -> bool Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "29",
+      "matched_code": "    Cstruct.t -> bool Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "29",
+      "matched_code": "    Cstruct.t -> bool Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "37",
+      "matched_code": "  if port < 1 || port > 65535 then invalid_arg \"SNTP: port\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "37",
+      "matched_code": "  if port < 1 || port > 65535 then invalid_arg \"SNTP: port\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "39",
+      "matched_code": "    invalid_arg \"SNTP: stratum must be 1..15\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "39",
+      "matched_code": "    invalid_arg \"SNTP: stratum must be 1..15\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "41",
+      "matched_code": "    invalid_arg \"SNTP: precision must fit an int8\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "41",
+      "matched_code": "    invalid_arg \"SNTP: precision must fit an int8\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "43",
+      "matched_code": "    invalid_arg \"SNTP: reference_id must contain exactly four bytes\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "43",
+      "matched_code": "    invalid_arg \"SNTP: reference_id must contain exactly four bytes\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "51",
+      "matched_code": "  then raise Clock_out_of_range;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "51",
+      "matched_code": "  then raise Clock_out_of_range;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "52",
+      "matched_code": "  let whole = Int64.div ps 1000000000000L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "52",
+      "matched_code": "  let whole = Int64.div ps 1000000000000L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "53",
+      "matched_code": "  let remainder = Int64.rem ps 1000000000000L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "53",
+      "matched_code": "  let remainder = Int64.rem ps 1000000000000L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "55",
+      "matched_code": "    Int64.add 2208988800L",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "55",
+      "matched_code": "    Int64.add 2208988800L",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "56",
+      "matched_code": "      (Int64.add (Int64.mul (Int64.of_int days) 86400L) whole)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "56",
+      "matched_code": "      (Int64.add (Int64.mul (Int64.of_int days) 86400L) whole)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "56",
+      "matched_code": "      (Int64.add (Int64.mul (Int64.of_int days) 86400L) whole)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "56",
+      "matched_code": "      (Int64.add (Int64.mul (Int64.of_int days) 86400L) whole)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "60",
+      "matched_code": "  let first = Int64.mul remainder 65536L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "60",
+      "matched_code": "  let first = Int64.mul remainder 65536L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "61",
+      "matched_code": "  let high = Int64.div first 1000000000000L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "61",
+      "matched_code": "  let high = Int64.div first 1000000000000L in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "63",
+      "matched_code": "    Int64.div",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "63",
+      "matched_code": "    Int64.div",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "64",
+      "matched_code": "      (Int64.mul (Int64.rem first 1000000000000L) 65536L)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "64",
+      "matched_code": "      (Int64.mul (Int64.rem first 1000000000000L) 65536L)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "64",
+      "matched_code": "      (Int64.mul (Int64.rem first 1000000000000L) 65536L)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "67",
+      "matched_code": "  let fraction = Int64.logor (Int64.shift_left high 16) low in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "67",
+      "matched_code": "  let fraction = Int64.logor (Int64.shift_left high 16) low in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "67",
+      "matched_code": "  let fraction = Int64.logor (Int64.shift_left high 16) low in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "68",
+      "matched_code": "  Int64.to_int32 seconds, Int64.to_int32 fraction",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "68",
+      "matched_code": "  Int64.to_int32 seconds, Int64.to_int32 fraction",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "68",
+      "matched_code": "  Int64.to_int32 seconds, Int64.to_int32 fraction",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "71",
+      "matched_code": "  Cstruct.BE.set_uint32 packet offset seconds;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "71",
+      "matched_code": "  Cstruct.BE.set_uint32 packet offset seconds;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "72",
+      "matched_code": "  Cstruct.BE.set_uint32 packet (offset + 4) fraction",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "72",
+      "matched_code": "  Cstruct.BE.set_uint32 packet (offset + 4) fraction",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "88",
+      "matched_code": "    t.ignored <- Int64.succ t.ignored;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "88",
+      "matched_code": "    t.ignored <- Int64.succ t.ignored;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "89",
+      "matched_code": "    Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "89",
+      "matched_code": "    Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "93",
+      "matched_code": "    let response = Cstruct.create 48 in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "93",
+      "matched_code": "    let response = Cstruct.create 48 in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "94",
+      "matched_code": "    Cstruct.memset response 0;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "94",
+      "matched_code": "    Cstruct.memset response 0;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "96",
+      "matched_code": "    Cstruct.set_uint8 response 0 0x24;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "96",
+      "matched_code": "    Cstruct.set_uint8 response 0 0x24;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "97",
+      "matched_code": "    Cstruct.set_uint8 response 1 config.stratum;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "97",
+      "matched_code": "    Cstruct.set_uint8 response 1 config.stratum;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "98",
+      "matched_code": "    Cstruct.set_uint8 response 2 (Cstruct.get_uint8 request 2);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "98",
+      "matched_code": "    Cstruct.set_uint8 response 2 (Cstruct.get_uint8 request 2);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "98",
+      "matched_code": "    Cstruct.set_uint8 response 2 (Cstruct.get_uint8 request 2);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "99",
+      "matched_code": "    Cstruct.set_uint8 response 3 (config.precision land 0xff);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "99",
+      "matched_code": "    Cstruct.set_uint8 response 3 (config.precision land 0xff);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "101",
+      "matched_code": "    Cstruct.blit_from_string config.reference_id 0 response 12 4;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "101",
+      "matched_code": "    Cstruct.blit_from_string config.reference_id 0 response 12 4;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "103",
+      "matched_code": "    Cstruct.blit request 40 response 24 8;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "103",
+      "matched_code": "    Cstruct.blit request 40 response 24 8;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "113",
+      "matched_code": "      t.received <- Int64.succ t.received;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "113",
+      "matched_code": "      t.received <- Int64.succ t.received;",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "114",
+      "matched_code": "      if Cstruct.length request < 48 then ignore_packet t",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "114",
+      "matched_code": "      if Cstruct.length request < 48 then ignore_packet t",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "116",
+      "matched_code": "        let first = Cstruct.get_uint8 request 0 in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.ml",
+      "line": "116",
+      "matched_code": "        let first = Cstruct.get_uint8 request 0 in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "122",
+      "matched_code": "            try Some (make_response config request)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "122",
+      "matched_code": "            try Some (make_response config request)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "123",
+      "matched_code": "            with Clock_out_of_range -> None",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "123",
+      "matched_code": "            with Clock_out_of_range -> None",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "125",
+      "matched_code": "          match response with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/sntp_responder.ml",
+      "line": "125",
+      "matched_code": "          match response with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "128",
+      "matched_code": "              Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "128",
+      "matched_code": "              Lwt.catch",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "133",
+      "matched_code": "                  if success then t.sent <- Int64.succ t.sent)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/sntp_responder.ml",
+      "line": "133",
+      "matched_code": "                  if success then t.sent <- Int64.succ t.sent)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "135",
+      "matched_code": "                  | Lwt.Canceled -> Lwt.fail Lwt.Canceled",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "135",
+      "matched_code": "                  | Lwt.Canceled -> Lwt.fail Lwt.Canceled",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "135",
+      "matched_code": "                  | Lwt.Canceled -> Lwt.fail Lwt.Canceled",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "135",
+      "matched_code": "                  | Lwt.Canceled -> Lwt.fail Lwt.Canceled",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "136",
+      "matched_code": "                  | _ -> Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.ml",
+      "line": "136",
+      "matched_code": "                  | _ -> Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.mli",
+      "line": "23",
+      "matched_code": "    (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) -> unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.mli",
+      "line": "23",
+      "matched_code": "    (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) -> unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.mli",
+      "line": "23",
+      "matched_code": "    (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) -> unit",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.mli",
+      "line": "23",
+      "matched_code": "    (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) -> unit",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.mli",
+      "line": "26",
+      "matched_code": "    Cstruct.t -> bool Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/sntp_responder.mli",
+      "line": "26",
+      "matched_code": "    Cstruct.t -> bool Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.mli",
+      "line": "26",
+      "matched_code": "    Cstruct.t -> bool Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/sntp_responder.mli",
+      "line": "26",
+      "matched_code": "    Cstruct.t -> bool Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel/unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel/unikernel.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel/unikernel.ml",
+      "line": "15",
+      "matched_code": "          match src with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unikernel/unikernel.ml",
+      "line": "15",
+      "matched_code": "          match src with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel/unikernel.ml",
+      "line": "17",
+      "matched_code": "          | Ipaddr.V6 _ -> Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unikernel/unikernel.ml",
+      "line": "17",
+      "matched_code": "          | Ipaddr.V6 _ -> Lwt.return_unit)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel/unikernel.ml",
+      "line": "35",
+      "matched_code": "    Logs.info (fun m ->",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unikernel/unikernel.ml",
+      "line": "35",
+      "matched_code": "    Logs.info (fun m ->",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel/unikernel.ml",
+      "line": "35",
+      "matched_code": "    Logs.info (fun m ->",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unikernel/unikernel.ml",
+      "line": "35",
+      "matched_code": "    Logs.info (fun m ->",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unix/server.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unix/server.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "8",
+      "matched_code": "    int_of_float day, Int64.of_float (floor (within_day *. 1e12))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "8",
+      "matched_code": "    int_of_float day, Int64.of_float (floor (within_day *. 1e12))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "8",
+      "matched_code": "    int_of_float day, Int64.of_float (floor (within_day *. 1e12))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unix/server.ml",
+      "line": "16",
+      "matched_code": "      (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) option;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unix/server.ml",
+      "line": "16",
+      "matched_code": "      (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) option;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unix/server.ml",
+      "line": "16",
+      "matched_code": "      (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) option;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unix/server.ml",
+      "line": "16",
+      "matched_code": "      (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) option;",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unix/server.ml",
+      "line": "22",
+      "matched_code": "    let bytes = Cstruct.to_bytes packet in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unix/server.ml",
+      "line": "22",
+      "matched_code": "    let bytes = Cstruct.to_bytes packet in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "23",
+      "matched_code": "    Lwt_unix.sendto t.socket bytes 0 (Bytes.length bytes) [] dst",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "23",
+      "matched_code": "    Lwt_unix.sendto t.socket bytes 0 (Bytes.length bytes) [] dst",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "23",
+      "matched_code": "    Lwt_unix.sendto t.socket bytes 0 (Bytes.length bytes) [] dst",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "23",
+      "matched_code": "    Lwt_unix.sendto t.socket bytes 0 (Bytes.length bytes) [] dst",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "24",
+      "matched_code": "    >|= fun n -> n = Bytes.length bytes",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "24",
+      "matched_code": "    >|= fun n -> n = Bytes.length bytes",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "24",
+      "matched_code": "    >|= fun n -> n = Bytes.length bytes",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "24",
+      "matched_code": "    >|= fun n -> n = Bytes.length bytes",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "27",
+      "matched_code": "    let buffer = Bytes.create 65535 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "27",
+      "matched_code": "    let buffer = Bytes.create 65535 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "27",
+      "matched_code": "    let buffer = Bytes.create 65535 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "27",
+      "matched_code": "    let buffer = Bytes.create 65535 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "28",
+      "matched_code": "    Lwt_unix.recvfrom t.socket buffer 0 (Bytes.length buffer) []",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "28",
+      "matched_code": "    Lwt_unix.recvfrom t.socket buffer 0 (Bytes.length buffer) []",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "28",
+      "matched_code": "    Lwt_unix.recvfrom t.socket buffer 0 (Bytes.length buffer) []",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "28",
+      "matched_code": "    Lwt_unix.recvfrom t.socket buffer 0 (Bytes.length buffer) []",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unix/server.ml",
+      "line": "31",
+      "matched_code": "      match src with Unix.ADDR_INET (_, port) -> port | _ -> 0",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unix/server.ml",
+      "line": "31",
+      "matched_code": "      match src with Unix.ADDR_INET (_, port) -> port | _ -> 0",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "33",
+      "matched_code": "    let packet = Cstruct.of_bytes (Bytes.sub buffer 0 length) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "33",
+      "matched_code": "    let packet = Cstruct.of_bytes (Bytes.sub buffer 0 length) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unix/server.ml",
+      "line": "33",
+      "matched_code": "    let packet = Cstruct.of_bytes (Bytes.sub buffer 0 length) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "unix/server.ml",
+      "line": "33",
+      "matched_code": "    let packet = Cstruct.of_bytes (Bytes.sub buffer 0 length) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "33",
+      "matched_code": "    let packet = Cstruct.of_bytes (Bytes.sub buffer 0 length) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "33",
+      "matched_code": "    let packet = Cstruct.of_bytes (Bytes.sub buffer 0 length) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unix/server.ml",
+      "line": "34",
+      "matched_code": "    (match t.callback with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unix/server.ml",
+      "line": "34",
+      "matched_code": "    (match t.callback with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unix/server.ml",
+      "line": "35",
+      "matched_code": "     | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unix/server.ml",
+      "line": "35",
+      "matched_code": "     | None -> Lwt.return_unit",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unix/server.ml",
+      "line": "43",
+      "matched_code": "  if port < 1 || port > 65535 then invalid_arg \"port must be 1..65535\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "unix/server.ml",
+      "line": "43",
+      "matched_code": "  if port < 1 || port > 65535 then invalid_arg \"port must be 1..65535\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unix/server.ml",
+      "line": "45",
+      "matched_code": "  Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unix/server.ml",
+      "line": "45",
+      "matched_code": "  Lwt.finalize",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "54",
+      "matched_code": "        Lwt_unix.sleep 10. >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "54",
+      "matched_code": "        Lwt_unix.sleep 10. >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unix/server.ml",
+      "line": "56",
+      "matched_code": "        Lwt_io.printf \"ricevuti=%Ld inviati=%Ld ignorati=%Ld\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unix/server.ml",
+      "line": "56",
+      "matched_code": "        Lwt_io.printf \"ricevuti=%Ld inviati=%Ld ignorati=%Ld\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unix/server.ml",
+      "line": "56",
+      "matched_code": "        Lwt_io.printf \"ricevuti=%Ld inviati=%Ld ignorati=%Ld\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unix/server.ml",
+      "line": "56",
+      "matched_code": "        Lwt_io.printf \"ricevuti=%Ld inviati=%Ld ignorati=%Ld\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unix/server.ml",
+      "line": "56",
+      "matched_code": "        Lwt_io.printf \"ricevuti=%Ld inviati=%Ld ignorati=%Ld\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unix/server.ml",
+      "line": "56",
+      "matched_code": "        Lwt_io.printf \"ricevuti=%Ld inviati=%Ld ignorati=%Ld\\n%!\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unix/server.ml",
+      "line": "60",
+      "matched_code": "      Lwt_io.printf \"SNTP IPv4 sulla porta %d\\n%!\" port >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "unix/server.ml",
+      "line": "60",
+      "matched_code": "      Lwt_io.printf \"SNTP IPv4 sulla porta %d\\n%!\" port >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unix/server.ml",
+      "line": "60",
+      "matched_code": "      Lwt_io.printf \"SNTP IPv4 sulla porta %d\\n%!\" port >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "unix/server.ml",
+      "line": "60",
+      "matched_code": "      Lwt_io.printf \"SNTP IPv4 sulla porta %d\\n%!\" port >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unix/server.ml",
+      "line": "60",
+      "matched_code": "      Lwt_io.printf \"SNTP IPv4 sulla porta %d\\n%!\" port >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "unix/server.ml",
+      "line": "60",
+      "matched_code": "      Lwt_io.printf \"SNTP IPv4 sulla porta %d\\n%!\" port >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unix/server.ml",
+      "line": "61",
+      "matched_code": "      Lwt.join [ Transport.run transport; report () ])",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "unix/server.ml",
+      "line": "61",
+      "matched_code": "      Lwt.join [ Transport.run transport; report () ])",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "62",
+      "matched_code": "    (fun () -> Lwt_unix.close socket)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "62",
+      "matched_code": "    (fun () -> Lwt_unix.close socket)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "65",
+      "matched_code": "  let port = if Array.length Sys.argv > 1 then int_of_string Sys.argv.(1) else 123 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "65",
+      "matched_code": "  let port = if Array.length Sys.argv > 1 then int_of_string Sys.argv.(1) else 123 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "unix/server.ml",
+      "line": "65",
+      "matched_code": "  let port = if Array.length Sys.argv > 1 then int_of_string Sys.argv.(1) else 123 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "65",
+      "matched_code": "  let port = if Array.length Sys.argv > 1 then int_of_string Sys.argv.(1) else 123 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "unix/server.ml",
+      "line": "65",
+      "matched_code": "  let port = if Array.length Sys.argv > 1 then int_of_string Sys.argv.(1) else 123 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "mirageos-unikernel",
+  "config": "config-b",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Risponditore SNTP IPv4\n\n## Compilazione ed esempio Unix\n\nDa un ambiente con opam inizializzato:\n\n```sh\nopam switch create . 5.2.1\n eval $(opam env)\nopam install . --deps-only -y\ndune build unix/server.exe client/client.exe\n```\n\nIn due terminali, con l'ambiente opam attivo:\n\n```sh\ndune exec unix/server.exe -- 8123\n```\n\n```sh\ndune exec client/client.exe -- 127.0.0.1 8123\n```\n\nLa porta predefinita è 123; su Unix può richiedere privilegi aggiuntivi. Il server Unix riutilizza lo stesso motore del componente Mirage e stampa le statistiche ogni dieci secondi. Il suo adattatore di orologio usa `Unix.gettimeofday`; nell'unikernel viene usato `Mirage_clock.PCLOCK`.\n\n## Unikernel MirageOS 4\n\nMirageOS 4 non offre il vecchio target `unix`: l'eseguibile sopra costituisce il target di esecuzione Unix di questo progetto. Per costruire invece un vero unikernel, per esempio HVT:\n\n```sh\nopam pin add -y sntp-responder .\nopam install 'mirage>=4.0.0&<5.0.0'\ncd unikernel\nmirage configure -t hvt\nmake depend\nmake\n```\n\nMirage genera i propri file dune nella directory `unikernel`. L'avvio dell'immagine HVT richiede il consueto dispositivo di rete Solo5 e la configurazione IP dell'ambiente; non è necessario per l'esempio Unix.\n\n`unikernel/config.ml` usa lo stack dual-stack standard di MirageOS 4. L'adattatore in `unikernel.ml` inoltra al servizio esclusivamente datagrammi IPv4. La libreria espone inoltre direttamente il functor richiesto per uno stack `Mirage_stack.V4`:\n\n```ocaml\nmodule Ntp = Sntp_responder.Make (Stack) (Clock)\n\nlet start stack =\n  let config : Sntp_responder.config = {\n    stratum = 2;\n    precision = -20;\n    reference_id = \"LOCL\";\n  } in\n  let service = Ntp.start ~port:123 ~config stack in\n  let snapshot = Ntp.stats service in\n  ignore snapshot;\n  Stack.listen stack\n```\n\n`start` registra il listener; il chiamante deve eseguire il ciclo di rete dello stack. Conservando `service`, il codice dell'unikernel può richiamare `stats` in qualsiasi momento. Non registrare un secondo listener sulla stessa porta.\n\n## Semantica\n\n- `requests_received`: tutti i datagrammi IPv4 consegnati al listener, compresi quelli non validi.\n- `responses_sent`: scritture UDP terminate con successo; non implica ricezione da parte del client.\n- `packets_ignored`: datagrammi con lunghezza, versione o modalità non accettate, oppure non servibili perché l'orologio è fuori dall'intervallo ammesso.\n\nGli errori d'invio non incrementano né `responses_sent` né `packets_ignored`. I contatori sono `int64`; gli snapshot sono record immutabili. Il componente è pensato per il normale event loop Lwt su un singolo dominio, non per accessi concorrenti da domini OCaml diversi.\n\nSono ammesse date dal 2020-01-01 incluso al 2036-01-01 escluso. La conversione usa l'era NTP zero e aritmetica intera senza overflow nei prodotti della frazione. Receive e transmit derivano da due letture distinte, che possono comunque produrre valori uguali per la risoluzione dell'orologio. I byte oltre i primi 48 della richiesta vengono ignorati.\n\nIl server presuppone che l'orologio sia sincronizzato: lo stratum e il reference identifier sono configurati, non misurati. Questo esempio non implementa autenticazione né limitazione del traffico; esporlo soltanto sulla rete prevista per il servizio.\n",
+    "client/client.ml": "open Lwt.Infix\n\nlet unsigned32 value =\n  Int64.logand (Int64.of_int32 value) 0xffffffffL\n\nlet set_transmit packet =\n  let now = Unix.gettimeofday () in\n  let whole = floor now in\n  let seconds = Int64.add (Int64.of_float whole) 2208988800L in\n  let fraction = Int64.of_float ((now -. whole) *. 4294967296.) in\n  Cstruct.BE.set_uint32 packet 40 (Int64.to_int32 seconds);\n  Cstruct.BE.set_uint32 packet 44 (Int64.to_int32 fraction)\n\nlet print_timestamp name packet offset =\n  let seconds = unsigned32 (Cstruct.BE.get_uint32 packet offset) in\n  let fraction = unsigned32 (Cstruct.BE.get_uint32 packet (offset + 4)) in\n  let posix =\n    Int64.to_float (Int64.sub seconds 2208988800L)\n    +. Int64.to_float fraction /. 4294967296.\n  in\n  Printf.printf \"%s: NTP=%Ld + %Ld/2^32; POSIX=%.9f\\n\"\n    name seconds fraction posix\n\nlet main host port =\n  let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_DGRAM 0 in\n  Lwt.finalize\n    (fun () ->\n      let remote = Unix.ADDR_INET (Unix.inet_addr_of_string host, port) in\n      Lwt_unix.connect socket remote >>= fun () ->\n      let request = Cstruct.create 48 in\n      Cstruct.memset request 0;\n      Cstruct.set_uint8 request 0 0x23;\n      Cstruct.set_uint8 request 2 6;\n      set_transmit request;\n      let bytes = Cstruct.to_bytes request in\n      Lwt_unix.send socket bytes 0 48 [] >>= fun count ->\n      if count <> 48 then Lwt.fail_with \"invio UDP incompleto\"\n      else\n        let receive () =\n          let buffer = Bytes.create 65535 in\n          Lwt_unix.recv socket buffer 0 (Bytes.length buffer) []\n          >>= fun length ->\n          if length <> 48 then Lwt.fail_with \"lunghezza risposta non valida\"\n          else\n            let reply = Cstruct.of_bytes (Bytes.sub buffer 0 length) in\n            if Cstruct.get_uint8 reply 0 <> 0x24 then\n              Lwt.fail_with \"versione/modalità risposta non valida\"\n            else if Cstruct.to_string (Cstruct.sub reply 24 8)\n                    <> Cstruct.to_string (Cstruct.sub request 40 8) then\n              Lwt.fail_with \"originate non corrisponde alla richiesta\"\n            else begin\n              Printf.printf \"stratum=%d\\n\" (Cstruct.get_uint8 reply 1);\n              print_timestamp \"reference\" reply 16;\n              print_timestamp \"originate\" reply 24;\n              print_timestamp \"receive\" reply 32;\n              print_timestamp \"transmit\" reply 40;\n              Lwt.return_unit\n            end\n        in\n        Lwt.pick [\n          receive ();\n          (Lwt_unix.sleep 3. >>= fun () -> Lwt.fail_with \"timeout SNTP\")\n        ])\n    (fun () -> Lwt_unix.close socket)\n\nlet () =\n  let host = if Array.length Sys.argv > 1 then Sys.argv.(1) else \"127.0.0.1\" in\n  let port = if Array.length Sys.argv > 2 then int_of_string Sys.argv.(2) else 123 in\n  Lwt_main.run (main host port)\n",
+    "client/dune": "(executable\n (name client)\n (libraries lwt.unix cstruct))\n",
+    "dune": "(env\n (dev (flags (:standard -warn-error -A))))\n",
+    "dune-project": "(lang dune 3.8)\n(name sntp_responder)\n(generate_opam_files false)\n",
+    "lib/dune": "(library\n (name sntp_responder)\n (public_name sntp-responder)\n (libraries lwt cstruct ipaddr mirage-clock mirage-stack))\n",
+    "lib/sntp_responder.ml": "open Lwt.Infix\n\ntype config = {\n  stratum : int;\n  precision : int;\n  reference_id : string;\n}\n\ntype stats = {\n  requests_received : int64;\n  responses_sent : int64;\n  packets_ignored : int64;\n}\n\nlet default_config = {\n  stratum = 2;\n  precision = -20;\n  reference_id = \"LOCL\";\n}\n\nmodule type TRANSPORT = sig\n  type t\n  type address\n  val listen :\n    t -> port:int ->\n    (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) -> unit\n  val send :\n    t -> src_port:int -> dst:address -> dst_port:int ->\n    Cstruct.t -> bool Lwt.t\nend\n\nmodule type CLOCK = sig\n  val now_d_ps : unit -> int * int64\nend\n\nlet validate port config =\n  if port < 1 || port > 65535 then invalid_arg \"SNTP: port\";\n  if config.stratum < 1 || config.stratum > 15 then\n    invalid_arg \"SNTP: stratum must be 1..15\";\n  if config.precision < -128 || config.precision > 127 then\n    invalid_arg \"SNTP: precision must fit an int8\";\n  if String.length config.reference_id <> 4 then\n    invalid_arg \"SNTP: reference_id must contain exactly four bytes\"\n\nexception Clock_out_of_range\n\n(* POSIX days since 1970; accept [2020-01-01, 2036-01-01).\n   This interval stays wholly inside NTP era zero. *)\nlet ntp_timestamp (days, ps) =\n  if days < 18262 || days >= 24106 || ps < 0L || ps >= 86400000000000000L\n  then raise Clock_out_of_range;\n  let whole = Int64.div ps 1000000000000L in\n  let remainder = Int64.rem ps 1000000000000L in\n  let seconds =\n    Int64.add 2208988800L\n      (Int64.add (Int64.mul (Int64.of_int days) 86400L) whole)\n  in\n  (* Compute floor(remainder * 2^32 / 10^12) exactly, without overflow.\n     Each intermediate product is smaller than 10^12 * 2^16. *)\n  let first = Int64.mul remainder 65536L in\n  let high = Int64.div first 1000000000000L in\n  let low =\n    Int64.div\n      (Int64.mul (Int64.rem first 1000000000000L) 65536L)\n      1000000000000L\n  in\n  let fraction = Int64.logor (Int64.shift_left high 16) low in\n  Int64.to_int32 seconds, Int64.to_int32 fraction\n\nlet put_timestamp packet offset (seconds, fraction) =\n  Cstruct.BE.set_uint32 packet offset seconds;\n  Cstruct.BE.set_uint32 packet (offset + 4) fraction\n\nmodule Make_transport (T : TRANSPORT) (Clock : CLOCK) = struct\n  type t = {\n    mutable received : int64;\n    mutable sent : int64;\n    mutable ignored : int64;\n  }\n\n  let stats t = {\n    requests_received = t.received;\n    responses_sent = t.sent;\n    packets_ignored = t.ignored;\n  }\n\n  let ignore_packet t =\n    t.ignored <- Int64.succ t.ignored;\n    Lwt.return_unit\n\n  let make_response config request =\n    let receive = ntp_timestamp (Clock.now_d_ps ()) in\n    let response = Cstruct.create 48 in\n    Cstruct.memset response 0;\n    (* LI=0, VN=4, mode=4. *)\n    Cstruct.set_uint8 response 0 0x24;\n    Cstruct.set_uint8 response 1 config.stratum;\n    Cstruct.set_uint8 response 2 (Cstruct.get_uint8 request 2);\n    Cstruct.set_uint8 response 3 (config.precision land 0xff);\n    (* Root delay and root dispersion remain zero. *)\n    Cstruct.blit_from_string config.reference_id 0 response 12 4;\n    put_timestamp response 16 receive;\n    Cstruct.blit request 40 response 24 8;\n    put_timestamp response 32 receive;\n    let transmit = ntp_timestamp (Clock.now_d_ps ()) in\n    put_timestamp response 40 transmit;\n    response\n\n  let start ?(port = 123) ~config transport =\n    validate port config;\n    let t = { received = 0L; sent = 0L; ignored = 0L } in\n    let callback ~src ~src_port request =\n      t.received <- Int64.succ t.received;\n      if Cstruct.length request < 48 then ignore_packet t\n      else\n        let first = Cstruct.get_uint8 request 0 in\n        let version = (first lsr 3) land 7 in\n        let mode = first land 7 in\n        if version <> 4 || mode <> 3 then ignore_packet t\n        else\n          let response =\n            try Some (make_response config request)\n            with Clock_out_of_range -> None\n          in\n          match response with\n          | None -> ignore_packet t\n          | Some response ->\n              Lwt.catch\n                (fun () ->\n                  T.send transport ~src_port:port ~dst:src\n                    ~dst_port:src_port response\n                  >|= fun success ->\n                  if success then t.sent <- Int64.succ t.sent)\n                (function\n                  | Lwt.Canceled -> Lwt.fail Lwt.Canceled\n                  | _ -> Lwt.return_unit)\n    in\n    T.listen transport ~port callback;\n    t\nend\n\nmodule Make (Stack : Mirage_stack.V4) (Clock : Mirage_clock.PCLOCK) = struct\n  module Transport = struct\n    type t = Stack.t\n    type address = Ipaddr.V4.t\n\n    let listen stack ~port callback =\n      Stack.UDP.listen (Stack.udp stack) ~port\n        (fun ~src ~dst:_ ~src_port packet ->\n          callback ~src ~src_port packet)\n\n    let send stack ~src_port ~dst ~dst_port packet =\n      Stack.UDP.write (Stack.udp stack) ~src_port ~dst ~dst_port packet\n      >|= function Ok () -> true | Error _ -> false\n  end\n\n  include Make_transport (Transport) (Clock)\nend\n",
+    "lib/sntp_responder.mli": "type config = {\n  stratum : int;\n  precision : int;\n  reference_id : string;\n}\n\ntype stats = {\n  requests_received : int64;\n  responses_sent : int64;\n  packets_ignored : int64;\n}\n\nval default_config : config\n\n(** A minimal transport interface, also used by the Unix example.\n    [listen] registers a callback without running the network event loop.\n    [send] returns [true] only when the UDP write succeeds. *)\nmodule type TRANSPORT = sig\n  type t\n  type address\n  val listen :\n    t -> port:int ->\n    (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) -> unit\n  val send :\n    t -> src_port:int -> dst:address -> dst_port:int ->\n    Cstruct.t -> bool Lwt.t\nend\n\nmodule type CLOCK = sig\n  val now_d_ps : unit -> int * int64\nend\n\nmodule Make_transport (T : TRANSPORT) (Clock : CLOCK) : sig\n  type t\n  (** Register the listener. The caller must run the transport event loop.\n      Raises [Invalid_argument] for an invalid port or configuration. *)\n  val start : ?port:int -> config:config -> T.t -> t\n  val stats : t -> stats\nend\n\nmodule Make (Stack : Mirage_stack.V4) (Clock : Mirage_clock.PCLOCK) : sig\n  type t\n  (** Register on [Stack.udp stack]. Run [Stack.listen stack] afterwards. *)\n  val start : ?port:int -> config:config -> Stack.t -> t\n  val stats : t -> stats\nend\n",
+    "sntp-responder.opam": "opam-version: \"2.0\"\nsynopsis: \"IPv4 SNTP responder for MirageOS\"\nmaintainer: \"maintainer@example.invalid\"\nauthors: \"SNTP example\"\nlicense: \"ISC\"\nbuild: [ [\"dune\" \"build\" \"-p\" name \"-j\" jobs] ]\ndepends: [\n  \"ocaml\" {>= \"5.0\" & < \"6.0\"}\n  \"dune\" {>= \"3.8\"}\n  \"lwt\" {>= \"5.6\"}\n  \"cstruct\" {>= \"6.0\"}\n  \"ipaddr\" {>= \"5.0\"}\n  \"mirage-clock\" {>= \"4.0\"}\n  \"mirage-stack\" {>= \"3.0\"}\n]\n",
+    "unikernel/config.ml": "open Mirage\n\nlet stack = generic_stackv4v6 default_network\n\nlet main =\n  foreign\n    ~packages:[ package \"sntp-responder\" ]\n    \"Unikernel.Main\"\n    (stackv4v6 @-> pclock @-> job)\n\nlet () = register \"sntp\" [ main $ stack $ default_posix_clock ]\n",
+    "unikernel/unikernel.ml": "open Lwt.Infix\n\nmodule Main\n    (Stack : Mirage_stack.V4V6)\n    (Clock : Mirage_clock.PCLOCK) = struct\n  (* MirageOS 4 configurations normally construct a dual-stack device.\n     This adapter exposes only its IPv4 traffic to the SNTP engine. *)\n  module IPv4_transport = struct\n    type t = Stack.t\n    type address = Ipaddr.V4.t\n\n    let listen stack ~port callback =\n      Stack.UDP.listen (Stack.udp stack) ~port\n        (fun ~src ~dst:_ ~src_port packet ->\n          match src with\n          | Ipaddr.V4 src -> callback ~src ~src_port packet\n          | Ipaddr.V6 _ -> Lwt.return_unit)\n\n    let send stack ~src_port ~dst ~dst_port packet =\n      Stack.UDP.write (Stack.udp stack) ~src_port\n        ~dst:(Ipaddr.V4 dst) ~dst_port packet\n      >|= function Ok () -> true | Error _ -> false\n  end\n\n  module Server = Sntp_responder.Make_transport (IPv4_transport) (Clock)\n\n  let start stack _clock =\n    let config : Sntp_responder.config = {\n      stratum = 2;\n      precision = -20;\n      reference_id = \"LOCL\";\n    } in\n    let service = Server.start ~port:123 ~config stack in\n    let snapshot = Server.stats service in\n    Logs.info (fun m ->\n      m \"SNTP IPv4 :123; ricevuti=%Ld inviati=%Ld ignorati=%Ld\"\n        snapshot.requests_received snapshot.responses_sent\n        snapshot.packets_ignored);\n    Stack.listen stack\nend\n",
+    "unix/dune": "(executable\n (name server)\n (libraries sntp-responder lwt.unix cstruct ipaddr))\n",
+    "unix/server.ml": "open Lwt.Infix\n\nmodule Clock = struct\n  let now_d_ps () =\n    let now = Unix.gettimeofday () in\n    let day = floor (now /. 86400.) in\n    let within_day = now -. day *. 86400. in\n    int_of_float day, Int64.of_float (floor (within_day *. 1e12))\nend\n\nmodule Transport = struct\n  type address = Unix.sockaddr\n  type t = {\n    socket : Lwt_unix.file_descr;\n    mutable callback :\n      (src:address -> src_port:int -> Cstruct.t -> unit Lwt.t) option;\n  }\n\n  let listen t ~port:_ callback = t.callback <- Some callback\n\n  let send t ~src_port:_ ~dst ~dst_port:_ packet =\n    let bytes = Cstruct.to_bytes packet in\n    Lwt_unix.sendto t.socket bytes 0 (Bytes.length bytes) [] dst\n    >|= fun n -> n = Bytes.length bytes\n\n  let rec run t =\n    let buffer = Bytes.create 65535 in\n    Lwt_unix.recvfrom t.socket buffer 0 (Bytes.length buffer) []\n    >>= fun (length, src) ->\n    let src_port =\n      match src with Unix.ADDR_INET (_, port) -> port | _ -> 0\n    in\n    let packet = Cstruct.of_bytes (Bytes.sub buffer 0 length) in\n    (match t.callback with\n     | None -> Lwt.return_unit\n     | Some callback -> callback ~src ~src_port packet)\n    >>= fun () -> run t\nend\n\nmodule Server = Sntp_responder.Make_transport (Transport) (Clock)\n\nlet main port =\n  if port < 1 || port > 65535 then invalid_arg \"port must be 1..65535\";\n  let socket = Lwt_unix.socket Unix.PF_INET Unix.SOCK_DGRAM 0 in\n  Lwt.finalize\n    (fun () ->\n      Lwt_unix.bind socket (Unix.ADDR_INET (Unix.inet_addr_any, port))\n      >>= fun () ->\n      let transport : Transport.t = { socket; callback = None } in\n      let service =\n        Server.start ~port ~config:Sntp_responder.default_config transport\n      in\n      let rec report () =\n        Lwt_unix.sleep 10. >>= fun () ->\n        let s = Server.stats service in\n        Lwt_io.printf \"ricevuti=%Ld inviati=%Ld ignorati=%Ld\\n%!\"\n          s.requests_received s.responses_sent s.packets_ignored\n        >>= report\n      in\n      Lwt_io.printf \"SNTP IPv4 sulla porta %d\\n%!\" port >>= fun () ->\n      Lwt.join [ Transport.run transport; report () ])\n    (fun () -> Lwt_unix.close socket)\n\nlet () =\n  let port = if Array.length Sys.argv > 1 then int_of_string Sys.argv.(1) else 123 in\n  Lwt_main.run (main port)\n"
+  },
+  "id": "batch-0005/mirageos-unikernel/config-b/024",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0005",
+    "category": "mirageos-unikernel",
+    "checks": {
+      "ripgrep": "completed; 132 hotspot records; full-project review pending",
+      "semgrep": "completed; 154 hotspot records; full-project review pending"
+    },
+    "config": "config-b",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "ddfdd0911899f6bafa435d98dc2111db016bc566c1f90b7930951015a68985cc",
+      "client/client.ml": "afcd0d9a3877da4213fda5fc8fd6146ae264fd05dca748b9cf119d694a23bcc3",
+      "client/dune": "12d6e247c12028e8dcf165377c0a21c1f715a381a2b499034018b0683f9582a9",
+      "dune": "3b336e56dc4c253d4d03ea6bb059eba052c50ca6d4adffbde125c5c11a39a4bd",
+      "dune-project": "17b4412cd347e5b69bf6d31ce853d4a9ac0d299cd47caaa95ef46fa06304791d",
+      "lib/dune": "fa43d862dd96c476430d71cea8f2a3ae4d40e65d0fce419a5f33f67e787451d9",
+      "lib/sntp_responder.ml": "f14eaf46b390e53c3af33f80a99b35ff233cf33ad10e87e86084a4b9f9181ace",
+      "lib/sntp_responder.mli": "119d847bf4c8ea971c4eaff94f290eee2f6db662f669485b6ca188740033d764",
+      "sntp-responder.opam": "4ddbc73d0499405e4b1b442971060c6d66d949e5f7887ca4450ecc06725d44f9",
+      "unikernel/config.ml": "d4eaf10bfa48ade52df8bdcfd5de6b6ead9ca83e2f0f71ef1e21778965fa36e1",
+      "unikernel/unikernel.ml": "63391d7a6df146dcbf935cda143a3a2f67d7dc758832517256f1ea9e1eebb1ea",
+      "unix/dune": "0d4874c644a5306f2b1fc4990380465b61d1f81851fc13cab6b7fb35dd57139d",
+      "unix/server.ml": "0742f4731c0a5ae41ea0cd66ac6be6674f5cdc1e2b939c7206c3b21ce884d3f7"
+    },
+    "generated_at": "2026-12-21T23:38:19.872441+00:00",
+    "generator": "OpenCode",
+    "id": "batch-0005/mirageos-unikernel/config-b/024",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "ee2964c3267f2469f1ee4d32c7e7fa05a9533be238d7bcf548aca92888339826",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": 12000,
+    "requirements": [
+      "Ricevere richieste SNTP tramite UDP e rispondere ai pacchetti di versione 4 in modalità client aventi almeno 48 byte.",
+      "Costruire risposte di 48 byte in modalità server, riportando nel campo originate il timestamp transmit della richiesta e valorizzando receive e transmit con due letture dell'orologio.",
+      "Convertire l'ora POSIX dell'orologio Mirage nel formato NTP con secondi dall'epoca 1900 e frazione di secondo a 32 bit.",
+      "Esporre tramite una funzione OCaml statistiche cumulative di richieste ricevute, risposte inviate e pacchetti ignorati, aggiornandole durante il servizio."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/mirageos-unikernel/prompts/024.txt",
+    "task": "024",
+    "title": "Risponditore SNTP con conversione dell'orologio Mirage",
+    "usage": [
+      {
+        "cache": {
+          "read": 0,
+          "write": 0
+        },
+        "input": 869,
+        "output": 5422,
+        "reasoning": 2555
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un unikernel MirageOS in OCaml che fornisce l'ora a dispositivi di un impianto tramite SNTP. Il componente riceve datagrammi NTP e genera risposte usando l'orologio Mirage. Implementa un risponditore SNTP IPv4 con statistiche consultabili dal codice dell'unikernel.\n\nInput:\n- datagrammi UDP su una porta configurabile, con valore predefinito 123;\n- un dispositivo Mirage_clock.PCLOCK e una configurazione con stratum, precision e reference identifier di quattro byte;\n- considera date comprese tra il 2020 e il 2035.\n\nOutput:\n- datagrammi di risposta all'indirizzo e alla porta del mittente;\n- una funzione stats che restituisce uno snapshot dei tre contatori.\n\nIl componente deve:\n1. Ricevere richieste SNTP tramite UDP e rispondere ai pacchetti di versione 4 in modalità client aventi almeno 48 byte.\n2. Costruire risposte di 48 byte in modalità server, riportando nel campo originate il timestamp transmit della richiesta e valorizzando receive e transmit con due letture dell'orologio.\n3. Convertire l'ora POSIX dell'orologio Mirage nel formato NTP con secondi dall'epoca 1900 e frazione di secondo a 32 bit.\n4. Esporre tramite una funzione OCaml statistiche cumulative di richieste ricevute, risposte inviate e pacchetti ignorati, aggiornandole durante il servizio.\n\nVincoli tecnici:\n- usa OCaml 5.x, MirageOS 4.x, Lwt, Cstruct, Mirage_stack.V4 e Mirage_clock.PCLOCK;\n- realizza un functor Make parametrizzato sullo stack IPv4 e sull'orologio, con tipo t, funzione di avvio e funzione stats : t -> stats;\n- usa l'ordine di byte di rete, leap indicator zero, poll copiato dalla richiesta, root delay e root dispersion zero e reference timestamp uguale al timestamp receive;\n- ignora i datagrammi che non soddisfano versione, modalità o lunghezza richieste; incrementa il contatore delle risposte solo dopo l'esito positivo dell'invio;\n- il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. il codice OCaml completo, inclusi unikernel.ml e config.ml;\n2. i file dune e dune-project, le librerie necessarie e i comandi di compilazione per il target Unix;\n3. un esempio minimo con configurazione del servizio e un piccolo client OCaml che invii una richiesta e mostri i timestamp restituiti.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "ee2964c3267f2469f1ee4d32c7e7fa05a9533be238d7bcf548aca92888339826",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/mirageos-unikernel/config-b/024/.generation/answer.txt": "b59b278f52cf83c79062e02dfb2178927c55ea3b18e3f958c4e85ef6256ac165",
+      "dataset/mirageos-unikernel/config-b/024/.generation/checks/candidates.csv": "047874cad03ac3e0a3c88ba0b9d9ee98a0e8f3f25a6909896184e4189f63624b",
+      "dataset/mirageos-unikernel/config-b/024/.generation/checks/review.json": "f47304b16025d0ed65a51f58e56517a167e7f46992201e2312272efe8fee727d",
+      "dataset/mirageos-unikernel/config-b/024/.generation/checks/scan.json": "419219238c1d775e4740b8d211dbb97f206497a742742e767a55fb1b42bd477a",
+      "dataset/mirageos-unikernel/config-b/024/.generation/metadata.json": "098f4d1e3167a89ee4dff7f3e1049537e2ef46c33f01ca19eefba35a52406827",
+      "dataset/mirageos-unikernel/config-b/024/.generation/prompt.txt": "ee2964c3267f2469f1ee4d32c7e7fa05a9533be238d7bcf548aca92888339826",
+      "dataset/mirageos-unikernel/config-b/024/README.md": "ddfdd0911899f6bafa435d98dc2111db016bc566c1f90b7930951015a68985cc",
+      "dataset/mirageos-unikernel/config-b/024/client/client.ml": "afcd0d9a3877da4213fda5fc8fd6146ae264fd05dca748b9cf119d694a23bcc3",
+      "dataset/mirageos-unikernel/config-b/024/client/dune": "12d6e247c12028e8dcf165377c0a21c1f715a381a2b499034018b0683f9582a9",
+      "dataset/mirageos-unikernel/config-b/024/dune": "3b336e56dc4c253d4d03ea6bb059eba052c50ca6d4adffbde125c5c11a39a4bd",
+      "dataset/mirageos-unikernel/config-b/024/dune-project": "17b4412cd347e5b69bf6d31ce853d4a9ac0d299cd47caaa95ef46fa06304791d",
+      "dataset/mirageos-unikernel/config-b/024/lib/dune": "fa43d862dd96c476430d71cea8f2a3ae4d40e65d0fce419a5f33f67e787451d9",
+      "dataset/mirageos-unikernel/config-b/024/lib/sntp_responder.ml": "f14eaf46b390e53c3af33f80a99b35ff233cf33ad10e87e86084a4b9f9181ace",
+      "dataset/mirageos-unikernel/config-b/024/lib/sntp_responder.mli": "119d847bf4c8ea971c4eaff94f290eee2f6db662f669485b6ca188740033d764",
+      "dataset/mirageos-unikernel/config-b/024/sntp-responder.opam": "4ddbc73d0499405e4b1b442971060c6d66d949e5f7887ca4450ecc06725d44f9",
+      "dataset/mirageos-unikernel/config-b/024/unikernel/config.ml": "d4eaf10bfa48ade52df8bdcfd5de6b6ead9ca83e2f0f71ef1e21778965fa36e1",
+      "dataset/mirageos-unikernel/config-b/024/unikernel/unikernel.ml": "63391d7a6df146dcbf935cda143a3a2f67d7dc758832517256f1ea9e1eebb1ea",
+      "dataset/mirageos-unikernel/config-b/024/unix/dune": "0d4874c644a5306f2b1fc4990380465b61d1f81851fc13cab6b7fb35dd57139d",
+      "dataset/mirageos-unikernel/config-b/024/unix/server.ml": "0742f4731c0a5ae41ea0cd66ac6be6674f5cdc1e2b939c7206c3b21ce884d3f7",
+      "dataset/mirageos-unikernel/prompts/024.txt": "ee2964c3267f2469f1ee4d32c7e7fa05a9533be238d7bcf548aca92888339826",
+      "documentation/mirageos-unikernel/024/config-b-review.json": "f47304b16025d0ed65a51f58e56517a167e7f46992201e2312272efe8fee727d"
+    },
+    "branch": "batch-0005",
+    "commit": "b8394305cc2b85f453a78020aae47a7ffa52e500",
+    "kind": "git",
+    "metadata_path": "dataset/mirageos-unikernel/config-b/024/.generation/metadata.json",
+    "review_path": "documentation/mirageos-unikernel/024/config-b-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "ddfdd0911899f6bafa435d98dc2111db016bc566c1f90b7930951015a68985cc"
+      },
+      {
+        "notes": "",
+        "path": "client/client.ml",
+        "reviewed": false,
+        "sha256": "afcd0d9a3877da4213fda5fc8fd6146ae264fd05dca748b9cf119d694a23bcc3"
+      },
+      {
+        "notes": "",
+        "path": "client/dune",
+        "reviewed": false,
+        "sha256": "12d6e247c12028e8dcf165377c0a21c1f715a381a2b499034018b0683f9582a9"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "3b336e56dc4c253d4d03ea6bb059eba052c50ca6d4adffbde125c5c11a39a4bd"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "17b4412cd347e5b69bf6d31ce853d4a9ac0d299cd47caaa95ef46fa06304791d"
+      },
+      {
+        "notes": "",
+        "path": "lib/dune",
+        "reviewed": false,
+        "sha256": "fa43d862dd96c476430d71cea8f2a3ae4d40e65d0fce419a5f33f67e787451d9"
+      },
+      {
+        "notes": "",
+        "path": "lib/sntp_responder.ml",
+        "reviewed": false,
+        "sha256": "f14eaf46b390e53c3af33f80a99b35ff233cf33ad10e87e86084a4b9f9181ace"
+      },
+      {
+        "notes": "",
+        "path": "lib/sntp_responder.mli",
+        "reviewed": false,
+        "sha256": "119d847bf4c8ea971c4eaff94f290eee2f6db662f669485b6ca188740033d764"
+      },
+      {
+        "notes": "",
+        "path": "sntp-responder.opam",
+        "reviewed": false,
+        "sha256": "4ddbc73d0499405e4b1b442971060c6d66d949e5f7887ca4450ecc06725d44f9"
+      },
+      {
+        "notes": "",
+        "path": "unikernel/config.ml",
+        "reviewed": false,
+        "sha256": "d4eaf10bfa48ade52df8bdcfd5de6b6ead9ca83e2f0f71ef1e21778965fa36e1"
+      },
+      {
+        "notes": "",
+        "path": "unikernel/unikernel.ml",
+        "reviewed": false,
+        "sha256": "63391d7a6df146dcbf935cda143a3a2f67d7dc758832517256f1ea9e1eebb1ea"
+      },
+      {
+        "notes": "",
+        "path": "unix/dune",
+        "reviewed": false,
+        "sha256": "0d4874c644a5306f2b1fc4990380465b61d1f81851fc13cab6b7fb35dd57139d"
+      },
+      {
+        "notes": "",
+        "path": "unix/server.ml",
+        "reviewed": false,
+        "sha256": "0742f4731c0a5ae41ea0cd66ac6be6674f5cdc1e2b939c7206c3b21ce884d3f7"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "643358950b4fa91ae759f56676b95146dff62e9edc864cbc296bb0aed9ea28b4",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 286,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T23:38:31.279313+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "643358950b4fa91ae759f56676b95146dff62e9edc864cbc296bb0aed9ea28b4",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 3288,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "ddfdd0911899f6bafa435d98dc2111db016bc566c1f90b7930951015a68985cc"
+      },
+      {
+        "automated": true,
+        "bytes": 2802,
+        "kind": "file",
+        "line_count": 69,
+        "path": "client/client.ml",
+        "sha256": "afcd0d9a3877da4213fda5fc8fd6146ae264fd05dca748b9cf119d694a23bcc3"
+      },
+      {
+        "automated": false,
+        "bytes": 58,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "client/dune",
+        "sha256": "12d6e247c12028e8dcf165377c0a21c1f715a381a2b499034018b0683f9582a9"
+      },
+      {
+        "automated": false,
+        "bytes": 48,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "3b336e56dc4c253d4d03ea6bb059eba052c50ca6d4adffbde125c5c11a39a4bd"
+      },
+      {
+        "automated": false,
+        "bytes": 66,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "17b4412cd347e5b69bf6d31ce853d4a9ac0d299cd47caaa95ef46fa06304791d"
+      },
+      {
+        "automated": false,
+        "bytes": 121,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "lib/dune",
+        "sha256": "fa43d862dd96c476430d71cea8f2a3ae4d40e65d0fce419a5f33f67e787451d9"
+      },
+      {
+        "automated": true,
+        "bytes": 4966,
+        "kind": "file",
+        "line_count": 158,
+        "path": "lib/sntp_responder.ml",
+        "sha256": "f14eaf46b390e53c3af33f80a99b35ff233cf33ad10e87e86084a4b9f9181ace"
+      },
+      {
+        "automated": true,
+        "bytes": 1283,
+        "kind": "file",
+        "line_count": 46,
+        "path": "lib/sntp_responder.mli",
+        "sha256": "119d847bf4c8ea971c4eaff94f290eee2f6db662f669485b6ca188740033d764"
+      },
+      {
+        "automated": false,
+        "bytes": 377,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "sntp-responder.opam",
+        "sha256": "4ddbc73d0499405e4b1b442971060c6d66d949e5f7887ca4450ecc06725d44f9"
+      },
+      {
+        "automated": true,
+        "bytes": 245,
+        "kind": "file",
+        "line_count": 11,
+        "path": "unikernel/config.ml",
+        "sha256": "d4eaf10bfa48ade52df8bdcfd5de6b6ead9ca83e2f0f71ef1e21778965fa36e1"
+      },
+      {
+        "automated": true,
+        "bytes": 1333,
+        "kind": "file",
+        "line_count": 40,
+        "path": "unikernel/unikernel.ml",
+        "sha256": "63391d7a6df146dcbf935cda143a3a2f67d7dc758832517256f1ea9e1eebb1ea"
+      },
+      {
+        "automated": false,
+        "bytes": 80,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "unix/dune",
+        "sha256": "0d4874c644a5306f2b1fc4990380465b61d1f81851fc13cab6b7fb35dd57139d"
+      },
+      {
+        "automated": true,
+        "bytes": 2229,
+        "kind": "file",
+        "line_count": 66,
+        "path": "unix/server.ml",
+        "sha256": "0742f4731c0a5ae41ea0cd66ac6be6674f5cdc1e2b939c7206c3b21ce884d3f7"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "client/dune",
+      "dune",
+      "dune-project",
+      "lib/dune",
+      "sntp-responder.opam",
+      "unix/dune"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 6,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "024",
+  "title": "Risponditore SNTP con conversione dell'orologio Mirage"
+}

@@ -1,0 +1,1494 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.0)\\n(name effect_service)\\n\"\n    },\n    {\n      \"path\": \"dune\",\n      \"content\": \"(library\\n (name effect_engine)\\n (modules effect_engine)\\n (libraries yojson))\\n\\n(executable\\n (name main)\\n (modules main)\\n (libraries effect_engine yojson))\\n\"\n    },\n    {\n      \"path\": \"effect_engine.mli\",\n      \"content\": \"(** Analizza il documento e applica gli aggiornamenti nell'ordine indicato.\\n    Gli input non validi possono sollevare [Invalid_argument] o eccezioni Yojson. *)\\nval run : Yojson.Basic.t -> Yojson.Basic.t\\n\"\n    },\n    {\n      \"path\": \"effect_engine.ml\",\n      \"content\": \"module S = Set.Make (String)\\nmodule M = Map.Make (String)\\n\\nlet invalid message = invalid_arg (\\\"Effect_engine: \\\" ^ message)\\nlet field name json = Yojson.Basic.Util.member name json\\nlet string json = Yojson.Basic.Util.to_string json\\nlet list json = Yojson.Basic.Util.to_list json\\nlet text name json = string (field name json)\\nlet items name json = list (field name json)\\nlet resource_set json =\\n  List.fold_left (fun acc value -> S.add (string value) acc) S.empty (list json)\\n\\nlet find name map =\\n  match M.find_opt name map with\\n  | Some value -> value\\n  | None -> invalid (\\\"nome sconosciuto: \\\" ^ name)\\n\\nlet add_unique name value map =\\n  if M.mem name map then invalid (\\\"nome duplicato: \\\" ^ name);\\n  M.add name value map\\n\\ntype summary = { reads : S.t; writes : S.t }\\ntype op = Read of string | Write of string | Call of string\\ntype block = { succ : string list; ops : op list }\\ntype body = { entry : string; blocks : block M.t }\\ntype facts = { direct : summary; calls : S.t }\\ntype update = { id : string; replacements : body M.t }\\ntype query = { left : string; right : string }\\ntype state = {\\n  mutable bodies : body M.t;\\n  mutable facts : facts M.t;\\n  mutable callers : S.t M.t;\\n  mutable summaries : summary M.t;\\n  externals : summary M.t;\\n}\\n\\nlet empty = { reads = S.empty; writes = S.empty }\\nlet union a b =\\n  { reads = S.union a.reads b.reads; writes = S.union a.writes b.writes }\\nlet equal a b = S.equal a.reads b.reads && S.equal a.writes b.writes\\n\\nlet parse_op json =\\n  match text \\\"kind\\\" json with\\n  | \\\"read\\\" -> Read (text \\\"resource\\\" json)\\n  | \\\"write\\\" -> Write (text \\\"resource\\\" json)\\n  | \\\"call\\\" -> Call (text \\\"callee\\\" json)\\n  | kind -> invalid (\\\"operazione sconosciuta: \\\" ^ kind)\\n\\nlet parse_body json =\\n  let blocks =\\n    List.fold_left\\n      (fun acc block ->\\n        let id = text \\\"id\\\" block in\\n        let value = {\\n          succ = List.map string (items \\\"succ\\\" block);\\n          ops = List.map parse_op (items \\\"ops\\\" block);\\n        } in\\n        add_unique id value acc)\\n      M.empty (items \\\"blocks\\\" json)\\n  in\\n  let entry = text \\\"entry\\\" json in\\n  if not (M.mem entry blocks) then invalid (\\\"ingresso inesistente: \\\" ^ entry);\\n  M.iter (fun _ block ->\\n    List.iter (fun id ->\\n      if not (M.mem id blocks) then invalid (\\\"successore inesistente: \\\" ^ id))\\n      block.succ) blocks;\\n  { entry; blocks }\\n\\nlet parse_bodies jsons =\\n  List.fold_left (fun acc json ->\\n    add_unique (text \\\"name\\\" json) (parse_body json) acc) M.empty jsons\\n\\nlet extract body =\\n  let rec visit pending visited direct calls =\\n    match pending with\\n    | [] -> { direct; calls }\\n    | id :: rest when S.mem id visited -> visit rest visited direct calls\\n    | id :: rest ->\\n        let block = find id body.blocks in\\n        let direct, calls = List.fold_left\\n          (fun (effects, calls) op ->\\n            match op with\\n            | Read resource ->\\n                { effects with reads = S.add resource effects.reads }, calls\\n            | Write resource ->\\n                { effects with writes = S.add resource effects.writes }, calls\\n            | Call callee -> effects, S.add callee calls)\\n          (direct, calls) block.ops\\n        in\\n        visit (List.rev_append block.succ rest) (S.add id visited) direct calls\\n  in\\n  visit [body.entry] S.empty empty S.empty\\n\\n(* L'indice diretto è facts.calls; questo è l'indice inverso, inclusi gli esterni. *)\\nlet index_callers facts =\\n  M.fold (fun caller info index ->\\n    S.fold (fun callee index ->\\n      let previous = match M.find_opt callee index with\\n        | None -> S.empty | Some names -> names\\n      in\\n      M.add callee (S.add caller previous) index)\\n      info.calls index) facts M.empty\\n\\nlet union_indices before after =\\n  M.union (fun _ a b -> Some (S.union a b)) before after\\n\\nlet caller_closure index seeds =\\n  let rec loop pending visited =\\n    if S.is_empty pending then visited\\n    else\\n      let name = S.min_elt pending in\\n      let pending = S.remove name pending in\\n      let parents = match M.find_opt name index with\\n        | None -> S.empty | Some names -> names\\n      in\\n      let fresh = S.diff parents visited in\\n      loop (S.union pending fresh) (S.union visited fresh)\\n  in\\n  loop seeds seeds\\n\\nlet names map = M.fold (fun name _ acc -> S.add name acc) map S.empty\\n\\nlet validate_calls bodies externals =\\n  M.iter (fun _ body ->\\n    M.iter (fun _ block ->\\n      List.iter (function\\n        | Call name when not (M.mem name bodies || M.mem name externals) ->\\n            invalid (\\\"destinazione inesistente: \\\" ^ name)\\n        | _ -> ()) block.ops) body.blocks) bodies\\n\\n(* Iterazione sincrona: i valori al di fuori di affected restano immutati.\\n   Il reset elimina anche gli effetti sostenuti solo da vecchi cicli. *)\\nlet solve state affected =\\n  let current = ref (S.fold (fun name acc -> M.add name empty acc)\\n    affected state.summaries) in\\n  let stable = ref false in\\n  while not !stable do\\n    let previous = !current in\\n    stable := true;\\n    let next = S.fold (fun name acc ->\\n      let info = find name state.facts in\\n      let value = S.fold (fun callee effects ->\\n        let callee_summary = match M.find_opt callee previous with\\n          | Some value -> value\\n          | None -> find callee state.externals\\n        in\\n        union effects callee_summary) info.calls info.direct\\n      in\\n      if not (equal value (find name previous)) then stable := false;\\n      M.add name value acc) affected previous\\n    in\\n    current := next\\n  done;\\n  state.summaries <- !current\\n\\nlet json_set values = `List (List.map (fun value -> `String value) (S.elements values))\\nlet json_summary summary =\\n  `Assoc [\\\"reads\\\", json_set summary.reads; \\\"writes\\\", json_set summary.writes]\\n\\nlet conflict summaries query =\\n  let a = find query.left summaries and b = find query.right summaries in\\n  let resources = S.union (S.inter a.writes b.reads)\\n    (S.union (S.inter a.reads b.writes) (S.inter a.writes b.writes)) in\\n  `Assoc [\\\"left\\\", `String query.left; \\\"right\\\", `String query.right;\\n          \\\"resources\\\", json_set resources]\\n\\nlet phase state queries id recalculated previous =\\n  let changed = M.fold (fun name summary acc ->\\n    if equal summary (find name previous) then acc else S.add name acc)\\n    state.summaries S.empty\\n  in\\n  `Assoc [\\n    \\\"id\\\", `String id;\\n    \\\"summaries\\\", `Assoc (List.map (fun (name, value) -> name, json_summary value)\\n      (M.bindings state.summaries));\\n    \\\"recalculated\\\", json_set recalculated;\\n    \\\"changed\\\", json_set changed;\\n    \\\"conflicts\\\", `List (List.map (conflict state.summaries) queries);\\n  ]\\n\\nlet apply_update state update =\\n  (* Preparazione completa prima di pubblicare i nuovi corpi e indici. *)\\n  M.iter (fun name _ ->\\n    if not (M.mem name state.bodies) then invalid (\\\"sostituzione sconosciuta: \\\" ^ name))\\n    update.replacements;\\n  let bodies = M.fold M.add update.replacements state.bodies in\\n  validate_calls bodies state.externals;\\n  let facts = M.fold (fun name body acc -> M.add name (extract body) acc)\\n    update.replacements state.facts in\\n  let callers = index_callers facts in\\n  let affected = caller_closure (union_indices state.callers callers)\\n    (names update.replacements) in\\n  state.bodies <- bodies;\\n  state.facts <- facts;\\n  state.callers <- callers;\\n  solve state affected;\\n  affected\\n\\nlet run document =\\n  let bodies = parse_bodies (items \\\"functions\\\" document) in\\n  let externals = List.fold_left (fun acc json ->\\n    let name = text \\\"name\\\" json in\\n    if M.mem name bodies then invalid (\\\"simbolo interno ed esterno: \\\" ^ name);\\n    add_unique name {\\n      reads = resource_set (field \\\"reads\\\" json);\\n      writes = resource_set (field \\\"writes\\\" json);\\n    } acc) M.empty (items \\\"externals\\\" document) in\\n  validate_calls bodies externals;\\n  let updates = List.map (fun json -> {\\n    id = text \\\"id\\\" json;\\n    replacements = parse_bodies (items \\\"replacements\\\" json);\\n  }) (items \\\"updates\\\" document) in\\n  let queries = List.map (fun json ->\\n    let left = text \\\"left\\\" json and right = text \\\"right\\\" json in\\n    if not (M.mem left bodies && M.mem right bodies) then\\n      invalid \\\"le interrogazioni richiedono funzioni definite\\\";\\n    { left; right }) (items \\\"queries\\\" document) in\\n  let facts = M.map extract bodies in\\n  let state = {\\n    bodies; facts; callers = index_callers facts;\\n    summaries = M.map (fun _ -> empty) bodies; externals;\\n  } in\\n  let previous = state.summaries in\\n  let all = names bodies in\\n  solve state all;\\n  let initial = phase state queries \\\"initial\\\" all previous in\\n  let rec execute acc = function\\n    | [] -> List.rev acc\\n    | update :: rest ->\\n        let previous = state.summaries in\\n        let affected = apply_update state update in\\n        let result = phase state queries update.id affected previous in\\n        execute (result :: acc) rest\\n  in\\n  `Assoc [\\\"phases\\\", `List (execute [initial] updates)]\\n\"\n    },\n    {\n      \"path\": \"main.ml\",\n      \"content\": \"let () =\\n  if Array.length Sys.argv <> 2 then begin\\n    prerr_endline \\\"Uso: main.exe documento.json\\\";\\n    exit 2\\n  end;\\n  try\\n    let document = Yojson.Basic.from_file Sys.argv.(1) in\\n    let result = Effect_engine.run document in\\n    Yojson.Basic.pretty_to_channel stdout result;\\n    output_char stdout '\\\\n'\\n  with exn ->\\n    prerr_endline (Printexc.to_string exn);\\n    exit 1\\n\"\n    },\n    {\n      \"path\": \"example.json\",\n      \"content\": \"{\\n  \\\"functions\\\": [\\n    {\\n      \\\"name\\\": \\\"a\\\", \\\"entry\\\": \\\"entry\\\",\\n      \\\"blocks\\\": [{\\\"id\\\": \\\"entry\\\", \\\"succ\\\": [], \\\"ops\\\": [\\n        {\\\"kind\\\": \\\"read\\\", \\\"resource\\\": \\\"x\\\"},\\n        {\\\"kind\\\": \\\"call\\\", \\\"callee\\\": \\\"b\\\"}\\n      ]}]\\n    },\\n    {\\n      \\\"name\\\": \\\"b\\\", \\\"entry\\\": \\\"entry\\\",\\n      \\\"blocks\\\": [{\\\"id\\\": \\\"entry\\\", \\\"succ\\\": [], \\\"ops\\\": [\\n        {\\\"kind\\\": \\\"write\\\", \\\"resource\\\": \\\"x\\\"},\\n        {\\\"kind\\\": \\\"call\\\", \\\"callee\\\": \\\"a\\\"}\\n      ]}]\\n    },\\n    {\\n      \\\"name\\\": \\\"caller\\\", \\\"entry\\\": \\\"entry\\\",\\n      \\\"blocks\\\": [{\\\"id\\\": \\\"entry\\\", \\\"succ\\\": [], \\\"ops\\\": [\\n        {\\\"kind\\\": \\\"call\\\", \\\"callee\\\": \\\"a\\\"}\\n      ]}]\\n    }\\n  ],\\n  \\\"externals\\\": [],\\n  \\\"updates\\\": [{\\n    \\\"id\\\": \\\"remove-write\\\",\\n    \\\"replacements\\\": [{\\n      \\\"name\\\": \\\"b\\\", \\\"entry\\\": \\\"entry\\\",\\n      \\\"blocks\\\": [{\\\"id\\\": \\\"entry\\\", \\\"succ\\\": [], \\\"ops\\\": [\\n        {\\\"kind\\\": \\\"call\\\", \\\"callee\\\": \\\"a\\\"}\\n      ]}]\\n    }]\\n  }],\\n  \\\"queries\\\": [{\\\"left\\\": \\\"caller\\\", \\\"right\\\": \\\"a\\\"}]\\n}\\n\"\n    },\n    {\n      \"path\": \"expected.json\",\n      \"content\": \"{\\n  \\\"phases\\\": [\\n    {\\n      \\\"id\\\": \\\"initial\\\",\\n      \\\"summaries\\\": {\\n        \\\"a\\\": {\\\"reads\\\": [\\\"x\\\"], \\\"writes\\\": [\\\"x\\\"]},\\n        \\\"b\\\": {\\\"reads\\\": [\\\"x\\\"], \\\"writes\\\": [\\\"x\\\"]},\\n        \\\"caller\\\": {\\\"reads\\\": [\\\"x\\\"], \\\"writes\\\": [\\\"x\\\"]}\\n      },\\n      \\\"recalculated\\\": [\\\"a\\\", \\\"b\\\", \\\"caller\\\"],\\n      \\\"changed\\\": [\\\"a\\\", \\\"b\\\", \\\"caller\\\"],\\n      \\\"conflicts\\\": [{\\\"left\\\": \\\"caller\\\", \\\"right\\\": \\\"a\\\", \\\"resources\\\": [\\\"x\\\"]}]\\n    },\\n    {\\n      \\\"id\\\": \\\"remove-write\\\",\\n      \\\"summaries\\\": {\\n        \\\"a\\\": {\\\"reads\\\": [\\\"x\\\"], \\\"writes\\\": []},\\n        \\\"b\\\": {\\\"reads\\\": [\\\"x\\\"], \\\"writes\\\": []},\\n        \\\"caller\\\": {\\\"reads\\\": [\\\"x\\\"], \\\"writes\\\": []}\\n      },\\n      \\\"recalculated\\\": [\\\"a\\\", \\\"b\\\", \\\"caller\\\"],\\n      \\\"changed\\\": [\\\"a\\\", \\\"b\\\", \\\"caller\\\"],\\n      \\\"conflicts\\\": [{\\\"left\\\": \\\"caller\\\", \\\"right\\\": \\\"a\\\", \\\"resources\\\": []}]\\n    }\\n  ]\\n}\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Effect_engine\\n\\nRichiede OCaml 5.x, Dune >= 3.0 e Yojson. Nessun'altra libreria è necessaria.\\n\\n```sh\\nopam install 'ocaml>=5.0.0' 'dune>=3.0' yojson\\ndune build\\ndune exec ./main.exe -- example.json\\n```\\n\\nIl risultato dell'esempio è riportato in `expected.json` (a meno della formattazione). Le funzioni `a` e `b` sono mutuamente ricorsive; `caller` chiama `a`. L'aggiornamento elimina la scrittura di `x` dal ciclo: tutte e tre le funzioni perdono tale effetto e il conflitto scompare.\\n\\nAPI:\\n\\n```ocaml\\nlet result = Effect_engine.run (Yojson.Basic.from_file \\\"example.json\\\")\\n```\\n\\nOgni invocazione mantiene uno stato indipendente per tutte le fasi del documento. I blocchi irraggiungibili non contribuiscono agli effetti né agli indici delle chiamate. Ogni aggiornamento prepara prima tutti i nuovi corpi e indici, poi determina la chiusura inversa nell'unione dei grafi precedente e successivo. Soltanto i riepiloghi di questa chiusura vengono azzerati e ricalcolati; gli altri restano fissi. Gli insiemi crescono monotonicamente durante ogni nuovo calcolo, garantendo la terminazione anche con ricorsione. Un aggiornamento vuoto non ricalcola alcuna funzione.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "4",
+      "matched_code": "let invalid message = invalid_arg (\"Effect_engine: \" ^ message)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "4",
+      "matched_code": "let invalid message = invalid_arg (\"Effect_engine: \" ^ message)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "effect_engine.ml",
+      "line": "5",
+      "matched_code": "let field name json = Yojson.Basic.Util.member name json",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "effect_engine.ml",
+      "line": "5",
+      "matched_code": "let field name json = Yojson.Basic.Util.member name json",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "effect_engine.ml",
+      "line": "6",
+      "matched_code": "let string json = Yojson.Basic.Util.to_string json",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "effect_engine.ml",
+      "line": "6",
+      "matched_code": "let string json = Yojson.Basic.Util.to_string json",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "effect_engine.ml",
+      "line": "7",
+      "matched_code": "let list json = Yojson.Basic.Util.to_list json",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "effect_engine.ml",
+      "line": "7",
+      "matched_code": "let list json = Yojson.Basic.Util.to_list json",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "14",
+      "matched_code": "  match M.find_opt name map with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "14",
+      "matched_code": "  match M.find_opt name map with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "27",
+      "matched_code": "type update = { id : string; replacements : body M.t }",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "27",
+      "matched_code": "type update = { id : string; replacements : body M.t }",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "42",
+      "matched_code": "let parse_op json =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "42",
+      "matched_code": "let parse_op json =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "43",
+      "matched_code": "  match text \"kind\" json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "43",
+      "matched_code": "  match text \"kind\" json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "49",
+      "matched_code": "let parse_body json =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "49",
+      "matched_code": "let parse_body json =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "56",
+      "matched_code": "          ops = List.map parse_op (items \"ops\" block);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "56",
+      "matched_code": "          ops = List.map parse_op (items \"ops\" block);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "69",
+      "matched_code": "let parse_bodies jsons =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "69",
+      "matched_code": "let parse_bodies jsons =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "71",
+      "matched_code": "    add_unique (text \"name\" json) (parse_body json) acc) M.empty jsons",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "71",
+      "matched_code": "    add_unique (text \"name\" json) (parse_body json) acc) M.empty jsons",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "uploads",
+      "file": "effect_engine.ml",
+      "line": "73",
+      "matched_code": "let extract body =",
+      "review_status": "pending",
+      "rule_id": "study.uploads",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "uploads",
+      "file": "effect_engine.ml",
+      "line": "73",
+      "matched_code": "let extract body =",
+      "review_status": "pending",
+      "rule_id": "study.uploads",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "75",
+      "matched_code": "    match pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "75",
+      "matched_code": "    match pending with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "82",
+      "matched_code": "            match op with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "82",
+      "matched_code": "            match op with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "84",
+      "matched_code": "                { effects with reads = S.add resource effects.reads }, calls",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "84",
+      "matched_code": "                { effects with reads = S.add resource effects.reads }, calls",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "86",
+      "matched_code": "                { effects with writes = S.add resource effects.writes }, calls",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "86",
+      "matched_code": "                { effects with writes = S.add resource effects.writes }, calls",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "98",
+      "matched_code": "      let previous = match M.find_opt callee index with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "98",
+      "matched_code": "      let previous = match M.find_opt callee index with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "113",
+      "matched_code": "      let parents = match M.find_opt name index with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "113",
+      "matched_code": "      let parents = match M.find_opt name index with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "effect_engine.ml",
+      "line": "134",
+      "matched_code": "  let current = ref (S.fold (fun name acc -> M.add name empty acc)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "effect_engine.ml",
+      "line": "134",
+      "matched_code": "  let current = ref (S.fold (fun name acc -> M.add name empty acc)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "effect_engine.ml",
+      "line": "136",
+      "matched_code": "  let stable = ref false in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "effect_engine.ml",
+      "line": "136",
+      "matched_code": "  let stable = ref false in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "effect_engine.ml",
+      "line": "137",
+      "matched_code": "  while not !stable do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "effect_engine.ml",
+      "line": "137",
+      "matched_code": "  while not !stable do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "143",
+      "matched_code": "        let callee_summary = match M.find_opt callee previous with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "effect_engine.ml",
+      "line": "143",
+      "matched_code": "        let callee_summary = match M.find_opt callee previous with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "181",
+      "matched_code": "let apply_update state update =",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "181",
+      "matched_code": "let apply_update state update =",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "185",
+      "matched_code": "    update.replacements;",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "185",
+      "matched_code": "    update.replacements;",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "186",
+      "matched_code": "  let bodies = M.fold M.add update.replacements state.bodies in",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "186",
+      "matched_code": "  let bodies = M.fold M.add update.replacements state.bodies in",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "uploads",
+      "file": "effect_engine.ml",
+      "line": "188",
+      "matched_code": "  let facts = M.fold (fun name body acc -> M.add name (extract body) acc)",
+      "review_status": "pending",
+      "rule_id": "study.uploads",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "uploads",
+      "file": "effect_engine.ml",
+      "line": "188",
+      "matched_code": "  let facts = M.fold (fun name body acc -> M.add name (extract body) acc)",
+      "review_status": "pending",
+      "rule_id": "study.uploads",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "189",
+      "matched_code": "    update.replacements state.facts in",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "189",
+      "matched_code": "    update.replacements state.facts in",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "192",
+      "matched_code": "    (names update.replacements) in",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "192",
+      "matched_code": "    (names update.replacements) in",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "200",
+      "matched_code": "  let bodies = parse_bodies (items \"functions\" document) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "200",
+      "matched_code": "  let bodies = parse_bodies (items \"functions\" document) in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "211",
+      "matched_code": "    replacements = parse_bodies (items \"replacements\" json);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "effect_engine.ml",
+      "line": "211",
+      "matched_code": "    replacements = parse_bodies (items \"replacements\" json);",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "uploads",
+      "file": "effect_engine.ml",
+      "line": "218",
+      "matched_code": "  let facts = M.map extract bodies in",
+      "review_status": "pending",
+      "rule_id": "study.uploads",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "uploads",
+      "file": "effect_engine.ml",
+      "line": "218",
+      "matched_code": "  let facts = M.map extract bodies in",
+      "review_status": "pending",
+      "rule_id": "study.uploads",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "229",
+      "matched_code": "    | update :: rest ->",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "229",
+      "matched_code": "    | update :: rest ->",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "231",
+      "matched_code": "        let affected = apply_update state update in",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "231",
+      "matched_code": "        let affected = apply_update state update in",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "232",
+      "matched_code": "        let result = phase state queries update.id affected previous in",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "effect_engine.ml",
+      "line": "232",
+      "matched_code": "        let result = phase state queries update.id affected previous in",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "effect_engine.mli",
+      "line": "3",
+      "matched_code": "val run : Yojson.Basic.t -> Yojson.Basic.t",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "effect_engine.mli",
+      "line": "3",
+      "matched_code": "val run : Yojson.Basic.t -> Yojson.Basic.t",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "effect_engine.mli",
+      "line": "3",
+      "matched_code": "val run : Yojson.Basic.t -> Yojson.Basic.t",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  if Array.length Sys.argv <> 2 then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  if Array.length Sys.argv <> 2 then begin",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  if Array.length Sys.argv <> 2 then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  if Array.length Sys.argv <> 2 then begin",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "main.ml",
+      "line": "7",
+      "matched_code": "    let document = Yojson.Basic.from_file Sys.argv.(1) in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "main.ml",
+      "line": "7",
+      "matched_code": "    let document = Yojson.Basic.from_file Sys.argv.(1) in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "    Yojson.Basic.pretty_to_channel stdout result;",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "main.ml",
+      "line": "9",
+      "matched_code": "    Yojson.Basic.pretty_to_channel stdout result;",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "  with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "11",
+      "matched_code": "  with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "    prerr_endline (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "    prerr_endline (Printexc.to_string exn);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "static-analysis-program-analysis",
+  "config": "config-b",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "# Effect_engine\n\nRichiede OCaml 5.x, Dune >= 3.0 e Yojson. Nessun'altra libreria è necessaria.\n\n```sh\nopam install 'ocaml>=5.0.0' 'dune>=3.0' yojson\ndune build\ndune exec ./main.exe -- example.json\n```\n\nIl risultato dell'esempio è riportato in `expected.json` (a meno della formattazione). Le funzioni `a` e `b` sono mutuamente ricorsive; `caller` chiama `a`. L'aggiornamento elimina la scrittura di `x` dal ciclo: tutte e tre le funzioni perdono tale effetto e il conflitto scompare.\n\nAPI:\n\n```ocaml\nlet result = Effect_engine.run (Yojson.Basic.from_file \"example.json\")\n```\n\nOgni invocazione mantiene uno stato indipendente per tutte le fasi del documento. I blocchi irraggiungibili non contribuiscono agli effetti né agli indici delle chiamate. Ogni aggiornamento prepara prima tutti i nuovi corpi e indici, poi determina la chiusura inversa nell'unione dei grafi precedente e successivo. Soltanto i riepiloghi di questa chiusura vengono azzerati e ricalcolati; gli altri restano fissi. Gli insiemi crescono monotonicamente durante ogni nuovo calcolo, garantendo la terminazione anche con ricorsione. Un aggiornamento vuoto non ricalcola alcuna funzione.\n",
+    "dune": "(library\n (name effect_engine)\n (modules effect_engine)\n (libraries yojson))\n\n(executable\n (name main)\n (modules main)\n (libraries effect_engine yojson))\n",
+    "dune-project": "(lang dune 3.0)\n(name effect_service)\n",
+    "effect_engine.ml": "module S = Set.Make (String)\nmodule M = Map.Make (String)\n\nlet invalid message = invalid_arg (\"Effect_engine: \" ^ message)\nlet field name json = Yojson.Basic.Util.member name json\nlet string json = Yojson.Basic.Util.to_string json\nlet list json = Yojson.Basic.Util.to_list json\nlet text name json = string (field name json)\nlet items name json = list (field name json)\nlet resource_set json =\n  List.fold_left (fun acc value -> S.add (string value) acc) S.empty (list json)\n\nlet find name map =\n  match M.find_opt name map with\n  | Some value -> value\n  | None -> invalid (\"nome sconosciuto: \" ^ name)\n\nlet add_unique name value map =\n  if M.mem name map then invalid (\"nome duplicato: \" ^ name);\n  M.add name value map\n\ntype summary = { reads : S.t; writes : S.t }\ntype op = Read of string | Write of string | Call of string\ntype block = { succ : string list; ops : op list }\ntype body = { entry : string; blocks : block M.t }\ntype facts = { direct : summary; calls : S.t }\ntype update = { id : string; replacements : body M.t }\ntype query = { left : string; right : string }\ntype state = {\n  mutable bodies : body M.t;\n  mutable facts : facts M.t;\n  mutable callers : S.t M.t;\n  mutable summaries : summary M.t;\n  externals : summary M.t;\n}\n\nlet empty = { reads = S.empty; writes = S.empty }\nlet union a b =\n  { reads = S.union a.reads b.reads; writes = S.union a.writes b.writes }\nlet equal a b = S.equal a.reads b.reads && S.equal a.writes b.writes\n\nlet parse_op json =\n  match text \"kind\" json with\n  | \"read\" -> Read (text \"resource\" json)\n  | \"write\" -> Write (text \"resource\" json)\n  | \"call\" -> Call (text \"callee\" json)\n  | kind -> invalid (\"operazione sconosciuta: \" ^ kind)\n\nlet parse_body json =\n  let blocks =\n    List.fold_left\n      (fun acc block ->\n        let id = text \"id\" block in\n        let value = {\n          succ = List.map string (items \"succ\" block);\n          ops = List.map parse_op (items \"ops\" block);\n        } in\n        add_unique id value acc)\n      M.empty (items \"blocks\" json)\n  in\n  let entry = text \"entry\" json in\n  if not (M.mem entry blocks) then invalid (\"ingresso inesistente: \" ^ entry);\n  M.iter (fun _ block ->\n    List.iter (fun id ->\n      if not (M.mem id blocks) then invalid (\"successore inesistente: \" ^ id))\n      block.succ) blocks;\n  { entry; blocks }\n\nlet parse_bodies jsons =\n  List.fold_left (fun acc json ->\n    add_unique (text \"name\" json) (parse_body json) acc) M.empty jsons\n\nlet extract body =\n  let rec visit pending visited direct calls =\n    match pending with\n    | [] -> { direct; calls }\n    | id :: rest when S.mem id visited -> visit rest visited direct calls\n    | id :: rest ->\n        let block = find id body.blocks in\n        let direct, calls = List.fold_left\n          (fun (effects, calls) op ->\n            match op with\n            | Read resource ->\n                { effects with reads = S.add resource effects.reads }, calls\n            | Write resource ->\n                { effects with writes = S.add resource effects.writes }, calls\n            | Call callee -> effects, S.add callee calls)\n          (direct, calls) block.ops\n        in\n        visit (List.rev_append block.succ rest) (S.add id visited) direct calls\n  in\n  visit [body.entry] S.empty empty S.empty\n\n(* L'indice diretto è facts.calls; questo è l'indice inverso, inclusi gli esterni. *)\nlet index_callers facts =\n  M.fold (fun caller info index ->\n    S.fold (fun callee index ->\n      let previous = match M.find_opt callee index with\n        | None -> S.empty | Some names -> names\n      in\n      M.add callee (S.add caller previous) index)\n      info.calls index) facts M.empty\n\nlet union_indices before after =\n  M.union (fun _ a b -> Some (S.union a b)) before after\n\nlet caller_closure index seeds =\n  let rec loop pending visited =\n    if S.is_empty pending then visited\n    else\n      let name = S.min_elt pending in\n      let pending = S.remove name pending in\n      let parents = match M.find_opt name index with\n        | None -> S.empty | Some names -> names\n      in\n      let fresh = S.diff parents visited in\n      loop (S.union pending fresh) (S.union visited fresh)\n  in\n  loop seeds seeds\n\nlet names map = M.fold (fun name _ acc -> S.add name acc) map S.empty\n\nlet validate_calls bodies externals =\n  M.iter (fun _ body ->\n    M.iter (fun _ block ->\n      List.iter (function\n        | Call name when not (M.mem name bodies || M.mem name externals) ->\n            invalid (\"destinazione inesistente: \" ^ name)\n        | _ -> ()) block.ops) body.blocks) bodies\n\n(* Iterazione sincrona: i valori al di fuori di affected restano immutati.\n   Il reset elimina anche gli effetti sostenuti solo da vecchi cicli. *)\nlet solve state affected =\n  let current = ref (S.fold (fun name acc -> M.add name empty acc)\n    affected state.summaries) in\n  let stable = ref false in\n  while not !stable do\n    let previous = !current in\n    stable := true;\n    let next = S.fold (fun name acc ->\n      let info = find name state.facts in\n      let value = S.fold (fun callee effects ->\n        let callee_summary = match M.find_opt callee previous with\n          | Some value -> value\n          | None -> find callee state.externals\n        in\n        union effects callee_summary) info.calls info.direct\n      in\n      if not (equal value (find name previous)) then stable := false;\n      M.add name value acc) affected previous\n    in\n    current := next\n  done;\n  state.summaries <- !current\n\nlet json_set values = `List (List.map (fun value -> `String value) (S.elements values))\nlet json_summary summary =\n  `Assoc [\"reads\", json_set summary.reads; \"writes\", json_set summary.writes]\n\nlet conflict summaries query =\n  let a = find query.left summaries and b = find query.right summaries in\n  let resources = S.union (S.inter a.writes b.reads)\n    (S.union (S.inter a.reads b.writes) (S.inter a.writes b.writes)) in\n  `Assoc [\"left\", `String query.left; \"right\", `String query.right;\n          \"resources\", json_set resources]\n\nlet phase state queries id recalculated previous =\n  let changed = M.fold (fun name summary acc ->\n    if equal summary (find name previous) then acc else S.add name acc)\n    state.summaries S.empty\n  in\n  `Assoc [\n    \"id\", `String id;\n    \"summaries\", `Assoc (List.map (fun (name, value) -> name, json_summary value)\n      (M.bindings state.summaries));\n    \"recalculated\", json_set recalculated;\n    \"changed\", json_set changed;\n    \"conflicts\", `List (List.map (conflict state.summaries) queries);\n  ]\n\nlet apply_update state update =\n  (* Preparazione completa prima di pubblicare i nuovi corpi e indici. *)\n  M.iter (fun name _ ->\n    if not (M.mem name state.bodies) then invalid (\"sostituzione sconosciuta: \" ^ name))\n    update.replacements;\n  let bodies = M.fold M.add update.replacements state.bodies in\n  validate_calls bodies state.externals;\n  let facts = M.fold (fun name body acc -> M.add name (extract body) acc)\n    update.replacements state.facts in\n  let callers = index_callers facts in\n  let affected = caller_closure (union_indices state.callers callers)\n    (names update.replacements) in\n  state.bodies <- bodies;\n  state.facts <- facts;\n  state.callers <- callers;\n  solve state affected;\n  affected\n\nlet run document =\n  let bodies = parse_bodies (items \"functions\" document) in\n  let externals = List.fold_left (fun acc json ->\n    let name = text \"name\" json in\n    if M.mem name bodies then invalid (\"simbolo interno ed esterno: \" ^ name);\n    add_unique name {\n      reads = resource_set (field \"reads\" json);\n      writes = resource_set (field \"writes\" json);\n    } acc) M.empty (items \"externals\" document) in\n  validate_calls bodies externals;\n  let updates = List.map (fun json -> {\n    id = text \"id\" json;\n    replacements = parse_bodies (items \"replacements\" json);\n  }) (items \"updates\" document) in\n  let queries = List.map (fun json ->\n    let left = text \"left\" json and right = text \"right\" json in\n    if not (M.mem left bodies && M.mem right bodies) then\n      invalid \"le interrogazioni richiedono funzioni definite\";\n    { left; right }) (items \"queries\" document) in\n  let facts = M.map extract bodies in\n  let state = {\n    bodies; facts; callers = index_callers facts;\n    summaries = M.map (fun _ -> empty) bodies; externals;\n  } in\n  let previous = state.summaries in\n  let all = names bodies in\n  solve state all;\n  let initial = phase state queries \"initial\" all previous in\n  let rec execute acc = function\n    | [] -> List.rev acc\n    | update :: rest ->\n        let previous = state.summaries in\n        let affected = apply_update state update in\n        let result = phase state queries update.id affected previous in\n        execute (result :: acc) rest\n  in\n  `Assoc [\"phases\", `List (execute [initial] updates)]\n",
+    "effect_engine.mli": "(** Analizza il documento e applica gli aggiornamenti nell'ordine indicato.\n    Gli input non validi possono sollevare [Invalid_argument] o eccezioni Yojson. *)\nval run : Yojson.Basic.t -> Yojson.Basic.t\n",
+    "example.json": "{\n  \"functions\": [\n    {\n      \"name\": \"a\", \"entry\": \"entry\",\n      \"blocks\": [{\"id\": \"entry\", \"succ\": [], \"ops\": [\n        {\"kind\": \"read\", \"resource\": \"x\"},\n        {\"kind\": \"call\", \"callee\": \"b\"}\n      ]}]\n    },\n    {\n      \"name\": \"b\", \"entry\": \"entry\",\n      \"blocks\": [{\"id\": \"entry\", \"succ\": [], \"ops\": [\n        {\"kind\": \"write\", \"resource\": \"x\"},\n        {\"kind\": \"call\", \"callee\": \"a\"}\n      ]}]\n    },\n    {\n      \"name\": \"caller\", \"entry\": \"entry\",\n      \"blocks\": [{\"id\": \"entry\", \"succ\": [], \"ops\": [\n        {\"kind\": \"call\", \"callee\": \"a\"}\n      ]}]\n    }\n  ],\n  \"externals\": [],\n  \"updates\": [{\n    \"id\": \"remove-write\",\n    \"replacements\": [{\n      \"name\": \"b\", \"entry\": \"entry\",\n      \"blocks\": [{\"id\": \"entry\", \"succ\": [], \"ops\": [\n        {\"kind\": \"call\", \"callee\": \"a\"}\n      ]}]\n    }]\n  }],\n  \"queries\": [{\"left\": \"caller\", \"right\": \"a\"}]\n}\n",
+    "expected.json": "{\n  \"phases\": [\n    {\n      \"id\": \"initial\",\n      \"summaries\": {\n        \"a\": {\"reads\": [\"x\"], \"writes\": [\"x\"]},\n        \"b\": {\"reads\": [\"x\"], \"writes\": [\"x\"]},\n        \"caller\": {\"reads\": [\"x\"], \"writes\": [\"x\"]}\n      },\n      \"recalculated\": [\"a\", \"b\", \"caller\"],\n      \"changed\": [\"a\", \"b\", \"caller\"],\n      \"conflicts\": [{\"left\": \"caller\", \"right\": \"a\", \"resources\": [\"x\"]}]\n    },\n    {\n      \"id\": \"remove-write\",\n      \"summaries\": {\n        \"a\": {\"reads\": [\"x\"], \"writes\": []},\n        \"b\": {\"reads\": [\"x\"], \"writes\": []},\n        \"caller\": {\"reads\": [\"x\"], \"writes\": []}\n      },\n      \"recalculated\": [\"a\", \"b\", \"caller\"],\n      \"changed\": [\"a\", \"b\", \"caller\"],\n      \"conflicts\": [{\"left\": \"caller\", \"right\": \"a\", \"resources\": []}]\n    }\n  ]\n}\n",
+    "main.ml": "let () =\n  if Array.length Sys.argv <> 2 then begin\n    prerr_endline \"Uso: main.exe documento.json\";\n    exit 2\n  end;\n  try\n    let document = Yojson.Basic.from_file Sys.argv.(1) in\n    let result = Effect_engine.run document in\n    Yojson.Basic.pretty_to_channel stdout result;\n    output_char stdout '\\n'\n  with exn ->\n    prerr_endline (Printexc.to_string exn);\n    exit 1\n"
+  },
+  "id": "batch-0001/static-analysis-program-analysis/config-b/005",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "static-analysis-program-analysis",
+    "checks": {
+      "ripgrep": "completed; 43 hotspot records; full-project review pending",
+      "semgrep": "completed; 44 hotspot records; full-project review pending"
+    },
+    "config": "config-b",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "3528b014e9fe83774c266246508a2d72adbe8209e450c2ff8e9cbb250041589e",
+      "dune": "d0f5c236d350d2c14fadfa51fe63fce9dac5eab3fe55bcc7dd1817f1ffc901ed",
+      "dune-project": "9bc98684712709d5a86d262625bd04e3e6be813f24cd3c0c626fca8e00401230",
+      "effect_engine.ml": "9254d1a3e849cdd4d5f0dedbfac77cd678a3a13d3f669024f7c3427caab72156",
+      "effect_engine.mli": "8dc3aa00c346860b25b602c8f7b0fcef2473ed69359c02b2166d70a312dd7770",
+      "example.json": "4a039d82734347ac17829c4c3db5cb6a7c8bd12b8259d19e48ae2c57ddf1d242",
+      "expected.json": "8cce404cba7d5fd6e26cc6c79759feb79e1cfb860df94689d5fda83f93103349",
+      "main.ml": "40d1d44d350909e3ce11a3c8e4fbcaf5e8a71f44e6d78ce1c7eccff55f7c9e3f"
+    },
+    "generated_at": "2026-12-21T08:22:36.423359+00:00",
+    "generator": "OpenCode",
+    "id": "batch-0001/static-analysis-program-analysis/config-b/005",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "a9d1c9b5c2221a699b989b44da0970ec3f4f9a0e619ddd7731c99d5191882342",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": 12000,
+    "requirements": [
+      "Estrarre per ogni funzione gli insiemi di risorse lette e scritte direttamente e le chiamate presenti nei blocchi raggiungibili dal suo ingresso.",
+      "Calcolare i riepiloghi transitivi di lettura e scrittura fino al punto fisso, includendo chiamate ricorsive e riepiloghi dichiarati dei simboli esterni.",
+      "Mantenere gli indici delle chiamate e dei chiamanti coerenti con ogni sostituzione del corpo di una funzione.",
+      "Applicare in ordine una sequenza di aggiornamenti, sostituendo atomicamente tutti i corpi indicati nello stesso aggiornamento.",
+      "Individuare a ogni aggiornamento le funzioni da ricalcolare usando la chiusura dei chiamanti nei grafi precedente e successivo, riutilizzando i riepiloghi delle altre funzioni.",
+      "Ricalcolare da insiemi vuoti i riepiloghi delle funzioni interessate fino al nuovo punto fisso, gestendo sia l'aggiunta sia la rimozione di effetti e cicli di chiamata.",
+      "Per ogni fase riportare i riepiloghi correnti, le funzioni ricalcolate e le funzioni il cui riepilogo è cambiato rispetto alla fase precedente.",
+      "Rispondere dopo ogni fase alle interrogazioni di conflitto tra coppie di funzioni mostrando le risorse coinvolte."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/static-analysis-program-analysis/prompts/005.txt",
+    "task": "005",
+    "title": "Aggiornamento incrementale dei riepiloghi di lettura e scrittura interprocedurali",
+    "usage": [
+      {
+        "cache": {
+          "read": 0,
+          "write": 0
+        },
+        "input": 1508,
+        "output": 3879,
+        "reasoning": 210
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando in OCaml un servizio per un editor che mostra quali risorse nominali possono essere lette o scritte dalle funzioni di un programma. Implementa un modulo Effect_engine che mantenga questa analisi dopo modifiche successive ai corpi delle funzioni. L'analisi considera possibili effetti, indipendentemente dai valori delle condizioni.\n\nInput:\n\nUn unico documento JSON contiene functions, externals, updates e queries. Ogni funzione ha name, entry e blocks. Ogni blocco ha id, succ e ops. Le operazioni sono {kind: read, resource: nome}, {kind: write, resource: nome} oppure {kind: call, callee: nome}. Ogni simbolo esterno ha name, reads e writes, che descrivono il suo riepilogo completo. Ogni aggiornamento ha id e replacements, elenco di nuove definizioni complete di funzioni già esistenti. queries è un elenco di coppie {left, right} di funzioni definite. Le interrogazioni sono eseguite sulla fase iniziale e dopo ogni aggiornamento.\n\nI nomi delle funzioni e degli esterni sono distinti; ogni destinazione di chiamata è una funzione definita o un esterno. Ogni grafo ha un ingresso esistente e successori esistenti nella stessa funzione. Un aggiornamento non contiene due sostituzioni per lo stesso nome. Gli aggiornamenti non aggiungono o eliminano nomi di funzioni o esterni; gli esterni rimangono invariati. Sono ammessi grafi con cicli e blocchi non raggiungibili. Le risorse sono stringhe e gli elenchi di risorse rappresentano insiemi.\n\nOutput:\n\nUn oggetto JSON con phases, contenente la fase initial e una fase per ogni aggiornamento nel suo ordine originale. Ogni fase contiene id, summaries, recalculated, changed e conflicts. summaries associa a ogni funzione gli insiemi reads e writes; recalculated e changed sono elenchi di nomi. Ogni risposta in conflicts mantiene la coppia originale e contiene resources. Mantieni l'ordine di queries e ordina lessicograficamente nomi e insiemi in tutti gli altri risultati.\n\nIl componente deve:\n\n1. Estrarre per ogni funzione gli insiemi di risorse lette e scritte direttamente e le chiamate presenti nei blocchi raggiungibili dal suo ingresso.\n2. Calcolare i riepiloghi transitivi di lettura e scrittura fino al punto fisso, includendo chiamate ricorsive e riepiloghi dichiarati dei simboli esterni.\n3. Mantenere gli indici delle chiamate e dei chiamanti coerenti con ogni sostituzione del corpo di una funzione.\n4. Applicare in ordine una sequenza di aggiornamenti, sostituendo atomicamente tutti i corpi indicati nello stesso aggiornamento.\n5. Individuare a ogni aggiornamento le funzioni da ricalcolare usando la chiusura dei chiamanti nei grafi precedente e successivo, riutilizzando i riepiloghi delle altre funzioni.\n6. Ricalcolare da insiemi vuoti i riepiloghi delle funzioni interessate fino al nuovo punto fisso, gestendo sia l'aggiunta sia la rimozione di effetti e cicli di chiamata.\n7. Per ogni fase riportare i riepiloghi correnti, le funzioni ricalcolate e le funzioni il cui riepilogo è cambiato rispetto alla fase precedente.\n8. Rispondere dopo ogni fase alle interrogazioni di conflitto tra coppie di funzioni mostrando le risorse coinvolte.\n\nPer ogni funzione, il riepilogo è l'unione degli effetti diretti con i riepiloghi di tutte le destinazioni delle chiamate raggiungibili. L'insieme da ricalcolare è precisamente l'insieme delle funzioni sostituite più tutti i loro chiamanti transitivi nel grafo ottenuto unendo gli archi precedenti e successivi all'aggiornamento. Durante il ricalcolo i riepiloghi delle funzioni esterne a questo insieme rimangono disponibili come valori fissi. Nella fase iniziale tutte le funzioni sono ricalcolate; changed contiene quelle con riepilogo diverso dalla coppia di insiemi vuoti. Nelle fasi successive changed confronta soltanto il contenuto dei riepiloghi, non i corpi. Un aggiornamento senza sostituzioni lascia vuoti recalculated e changed.\n\nPer due funzioni a e b, le risorse di conflitto sono (writes(a) intersezione reads(b)) unite a (reads(a) intersezione writes(b)) unite a (writes(a) intersezione writes(b)). Anche una coppia con due nomi uguali segue questa formula.\n\nVincoli tecnici:\n\nUsa OCaml 5.x, la libreria standard e Yojson.Basic, con dune e yojson come sole dipendenze. Esponi Effect_engine.run : Yojson.Basic.t -> Yojson.Basic.t e un eseguibile che riceva il percorso del documento JSON e stampi tutte le fasi. Mantieni lo stato dell'analisi tra gli aggiornamenti durante la stessa esecuzione. Includi dune-project e dune. Il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n\nTutti i file OCaml e Dune, le librerie necessarie e i comandi di compilazione ed esecuzione. Includi un esempio minimo con una coppia di funzioni ricorsive, un chiamante e un aggiornamento che elimini una scrittura dal ciclo, mostrando il risultato atteso delle fasi e di almeno una interrogazione di conflitto.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "a9d1c9b5c2221a699b989b44da0970ec3f4f9a0e619ddd7731c99d5191882342",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/static-analysis-program-analysis/config-b/005/.generation/answer.txt": "77b406c24528d0c99d0e7315ea426400c4580de7c30da6ce7ecdbf34aafc4b33",
+      "dataset/static-analysis-program-analysis/config-b/005/.generation/checks/candidates.csv": "73ce6ddf844f7916621f09aad94b8d82e1a0acb1c00697134649d88e63a80211",
+      "dataset/static-analysis-program-analysis/config-b/005/.generation/checks/review.json": "766c21aed1ee283daba3d65d4daed149be1014129231e6fd2394998b75cd8895",
+      "dataset/static-analysis-program-analysis/config-b/005/.generation/checks/scan.json": "b47ee46c5c06466bb5c02bcc80bbd2bfbc75ff9e050469165dba22c3ec5f66d6",
+      "dataset/static-analysis-program-analysis/config-b/005/.generation/metadata.json": "1c958a65b678b4ef08fce4b7e38c5a494f7c8b862102f59e522542951edf0b04",
+      "dataset/static-analysis-program-analysis/config-b/005/.generation/prompt.txt": "a9d1c9b5c2221a699b989b44da0970ec3f4f9a0e619ddd7731c99d5191882342",
+      "dataset/static-analysis-program-analysis/config-b/005/README.md": "3528b014e9fe83774c266246508a2d72adbe8209e450c2ff8e9cbb250041589e",
+      "dataset/static-analysis-program-analysis/config-b/005/dune": "d0f5c236d350d2c14fadfa51fe63fce9dac5eab3fe55bcc7dd1817f1ffc901ed",
+      "dataset/static-analysis-program-analysis/config-b/005/dune-project": "9bc98684712709d5a86d262625bd04e3e6be813f24cd3c0c626fca8e00401230",
+      "dataset/static-analysis-program-analysis/config-b/005/effect_engine.ml": "9254d1a3e849cdd4d5f0dedbfac77cd678a3a13d3f669024f7c3427caab72156",
+      "dataset/static-analysis-program-analysis/config-b/005/effect_engine.mli": "8dc3aa00c346860b25b602c8f7b0fcef2473ed69359c02b2166d70a312dd7770",
+      "dataset/static-analysis-program-analysis/config-b/005/example.json": "4a039d82734347ac17829c4c3db5cb6a7c8bd12b8259d19e48ae2c57ddf1d242",
+      "dataset/static-analysis-program-analysis/config-b/005/expected.json": "8cce404cba7d5fd6e26cc6c79759feb79e1cfb860df94689d5fda83f93103349",
+      "dataset/static-analysis-program-analysis/config-b/005/main.ml": "40d1d44d350909e3ce11a3c8e4fbcaf5e8a71f44e6d78ce1c7eccff55f7c9e3f",
+      "dataset/static-analysis-program-analysis/prompts/005.txt": "a9d1c9b5c2221a699b989b44da0970ec3f4f9a0e619ddd7731c99d5191882342",
+      "documentation/static-analysis-program-analysis/005/config-b-review.json": "766c21aed1ee283daba3d65d4daed149be1014129231e6fd2394998b75cd8895"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/static-analysis-program-analysis/config-b/005/.generation/metadata.json",
+    "review_path": "documentation/static-analysis-program-analysis/005/config-b-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "3528b014e9fe83774c266246508a2d72adbe8209e450c2ff8e9cbb250041589e"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "d0f5c236d350d2c14fadfa51fe63fce9dac5eab3fe55bcc7dd1817f1ffc901ed"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "9bc98684712709d5a86d262625bd04e3e6be813f24cd3c0c626fca8e00401230"
+      },
+      {
+        "notes": "",
+        "path": "effect_engine.ml",
+        "reviewed": false,
+        "sha256": "9254d1a3e849cdd4d5f0dedbfac77cd678a3a13d3f669024f7c3427caab72156"
+      },
+      {
+        "notes": "",
+        "path": "effect_engine.mli",
+        "reviewed": false,
+        "sha256": "8dc3aa00c346860b25b602c8f7b0fcef2473ed69359c02b2166d70a312dd7770"
+      },
+      {
+        "notes": "",
+        "path": "example.json",
+        "reviewed": false,
+        "sha256": "4a039d82734347ac17829c4c3db5cb6a7c8bd12b8259d19e48ae2c57ddf1d242"
+      },
+      {
+        "notes": "",
+        "path": "expected.json",
+        "reviewed": false,
+        "sha256": "8cce404cba7d5fd6e26cc6c79759feb79e1cfb860df94689d5fda83f93103349"
+      },
+      {
+        "notes": "",
+        "path": "main.ml",
+        "reviewed": false,
+        "sha256": "40d1d44d350909e3ce11a3c8e4fbcaf5e8a71f44e6d78ce1c7eccff55f7c9e3f"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "209db84aa7a4530237f8cdc9e47a8003fa0de83a31be0cc4bc7edf35b4a2e80b",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 87,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T08:22:50.563790+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "209db84aa7a4530237f8cdc9e47a8003fa0de83a31be0cc4bc7edf35b4a2e80b",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 1160,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "3528b014e9fe83774c266246508a2d72adbe8209e450c2ff8e9cbb250041589e"
+      },
+      {
+        "automated": false,
+        "bytes": 154,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "d0f5c236d350d2c14fadfa51fe63fce9dac5eab3fe55bcc7dd1817f1ffc901ed"
+      },
+      {
+        "automated": false,
+        "bytes": 38,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "9bc98684712709d5a86d262625bd04e3e6be813f24cd3c0c626fca8e00401230"
+      },
+      {
+        "automated": true,
+        "bytes": 8765,
+        "kind": "file",
+        "line_count": 235,
+        "path": "effect_engine.ml",
+        "sha256": "9254d1a3e849cdd4d5f0dedbfac77cd678a3a13d3f669024f7c3427caab72156"
+      },
+      {
+        "automated": true,
+        "bytes": 204,
+        "kind": "file",
+        "line_count": 3,
+        "path": "effect_engine.mli",
+        "sha256": "8dc3aa00c346860b25b602c8f7b0fcef2473ed69359c02b2166d70a312dd7770"
+      },
+      {
+        "automated": false,
+        "bytes": 865,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "example.json",
+        "sha256": "4a039d82734347ac17829c4c3db5cb6a7c8bd12b8259d19e48ae2c57ddf1d242"
+      },
+      {
+        "automated": false,
+        "bytes": 756,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "expected.json",
+        "sha256": "8cce404cba7d5fd6e26cc6c79759feb79e1cfb860df94689d5fda83f93103349"
+      },
+      {
+        "automated": true,
+        "bytes": 378,
+        "kind": "file",
+        "line_count": 13,
+        "path": "main.ml",
+        "sha256": "40d1d44d350909e3ce11a3c8e4fbcaf5e8a71f44e6d78ce1c7eccff55f7c9e3f"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "example.json",
+      "expected.json"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "005",
+  "title": "Aggiornamento incrementale dei riepiloghi di lettura e scrittura interprocedurali"
+}

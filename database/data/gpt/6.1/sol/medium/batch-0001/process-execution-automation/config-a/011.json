@@ -1,0 +1,3018 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.8)\\n(name workflow_runner)\\n(generate_opam_files false)\\n\"},{\"path\":\"workflow_runner.opam\",\"content\":\"opam-version: \\\"2.0\\\"\\nname: \\\"workflow_runner\\\"\\nversion: \\\"0.1\\\"\\nsynopsis: \\\"Local resumable workflow runner\\\"\\nmaintainer: \\\"local@example.invalid\\\"\\nauthors: \\\"Local\\\"\\nlicense: \\\"MIT\\\"\\nbuild: [[\\\"dune\\\" \\\"build\\\" \\\"-p\\\" name \\\"-j\\\" jobs]]\\ndepends: [\\\"ocaml\\\" {>= \\\"5.0\\\"} \\\"dune\\\" {>= \\\"3.8\\\"} \\\"yojson\\\" {>= \\\"2.0\\\"}]\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name workflow)\\n (wrapped false)\\n (modules runner)\\n (libraries unix yojson))\\n\\n(executable\\n (name main)\\n (public_name workflow_runner)\\n (package workflow_runner)\\n (modules main)\\n (libraries workflow))\\n\\n(executable\\n (name demo)\\n (modules demo)\\n (libraries unix))\\n\"},{\"path\":\"runner.mli\",\"content\":\"val run : plan_path:string -> run_dir:string -> resume:bool -> int\\n\"},{\"path\":\"runner.ml\",\"content\":\"open Yojson.Safe.Util\\n\\nlet fail s = failwith s\\nlet now = Unix.gettimeofday\\nlet str s = `String s\\nlet number f = `Float f\\nlet nullable f = function None -> `Null | Some x -> f x\\nlet field j k = member k j\\nlet strings j = j |> to_list |> List.map to_string\\nlet positive name n = if n <= 0 then fail (name ^ \\\" must be positive\\\"); n\\nlet seconds name positive j =\\n  let x = match j with `Int n -> float_of_int n | `Float f -> f | _ -> fail (name ^ \\\" must be numeric\\\") in\\n  if not (Float.is_finite x) || (if positive then x <= 0. else x < 0.) then fail (\\\"invalid \\\" ^ name);\\n  x\\n\\ntype job = { id:string; program:string; args:string list; cwd:string;\\n             deps:string list; limit:int; delay:float; timeout:float }\\ntype attempt = { n:int; started:float; mutable ended:float option;\\n                 mutable result:Yojson.Safe.t option }\\ntype state = { job:job; mutable status:string; mutable count:int;\\n               mutable ready:float option; mutable attempts:attempt list }\\ntype active = { state:state; pid:int; deadline:float }\\n\\nlet load_plan path =\\n  let raw = Yojson.Safe.from_file path in\\n  let parallelism = positive \\\"parallelism\\\" (field raw \\\"parallelism\\\" |> to_int) in\\n  let jobs = field raw \\\"jobs\\\" |> to_list |> List.map (fun j ->\\n    let id = field j \\\"id\\\" |> to_string in\\n    if id = \\\"\\\" then fail \\\"empty job id\\\";\\n    { id; program=field j \\\"program\\\" |> to_string;\\n      args=strings (field j \\\"args\\\"); cwd=field j \\\"cwd\\\" |> to_string;\\n      deps=strings (field j \\\"dependencies\\\");\\n      limit=positive \\\"max_attempts\\\" (field j \\\"max_attempts\\\" |> to_int);\\n      delay=seconds \\\"retry_delay_seconds\\\" false (field j \\\"retry_delay_seconds\\\");\\n      timeout=seconds \\\"timeout_seconds\\\" true (field j \\\"timeout_seconds\\\") }) in\\n  let table = Hashtbl.create 32 in\\n  List.iter (fun j -> if Hashtbl.mem table j.id then fail (\\\"duplicate id: \\\" ^ j.id); Hashtbl.add table j.id j) jobs;\\n  List.iter (fun j -> List.iter (fun d -> if not (Hashtbl.mem table d) then fail (\\\"unknown dependency: \\\" ^ d)) j.deps) jobs;\\n  let colors = Hashtbl.create 32 in\\n  let rec visit id =\\n    match Hashtbl.find_opt colors id with\\n    | Some 1 -> fail (\\\"dependency cycle at \\\" ^ id)\\n    | Some 2 -> ()\\n    | _ -> Hashtbl.replace colors id 1;\\n           List.iter visit (Hashtbl.find table id).deps;\\n           Hashtbl.replace colors id 2 in\\n  List.iter (fun j -> visit j.id) jobs;\\n  raw, parallelism, jobs\\n\\nlet attempt_json a = `Assoc [\\\"attempt\\\", `Int a.n; \\\"started_at\\\", number a.started;\\n  \\\"ended_at\\\", nullable number a.ended; \\\"result\\\", nullable Fun.id a.result]\\nlet state_json s = `Assoc [\\\"id\\\", str s.job.id; \\\"state\\\", str s.status;\\n  \\\"attempts_consumed\\\", `Int s.count; \\\"next_attempt_at\\\", nullable number s.ready;\\n  \\\"attempts\\\", `List (List.map attempt_json s.attempts)]\\nlet terminal s = List.mem s.status [\\\"succeeded\\\"; \\\"failed\\\"; \\\"blocked\\\"]\\nlet success states = List.for_all (fun s -> s.status = \\\"succeeded\\\") states\\nlet report states = `Assoc [\\\"success\\\", `Bool (success states);\\n  \\\"state\\\", str (if success states then \\\"succeeded\\\" else \\\"failed\\\");\\n  \\\"jobs\\\", `List (List.map state_json states)]\\nlet output j = Yojson.Safe.to_channel stdout j; output_char stdout '\\\\n'; flush stdout\\nlet write_all fd text =\\n  let b = Bytes.of_string text in\\n  let rec loop pos = if pos < Bytes.length b then\\n    let n = Unix.write fd b pos (Bytes.length b - pos) in\\n    if n = 0 then fail \\\"short write\\\" else loop (pos+n) in\\n  loop 0\\nlet protect_close fd f = Fun.protect ~finally:(fun () -> Unix.close fd) f\\nlet atomic_json path json =\\n  let temp = path ^ \\\".tmp\\\" in\\n  let fd = Unix.openfile temp [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC; Unix.O_CLOEXEC] 0o600 in\\n  protect_close fd (fun () -> write_all fd (Yojson.Safe.to_string json ^ \\\"\\\\n\\\"); Unix.fsync fd);\\n  Unix.rename temp path\\nlet token id =\\n  let b = Buffer.create (2 * String.length id) in\\n  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \\\"%02x\\\" (Char.code c))) id;\\n  Buffer.contents b\\nlet log_path dir s n stream =\\n  Filename.concat dir (Printf.sprintf \\\"%s.attempt-%d.%s.log\\\" (token s.job.id) n stream)\\nlet opt_float = function `Null -> None | j -> Some (to_number j)\\nlet restore states snapshot =\\n  let saved = field snapshot \\\"jobs\\\" |> to_list in\\n  if List.length saved <> List.length states then fail \\\"invalid snapshot job count\\\";\\n  List.iter2 (fun s j ->\\n    if to_string (field j \\\"id\\\") <> s.job.id then fail \\\"snapshot job mismatch\\\";\\n    s.status <- field j \\\"state\\\" |> to_string;\\n    if not (List.mem s.status [\\\"pending\\\";\\\"running\\\";\\\"retry_wait\\\";\\\"succeeded\\\";\\\"failed\\\";\\\"blocked\\\"]) then fail \\\"invalid saved state\\\";\\n    s.count <- field j \\\"attempts_consumed\\\" |> to_int;\\n    s.ready <- opt_float (field j \\\"next_attempt_at\\\");\\n    s.attempts <- field j \\\"attempts\\\" |> to_list |> List.map (fun a ->\\n      { n=field a \\\"attempt\\\" |> to_int; started=field a \\\"started_at\\\" |> to_number;\\n        ended=opt_float (field a \\\"ended_at\\\");\\n        result=(match field a \\\"result\\\" with `Null -> None | x -> Some x) });\\n    if s.count < 0 || s.count > s.job.limit || List.length s.attempts <> s.count then fail \\\"invalid saved attempts\\\";\\n    List.iteri (fun i a -> if a.n <> i+1 then fail \\\"invalid attempt numbering\\\") s.attempts;\\n    if s.status = \\\"retry_wait\\\" && s.ready = None then fail \\\"missing retry time\\\"\\n  ) states saved\\n\\nlet execute ~plan_path ~run_dir ~resume =\\n  let raw, parallelism, jobs = load_plan plan_path in\\n  let run_dir = if Filename.is_relative run_dir then Filename.concat (Sys.getcwd ()) run_dir else run_dir in\\n  let states = List.map (fun job -> {job; status=\\\"pending\\\"; count=0; ready=None; attempts=[]}) jobs in\\n  let snapshot_path = Filename.concat run_dir \\\"state.json\\\" in\\n  if resume then (\\n    let saved = Yojson.Safe.from_file snapshot_path in\\n    if field saved \\\"version\\\" <> `Int 1 || field saved \\\"plan\\\" <> raw then fail \\\"snapshot plan/version mismatch\\\";\\n    restore states saved\\n  ) else (\\n    if Sys.file_exists run_dir then (\\n      if not (Sys.is_directory run_dir) || Array.length (Sys.readdir run_dir) <> 0 then fail \\\"fresh RUN_DIR must be empty\\\"\\n    ) else Unix.mkdir run_dir 0o700\\n  );\\n  let journal = Unix.openfile (Filename.concat run_dir \\\"events.jsonl\\\")\\n    [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_APPEND; Unix.O_CLOEXEC] 0o600 in\\n  let active = ref [] in\\n  let save () = atomic_json snapshot_path (`Assoc [\\\"version\\\", `Int 1; \\\"plan\\\", raw;\\n    \\\"jobs\\\", `List (List.map state_json states)]) in\\n  let transition s dest reason =\\n    let previous = s.status in\\n    s.status <- dest;\\n    let event = `Assoc [\\\"job_id\\\", str s.job.id; \\\"previous_state\\\", str previous;\\n      \\\"new_state\\\", str dest; \\\"attempt\\\", `Int s.count; \\\"timestamp\\\", number (now ()); \\\"reason\\\", str reason] in\\n    write_all journal (Yojson.Safe.to_string event ^ \\\"\\\\n\\\"); Unix.fsync journal; save () in\\n  let finish s result reason =\\n    let a = List.hd (List.rev s.attempts) in\\n    a.ended <- Some (now ()); a.result <- Some result;\\n    if field result \\\"kind\\\" = str \\\"exit\\\" && field result \\\"code\\\" = `Int 0 then (\\n      s.ready <- None; transition s \\\"succeeded\\\" reason\\n    ) else if s.count < s.job.limit then (\\n      s.ready <- Some (now () +. s.job.delay); transition s \\\"retry_wait\\\" reason\\n    ) else (s.ready <- None; transition s \\\"failed\\\" reason) in\\n  let wait pid =\\n    let rec loop () = try snd (Unix.waitpid [] pid) with Unix.Unix_error (Unix.EINTR,_,_) -> loop () in loop () in\\n  let launch s =\\n    s.count <- s.count + 1; s.ready <- None;\\n    let started = now () in\\n    s.attempts <- s.attempts @ [{n=s.count; started; ended=None; result=None}];\\n    transition s \\\"running\\\" \\\"attempt started\\\";\\n    let out_fd = ref None and err_fd = ref None and pipe_r = ref None and pipe_w = ref None in\\n    let close r = match !r with None -> () | Some fd -> r := None; Unix.close fd in\\n    let cleanup () = List.iter close [out_fd;err_fd;pipe_r;pipe_w] in\\n    try\\n      let open_log stream = Unix.openfile (log_path run_dir s s.count stream)\\n        [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL; Unix.O_CLOEXEC] 0o600 in\\n      out_fd := Some (open_log \\\"stdout\\\"); err_fd := Some (open_log \\\"stderr\\\");\\n      let r,w = Unix.pipe ~cloexec:true () in pipe_r := Some r; pipe_w := Some w;\\n      match Unix.fork () with\\n      | 0 ->\\n          (try\\n             Unix.close r;\\n             let input = Unix.openfile \\\"/dev/null\\\" [Unix.O_RDONLY] 0 in\\n             Unix.dup2 input Unix.stdin; Unix.close input;\\n             Unix.dup2 (Option.get !out_fd) Unix.stdout;\\n             Unix.dup2 (Option.get !err_fd) Unix.stderr;\\n             Unix.chdir s.job.cwd;\\n             Unix.execvp s.job.program (Array.of_list (s.job.program :: s.job.args))\\n           with exn ->\\n             (try write_all w (Printexc.to_string exn) with _ -> ());\\n             Unix._exit 127)\\n      | pid ->\\n          active := {state=s; pid; deadline=started +. s.job.timeout} :: !active;\\n          close pipe_w; close out_fd; close err_fd;\\n          let b = Bytes.create 4096 in\\n          let rec read () = try Unix.read r b 0 4096 with Unix.Unix_error (Unix.EINTR,_,_) -> read () in\\n          let n = read () in close pipe_r;\\n          if n > 0 then (\\n            ignore (wait pid);\\n            active := List.filter (fun a -> a.pid <> pid) !active;\\n            let message = Bytes.sub_string b 0 n in\\n            finish s (`Assoc [\\\"kind\\\", str \\\"launch_error\\\"; \\\"message\\\", str message]) message\\n          )\\n    with exn ->\\n      cleanup ();\\n      (* If a child exists, let the outer cleanup reap it before reporting a fatal error. *)\\n      if List.exists (fun a -> a.state == s) !active then raise exn;\\n      finish s (`Assoc [\\\"kind\\\", str \\\"launch_error\\\"; \\\"message\\\", str (Printexc.to_string exn)]) \\\"launch error\\\"\\n  in\\n  let cleanup_children () =\\n    List.iter (fun a -> try Unix.kill a.pid Sys.sigkill with Unix.Unix_error (Unix.ESRCH,_,_) -> ()) !active;\\n    List.iter (fun a -> try ignore (wait a.pid) with _ -> ()) !active in\\n  Fun.protect ~finally:(fun () -> cleanup_children (); Unix.close journal) (fun () ->\\n    if not resume then save ();\\n    List.iter (fun s -> if s.status = \\\"running\\\" then\\n      finish s (`Assoc [\\\"kind\\\", str \\\"interrupted\\\"]) \\\"interrupted before resume\\\") states;\\n    let by_id = Hashtbl.create 32 in\\n    List.iter (fun s -> Hashtbl.add by_id s.job.id s) states;\\n    let rec propagate () =\\n      let changed = ref false in\\n      List.iter (fun s -> if not (terminal s) && s.status <> \\\"running\\\" &&\\n        List.exists (fun id -> List.mem (Hashtbl.find by_id id).status [\\\"failed\\\";\\\"blocked\\\"]) s.job.deps then (\\n          s.ready <- None; transition s \\\"blocked\\\" \\\"dependency failed or blocked\\\"; changed := true)) states;\\n      if !changed then propagate () in\\n    let rec loop () =\\n      let remaining = ref [] in\\n      List.iter (fun a ->\\n        let pid, status = Unix.waitpid [Unix.WNOHANG] a.pid in\\n        if pid <> 0 then (\\n          let result, reason = match status with\\n            | Unix.WEXITED n -> `Assoc [\\\"kind\\\",str \\\"exit\\\";\\\"code\\\",`Int n], \\\"process exited\\\"\\n            | Unix.WSIGNALED n -> `Assoc [\\\"kind\\\",str \\\"signal\\\";\\\"signal\\\",`Int n], \\\"process signalled\\\"\\n            | Unix.WSTOPPED n -> `Assoc [\\\"kind\\\",str \\\"signal\\\";\\\"signal\\\",`Int n], \\\"process stopped\\\" in\\n          finish a.state result reason\\n        ) else if now () >= a.deadline then (\\n          (try Unix.kill a.pid Sys.sigkill with Unix.Unix_error (Unix.ESRCH,_,_) -> ());\\n          ignore (wait a.pid);\\n          finish a.state (`Assoc [\\\"kind\\\",str \\\"timeout\\\"]) \\\"timeout\\\"\\n        ) else remaining := a :: !remaining\\n      ) !active;\\n      active := List.rev !remaining;\\n      propagate ();\\n      List.iter (fun s ->\\n        if List.length !active < parallelism &&\\n           (s.status = \\\"pending\\\" || (s.status = \\\"retry_wait\\\" && Option.get s.ready <= now ())) &&\\n           List.for_all (fun id -> (Hashtbl.find by_id id).status = \\\"succeeded\\\") s.job.deps\\n        then launch s\\n      ) states;\\n      if not (List.for_all terminal states) then (\\n        ignore (Unix.select [] [] [] 0.02); loop ()) in\\n    loop ();\\n    output (report states);\\n    if success states then 0 else 1)\\n\\nlet run ~plan_path ~run_dir ~resume =\\n  try execute ~plan_path ~run_dir ~resume with exn ->\\n    output (`Assoc [\\\"success\\\", `Bool false; \\\"state\\\", str \\\"error\\\"; \\\"error\\\", str (Printexc.to_string exn)]);\\n    1\\n\"},{\"path\":\"main.ml\",\"content\":\"let () =\\n  let code = match Array.to_list Sys.argv with\\n    | [_; plan_path; run_dir] -> Runner.run ~plan_path ~run_dir ~resume:false\\n    | [_; plan_path; run_dir; \\\"--resume\\\"] -> Runner.run ~plan_path ~run_dir ~resume:true\\n    | _ ->\\n        Yojson.Safe.to_channel stdout (`Assoc [\\\"success\\\", `Bool false;\\n          \\\"error\\\", `String \\\"usage: workflow_runner PLAN RUN_DIR [--resume]\\\"]);\\n        print_newline (); 1\\n  in\\n  exit code\\n\"},{\"path\":\"demo.ml\",\"content\":\"let write path text =\\n  let ch = open_out path in\\n  Fun.protect ~finally:(fun () -> close_out ch) (fun () -> output_string ch text)\\n\\nlet () =\\n  match Array.to_list Sys.argv with\\n  | [_; \\\"root\\\"] ->\\n      write \\\"common.txt\\\" \\\"Risorsa comune\\\\n\\\";\\n      print_endline \\\"Risorsa comune generata\\\"\\n  | [_; \\\"left\\\"] ->\\n      if not (Sys.file_exists \\\"common.txt\\\") then exit 2;\\n      Unix.sleepf 0.5;\\n      write \\\"left.txt\\\" \\\"Documento sinistro\\\\n\\\";\\n      print_endline \\\"Ramo sinistro completato\\\"\\n  | [_; \\\"right\\\"] ->\\n      if not (Sys.file_exists \\\"common.txt\\\") then exit 2;\\n      Unix.sleepf 0.5;\\n      if not (Sys.file_exists \\\"right.marker\\\") then (\\n        write \\\"right.marker\\\" \\\"Primo tentativo consumato\\\\n\\\";\\n        prerr_endline \\\"Errore dimostrativo al primo tentativo\\\";\\n        exit 3\\n      );\\n      write \\\"right.txt\\\" \\\"Documento destro\\\\n\\\";\\n      print_endline \\\"Ramo destro completato al secondo tentativo\\\"\\n  | [_; \\\"package\\\"] ->\\n      if not (Sys.file_exists \\\"left.txt\\\" && Sys.file_exists \\\"right.txt\\\") then exit 2;\\n      write \\\"package.txt\\\" \\\"Pacchetto completato\\\\n\\\";\\n      print_endline \\\"Pacchetto pronto\\\"\\n  | _ -> prerr_endline \\\"usage: demo root|left|right|package\\\"; exit 2\\n\"},{\"path\":\"example-plan.json\",\"content\":\"{\\n  \\\"parallelism\\\": 2,\\n  \\\"jobs\\\": [\\n    {\\n      \\\"id\\\": \\\"common\\\", \\\"program\\\": \\\"./_build/default/demo.exe\\\", \\\"args\\\": [\\\"root\\\"],\\n      \\\"cwd\\\": \\\".\\\", \\\"dependencies\\\": [], \\\"max_attempts\\\": 1,\\n      \\\"retry_delay_seconds\\\": 0, \\\"timeout_seconds\\\": 10\\n    },\\n    {\\n      \\\"id\\\": \\\"left\\\", \\\"program\\\": \\\"./_build/default/demo.exe\\\", \\\"args\\\": [\\\"left\\\"],\\n      \\\"cwd\\\": \\\".\\\", \\\"dependencies\\\": [\\\"common\\\"], \\\"max_attempts\\\": 1,\\n      \\\"retry_delay_seconds\\\": 0, \\\"timeout_seconds\\\": 10\\n    },\\n    {\\n      \\\"id\\\": \\\"right\\\", \\\"program\\\": \\\"./_build/default/demo.exe\\\", \\\"args\\\": [\\\"right\\\"],\\n      \\\"cwd\\\": \\\".\\\", \\\"dependencies\\\": [\\\"common\\\"], \\\"max_attempts\\\": 2,\\n      \\\"retry_delay_seconds\\\": 2, \\\"timeout_seconds\\\": 10\\n    },\\n    {\\n      \\\"id\\\": \\\"package\\\", \\\"program\\\": \\\"./_build/default/demo.exe\\\", \\\"args\\\": [\\\"package\\\"],\\n      \\\"cwd\\\": \\\".\\\", \\\"dependencies\\\": [\\\"left\\\", \\\"right\\\"], \\\"max_attempts\\\": 1,\\n      \\\"retry_delay_seconds\\\": 0, \\\"timeout_seconds\\\": 10\\n    }\\n  ]\\n}\\n\"},{\"path\":\"README.md\",\"content\":\"# workflow_runner\\n\\nRichiede OCaml 5.x, dune >= 3.8 e yojson >= 2.0; unix è incluso con OCaml.\\n\\n```sh\\nopam install . --deps-only\\ndune build\\n# Eseguire dalla directory del progetto, inizialmente senza right.marker.\\ndune exec workflow_runner -- example-plan.json example-run\\n# Ripresa dello stesso flusso:\\ndune exec workflow_runner -- example-plan.json example-run --resume\\n```\\n\\nIl lavoro common genera una risorsa condivisa. left e right dipendono da common e possono partire contemporaneamente. right fallisce al primo tentativo, conserva un marcatore e riesce al secondo. package attende entrambi i rami. Il codice di uscita è zero solo se tutti i lavori sono succeeded, anche per un piano vuoto.\\n\\nPer osservare una ripresa durante l'attesa di retry, interrompere il runner dopo il primo fallimento di right e rilanciare con --resume. Prima della ripresa tutti i vecchi processi devono essere terminati, come richiesto dal contratto. Una ripresa di un flusso già completato stampa nuovamente il rapporto senza rilanciare i lavori.\\n\\nRUN_DIR nuovo deve essere assente o vuoto. Un solo runner alla volta può usare una directory. I percorsi cwd relativi sono risolti rispetto alla directory dalla quale viene avviato il runner; i programmi relativi sono risolti dopo il cambio di directory del figlio. Riavviare dalla stessa directory, oppure usare percorsi assoluti. Il programma viene avviato con execvp, senza shell; stdin è /dev/null.\\n\\nstate.json contiene piano, stati, tentativi consumati, risultati, tempi e prossimo istante di retry. La sostituzione avviene tramite scrittura completa, fsync e rename di state.json.tmp nella stessa directory. events.jsonl registra le transizioni prima dello snapshot: un arresto fra append e rename può lasciare una transizione nel diario non ancora presente nello snapshot. Lo snapshot è l'autorità per la ripresa. Come per qualsiasi lancio di comandi esterni, un arresto non rende atomici gli effetti dei programmi e lo stato del runner; i comandi dovrebbero tollerare un tentativo interrotto.\\n\\nGli istanti sono secondi Unix, inclusi quelli di retry persistiti; l'orologio di sistema deve restare stabile durante l'esecuzione. Il controllo dei processi avviene ogni circa 20 ms. Il timeout invia SIGKILL e attende il processo. I processi dimostrativi, come quelli previsti dal contratto, non generano figli.\\n\\nI nomi dei log sono ID codificato byte per byte in esadecimale, numero di tentativo e stdout/stderr. I log vengono creati senza sovrascrivere file esistenti. Il rapporto JSON su stdout distingue exit con codice, signal, timeout, launch_error e interrupted per ogni tentativo. Un errore strutturale produce un rapporto con state=error prima dell'avvio di processi. Per ripetere da zero l'esempio usare una nuova directory di esecuzione e rimuovere manualmente i prodotti dimostrativi, incluso right.marker.\\n\"}]}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "demo.ml",
+      "line": "2",
+      "matched_code": "  let ch = open_out path in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "demo.ml",
+      "line": "2",
+      "matched_code": "  let ch = open_out path in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "demo.ml",
+      "line": "2",
+      "matched_code": "  let ch = open_out path in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "demo.ml",
+      "line": "2",
+      "matched_code": "  let ch = open_out path in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "3",
+      "matched_code": "  Fun.protect ~finally:(fun () -> close_out ch) (fun () -> output_string ch text)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "3",
+      "matched_code": "  Fun.protect ~finally:(fun () -> close_out ch) (fun () -> output_string ch text)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "3",
+      "matched_code": "  Fun.protect ~finally:(fun () -> close_out ch) (fun () -> output_string ch text)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "3",
+      "matched_code": "  Fun.protect ~finally:(fun () -> close_out ch) (fun () -> output_string ch text)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "demo.ml",
+      "line": "3",
+      "matched_code": "  Fun.protect ~finally:(fun () -> close_out ch) (fun () -> output_string ch text)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "demo.ml",
+      "line": "3",
+      "matched_code": "  Fun.protect ~finally:(fun () -> close_out ch) (fun () -> output_string ch text)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "6",
+      "matched_code": "  match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "demo.ml",
+      "line": "6",
+      "matched_code": "  match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "demo.ml",
+      "line": "6",
+      "matched_code": "  match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "demo.ml",
+      "line": "6",
+      "matched_code": "  match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "demo.ml",
+      "line": "6",
+      "matched_code": "  match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "demo.ml",
+      "line": "6",
+      "matched_code": "  match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "9",
+      "matched_code": "      print_endline \"Risorsa comune generata\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "9",
+      "matched_code": "      print_endline \"Risorsa comune generata\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "9",
+      "matched_code": "      print_endline \"Risorsa comune generata\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "9",
+      "matched_code": "      print_endline \"Risorsa comune generata\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "11",
+      "matched_code": "      if not (Sys.file_exists \"common.txt\") then exit 2;",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "11",
+      "matched_code": "      if not (Sys.file_exists \"common.txt\") then exit 2;",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "14",
+      "matched_code": "      print_endline \"Ramo sinistro completato\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "14",
+      "matched_code": "      print_endline \"Ramo sinistro completato\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "14",
+      "matched_code": "      print_endline \"Ramo sinistro completato\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "14",
+      "matched_code": "      print_endline \"Ramo sinistro completato\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "16",
+      "matched_code": "      if not (Sys.file_exists \"common.txt\") then exit 2;",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "16",
+      "matched_code": "      if not (Sys.file_exists \"common.txt\") then exit 2;",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "18",
+      "matched_code": "      if not (Sys.file_exists \"right.marker\") then (",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "18",
+      "matched_code": "      if not (Sys.file_exists \"right.marker\") then (",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "24",
+      "matched_code": "      print_endline \"Ramo destro completato al secondo tentativo\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "24",
+      "matched_code": "      print_endline \"Ramo destro completato al secondo tentativo\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "24",
+      "matched_code": "      print_endline \"Ramo destro completato al secondo tentativo\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "24",
+      "matched_code": "      print_endline \"Ramo destro completato al secondo tentativo\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "26",
+      "matched_code": "      if not (Sys.file_exists \"left.txt\" && Sys.file_exists \"right.txt\") then exit 2;",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "26",
+      "matched_code": "      if not (Sys.file_exists \"left.txt\" && Sys.file_exists \"right.txt\") then exit 2;",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "demo.ml",
+      "line": "26",
+      "matched_code": "      if not (Sys.file_exists \"left.txt\" && Sys.file_exists \"right.txt\") then exit 2;",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "28",
+      "matched_code": "      print_endline \"Pacchetto pronto\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "demo.ml",
+      "line": "28",
+      "matched_code": "      print_endline \"Pacchetto pronto\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "28",
+      "matched_code": "      print_endline \"Pacchetto pronto\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "demo.ml",
+      "line": "28",
+      "matched_code": "      print_endline \"Pacchetto pronto\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  let code = match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  let code = match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  let code = match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  let code = match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  let code = match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  let code = match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "        Yojson.Safe.to_channel stdout (`Assoc [\"success\", `Bool false;",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "        Yojson.Safe.to_channel stdout (`Assoc [\"success\", `Bool false;",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "1",
+      "matched_code": "open Yojson.Safe.Util",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "1",
+      "matched_code": "open Yojson.Safe.Util",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "3",
+      "matched_code": "let fail s = failwith s",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "3",
+      "matched_code": "let fail s = failwith s",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "12",
+      "matched_code": "  let x = match j with `Int n -> float_of_int n | `Float f -> f | _ -> fail (name ^ \" must be numeric\") in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "12",
+      "matched_code": "  let x = match j with `Int n -> float_of_int n | `Float f -> f | _ -> fail (name ^ \" must be numeric\") in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "12",
+      "matched_code": "  let x = match j with `Int n -> float_of_int n | `Float f -> f | _ -> fail (name ^ \" must be numeric\") in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "12",
+      "matched_code": "  let x = match j with `Int n -> float_of_int n | `Float f -> f | _ -> fail (name ^ \" must be numeric\") in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "19",
+      "matched_code": "                 mutable result:Yojson.Safe.t option }",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "19",
+      "matched_code": "                 mutable result:Yojson.Safe.t option }",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "25",
+      "matched_code": "  let raw = Yojson.Safe.from_file path in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "25",
+      "matched_code": "  let raw = Yojson.Safe.from_file path in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "41",
+      "matched_code": "    match Hashtbl.find_opt colors id with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "41",
+      "matched_code": "    match Hashtbl.find_opt colors id with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "60",
+      "matched_code": "let output j = Yojson.Safe.to_channel stdout j; output_char stdout '\\n'; flush stdout",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "60",
+      "matched_code": "let output j = Yojson.Safe.to_channel stdout j; output_char stdout '\\n'; flush stdout",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "62",
+      "matched_code": "  let b = Bytes.of_string text in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "62",
+      "matched_code": "  let b = Bytes.of_string text in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "62",
+      "matched_code": "  let b = Bytes.of_string text in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "62",
+      "matched_code": "  let b = Bytes.of_string text in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "63",
+      "matched_code": "  let rec loop pos = if pos < Bytes.length b then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "63",
+      "matched_code": "  let rec loop pos = if pos < Bytes.length b then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "63",
+      "matched_code": "  let rec loop pos = if pos < Bytes.length b then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "63",
+      "matched_code": "  let rec loop pos = if pos < Bytes.length b then",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "64",
+      "matched_code": "    let n = Unix.write fd b pos (Bytes.length b - pos) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "64",
+      "matched_code": "    let n = Unix.write fd b pos (Bytes.length b - pos) in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "64",
+      "matched_code": "    let n = Unix.write fd b pos (Bytes.length b - pos) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "64",
+      "matched_code": "    let n = Unix.write fd b pos (Bytes.length b - pos) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "67",
+      "matched_code": "let protect_close fd f = Fun.protect ~finally:(fun () -> Unix.close fd) f",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "67",
+      "matched_code": "let protect_close fd f = Fun.protect ~finally:(fun () -> Unix.close fd) f",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "70",
+      "matched_code": "  let fd = Unix.openfile temp [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC; Unix.O_CLOEXEC] 0o600 in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "70",
+      "matched_code": "  let fd = Unix.openfile temp [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC; Unix.O_CLOEXEC] 0o600 in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "70",
+      "matched_code": "  let fd = Unix.openfile temp [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC; Unix.O_CLOEXEC] 0o600 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "70",
+      "matched_code": "  let fd = Unix.openfile temp [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC; Unix.O_CLOEXEC] 0o600 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "71",
+      "matched_code": "  protect_close fd (fun () -> write_all fd (Yojson.Safe.to_string json ^ \"\\n\"); Unix.fsync fd);",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "71",
+      "matched_code": "  protect_close fd (fun () -> write_all fd (Yojson.Safe.to_string json ^ \"\\n\"); Unix.fsync fd);",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "runner.ml",
+      "line": "72",
+      "matched_code": "  Unix.rename temp path",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "runner.ml",
+      "line": "72",
+      "matched_code": "  Unix.rename temp path",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "runner.ml",
+      "line": "73",
+      "matched_code": "let token id =",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "runner.ml",
+      "line": "73",
+      "matched_code": "let token id =",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "74",
+      "matched_code": "  let b = Buffer.create (2 * String.length id) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "74",
+      "matched_code": "  let b = Buffer.create (2 * String.length id) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "runner.ml",
+      "line": "75",
+      "matched_code": "  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \"%02x\" (Char.code c))) id;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "runner.ml",
+      "line": "75",
+      "matched_code": "  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \"%02x\" (Char.code c))) id;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "runner.ml",
+      "line": "75",
+      "matched_code": "  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \"%02x\" (Char.code c))) id;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "runner.ml",
+      "line": "75",
+      "matched_code": "  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \"%02x\" (Char.code c))) id;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "runner.ml",
+      "line": "75",
+      "matched_code": "  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \"%02x\" (Char.code c))) id;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "runner.ml",
+      "line": "75",
+      "matched_code": "  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \"%02x\" (Char.code c))) id;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "runner.ml",
+      "line": "75",
+      "matched_code": "  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \"%02x\" (Char.code c))) id;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "runner.ml",
+      "line": "75",
+      "matched_code": "  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \"%02x\" (Char.code c))) id;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "runner.ml",
+      "line": "75",
+      "matched_code": "  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \"%02x\" (Char.code c))) id;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "75",
+      "matched_code": "  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \"%02x\" (Char.code c))) id;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "75",
+      "matched_code": "  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \"%02x\" (Char.code c))) id;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "76",
+      "matched_code": "  Buffer.contents b",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "76",
+      "matched_code": "  Buffer.contents b",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "runner.ml",
+      "line": "78",
+      "matched_code": "  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "runner.ml",
+      "line": "78",
+      "matched_code": "  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "runner.ml",
+      "line": "78",
+      "matched_code": "  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "runner.ml",
+      "line": "78",
+      "matched_code": "  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "runner.ml",
+      "line": "78",
+      "matched_code": "  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "runner.ml",
+      "line": "78",
+      "matched_code": "  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "runner.ml",
+      "line": "78",
+      "matched_code": "  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "runner.ml",
+      "line": "78",
+      "matched_code": "  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "runner.ml",
+      "line": "78",
+      "matched_code": "  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "runner.ml",
+      "line": "78",
+      "matched_code": "  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "78",
+      "matched_code": "  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "78",
+      "matched_code": "  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "92",
+      "matched_code": "        result=(match field a \"result\" with `Null -> None | x -> Some x) });",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "92",
+      "matched_code": "        result=(match field a \"result\" with `Null -> None | x -> Some x) });",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "100",
+      "matched_code": "  let run_dir = if Filename.is_relative run_dir then Filename.concat (Sys.getcwd ()) run_dir else run_dir in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "100",
+      "matched_code": "  let run_dir = if Filename.is_relative run_dir then Filename.concat (Sys.getcwd ()) run_dir else run_dir in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "100",
+      "matched_code": "  let run_dir = if Filename.is_relative run_dir then Filename.concat (Sys.getcwd ()) run_dir else run_dir in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "102",
+      "matched_code": "  let snapshot_path = Filename.concat run_dir \"state.json\" in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "102",
+      "matched_code": "  let snapshot_path = Filename.concat run_dir \"state.json\" in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "104",
+      "matched_code": "    let saved = Yojson.Safe.from_file snapshot_path in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "104",
+      "matched_code": "    let saved = Yojson.Safe.from_file snapshot_path in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "runner.ml",
+      "line": "108",
+      "matched_code": "    if Sys.file_exists run_dir then (",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "runner.ml",
+      "line": "108",
+      "matched_code": "    if Sys.file_exists run_dir then (",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "109",
+      "matched_code": "      if not (Sys.is_directory run_dir) || Array.length (Sys.readdir run_dir) <> 0 then fail \"fresh RUN_DIR must be empty\"",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "109",
+      "matched_code": "      if not (Sys.is_directory run_dir) || Array.length (Sys.readdir run_dir) <> 0 then fail \"fresh RUN_DIR must be empty\"",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "109",
+      "matched_code": "      if not (Sys.is_directory run_dir) || Array.length (Sys.readdir run_dir) <> 0 then fail \"fresh RUN_DIR must be empty\"",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "109",
+      "matched_code": "      if not (Sys.is_directory run_dir) || Array.length (Sys.readdir run_dir) <> 0 then fail \"fresh RUN_DIR must be empty\"",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "112",
+      "matched_code": "  let journal = Unix.openfile (Filename.concat run_dir \"events.jsonl\")",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "112",
+      "matched_code": "  let journal = Unix.openfile (Filename.concat run_dir \"events.jsonl\")",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "112",
+      "matched_code": "  let journal = Unix.openfile (Filename.concat run_dir \"events.jsonl\")",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "112",
+      "matched_code": "  let journal = Unix.openfile (Filename.concat run_dir \"events.jsonl\")",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "112",
+      "matched_code": "  let journal = Unix.openfile (Filename.concat run_dir \"events.jsonl\")",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "runner.ml",
+      "line": "114",
+      "matched_code": "  let active = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "runner.ml",
+      "line": "114",
+      "matched_code": "  let active = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "122",
+      "matched_code": "    write_all journal (Yojson.Safe.to_string event ^ \"\\n\"); Unix.fsync journal; save () in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "runner.ml",
+      "line": "122",
+      "matched_code": "    write_all journal (Yojson.Safe.to_string event ^ \"\\n\"); Unix.fsync journal; save () in",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "132",
+      "matched_code": "    let rec loop () = try snd (Unix.waitpid [] pid) with Unix.Unix_error (Unix.EINTR,_,_) -> loop () in loop () in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "132",
+      "matched_code": "    let rec loop () = try snd (Unix.waitpid [] pid) with Unix.Unix_error (Unix.EINTR,_,_) -> loop () in loop () in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "132",
+      "matched_code": "    let rec loop () = try snd (Unix.waitpid [] pid) with Unix.Unix_error (Unix.EINTR,_,_) -> loop () in loop () in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "132",
+      "matched_code": "    let rec loop () = try snd (Unix.waitpid [] pid) with Unix.Unix_error (Unix.EINTR,_,_) -> loop () in loop () in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "132",
+      "matched_code": "    let rec loop () = try snd (Unix.waitpid [] pid) with Unix.Unix_error (Unix.EINTR,_,_) -> loop () in loop () in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "runner.ml",
+      "line": "138",
+      "matched_code": "    let out_fd = ref None and err_fd = ref None and pipe_r = ref None and pipe_w = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "runner.ml",
+      "line": "138",
+      "matched_code": "    let out_fd = ref None and err_fd = ref None and pipe_r = ref None and pipe_w = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "runner.ml",
+      "line": "138",
+      "matched_code": "    let out_fd = ref None and err_fd = ref None and pipe_r = ref None and pipe_w = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "runner.ml",
+      "line": "138",
+      "matched_code": "    let out_fd = ref None and err_fd = ref None and pipe_r = ref None and pipe_w = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "runner.ml",
+      "line": "138",
+      "matched_code": "    let out_fd = ref None and err_fd = ref None and pipe_r = ref None and pipe_w = ref None in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "139",
+      "matched_code": "    let close r = match !r with None -> () | Some fd -> r := None; Unix.close fd in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "139",
+      "matched_code": "    let close r = match !r with None -> () | Some fd -> r := None; Unix.close fd in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "139",
+      "matched_code": "    let close r = match !r with None -> () | Some fd -> r := None; Unix.close fd in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "139",
+      "matched_code": "    let close r = match !r with None -> () | Some fd -> r := None; Unix.close fd in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "139",
+      "matched_code": "    let close r = match !r with None -> () | Some fd -> r := None; Unix.close fd in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "140",
+      "matched_code": "    let cleanup () = List.iter close [out_fd;err_fd;pipe_r;pipe_w] in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "140",
+      "matched_code": "    let cleanup () = List.iter close [out_fd;err_fd;pipe_r;pipe_w] in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "141",
+      "matched_code": "    try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "141",
+      "matched_code": "    try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "142",
+      "matched_code": "      let open_log stream = Unix.openfile (log_path run_dir s s.count stream)",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "142",
+      "matched_code": "      let open_log stream = Unix.openfile (log_path run_dir s s.count stream)",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "142",
+      "matched_code": "      let open_log stream = Unix.openfile (log_path run_dir s s.count stream)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "142",
+      "matched_code": "      let open_log stream = Unix.openfile (log_path run_dir s s.count stream)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "146",
+      "matched_code": "      match Unix.fork () with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "146",
+      "matched_code": "      match Unix.fork () with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "148",
+      "matched_code": "          (try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "148",
+      "matched_code": "          (try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "149",
+      "matched_code": "             Unix.close r;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "149",
+      "matched_code": "             Unix.close r;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "150",
+      "matched_code": "             let input = Unix.openfile \"/dev/null\" [Unix.O_RDONLY] 0 in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "runner.ml",
+      "line": "150",
+      "matched_code": "             let input = Unix.openfile \"/dev/null\" [Unix.O_RDONLY] 0 in",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "150",
+      "matched_code": "             let input = Unix.openfile \"/dev/null\" [Unix.O_RDONLY] 0 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "150",
+      "matched_code": "             let input = Unix.openfile \"/dev/null\" [Unix.O_RDONLY] 0 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "151",
+      "matched_code": "             Unix.dup2 input Unix.stdin; Unix.close input;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "151",
+      "matched_code": "             Unix.dup2 input Unix.stdin; Unix.close input;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "155",
+      "matched_code": "             Unix.execvp s.job.program (Array.of_list (s.job.program :: s.job.args))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "155",
+      "matched_code": "             Unix.execvp s.job.program (Array.of_list (s.job.program :: s.job.args))",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "runner.ml",
+      "line": "155",
+      "matched_code": "             Unix.execvp s.job.program (Array.of_list (s.job.program :: s.job.args))",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "process",
+      "file": "runner.ml",
+      "line": "155",
+      "matched_code": "             Unix.execvp s.job.program (Array.of_list (s.job.program :: s.job.args))",
+      "review_status": "pending",
+      "rule_id": "study.process",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "155",
+      "matched_code": "             Unix.execvp s.job.program (Array.of_list (s.job.program :: s.job.args))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "155",
+      "matched_code": "             Unix.execvp s.job.program (Array.of_list (s.job.program :: s.job.args))",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "156",
+      "matched_code": "           with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "156",
+      "matched_code": "           with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "157",
+      "matched_code": "             (try write_all w (Printexc.to_string exn) with _ -> ());",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "157",
+      "matched_code": "             (try write_all w (Printexc.to_string exn) with _ -> ());",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "157",
+      "matched_code": "             (try write_all w (Printexc.to_string exn) with _ -> ());",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "157",
+      "matched_code": "             (try write_all w (Printexc.to_string exn) with _ -> ());",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "161",
+      "matched_code": "          close pipe_w; close out_fd; close err_fd;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "161",
+      "matched_code": "          close pipe_w; close out_fd; close err_fd;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "161",
+      "matched_code": "          close pipe_w; close out_fd; close err_fd;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "161",
+      "matched_code": "          close pipe_w; close out_fd; close err_fd;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "162",
+      "matched_code": "          let b = Bytes.create 4096 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "162",
+      "matched_code": "          let b = Bytes.create 4096 in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "162",
+      "matched_code": "          let b = Bytes.create 4096 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "162",
+      "matched_code": "          let b = Bytes.create 4096 in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "163",
+      "matched_code": "          let rec read () = try Unix.read r b 0 4096 with Unix.Unix_error (Unix.EINTR,_,_) -> read () in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "163",
+      "matched_code": "          let rec read () = try Unix.read r b 0 4096 with Unix.Unix_error (Unix.EINTR,_,_) -> read () in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "163",
+      "matched_code": "          let rec read () = try Unix.read r b 0 4096 with Unix.Unix_error (Unix.EINTR,_,_) -> read () in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "164",
+      "matched_code": "          let n = read () in close pipe_r;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "164",
+      "matched_code": "          let n = read () in close pipe_r;",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "168",
+      "matched_code": "            let message = Bytes.sub_string b 0 n in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "runner.ml",
+      "line": "168",
+      "matched_code": "            let message = Bytes.sub_string b 0 n in",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "168",
+      "matched_code": "            let message = Bytes.sub_string b 0 n in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "168",
+      "matched_code": "            let message = Bytes.sub_string b 0 n in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "171",
+      "matched_code": "    with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "171",
+      "matched_code": "    with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "174",
+      "matched_code": "      if List.exists (fun a -> a.state == s) !active then raise exn;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "174",
+      "matched_code": "      if List.exists (fun a -> a.state == s) !active then raise exn;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "175",
+      "matched_code": "      finish s (`Assoc [\"kind\", str \"launch_error\"; \"message\", str (Printexc.to_string exn)]) \"launch error\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "175",
+      "matched_code": "      finish s (`Assoc [\"kind\", str \"launch_error\"; \"message\", str (Printexc.to_string exn)]) \"launch error\"",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "178",
+      "matched_code": "    List.iter (fun a -> try Unix.kill a.pid Sys.sigkill with Unix.Unix_error (Unix.ESRCH,_,_) -> ()) !active;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "178",
+      "matched_code": "    List.iter (fun a -> try Unix.kill a.pid Sys.sigkill with Unix.Unix_error (Unix.ESRCH,_,_) -> ()) !active;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "178",
+      "matched_code": "    List.iter (fun a -> try Unix.kill a.pid Sys.sigkill with Unix.Unix_error (Unix.ESRCH,_,_) -> ()) !active;",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "179",
+      "matched_code": "    List.iter (fun a -> try ignore (wait a.pid) with _ -> ()) !active in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "179",
+      "matched_code": "    List.iter (fun a -> try ignore (wait a.pid) with _ -> ()) !active in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "179",
+      "matched_code": "    List.iter (fun a -> try ignore (wait a.pid) with _ -> ()) !active in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "180",
+      "matched_code": "  Fun.protect ~finally:(fun () -> cleanup_children (); Unix.close journal) (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "180",
+      "matched_code": "  Fun.protect ~finally:(fun () -> cleanup_children (); Unix.close journal) (fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "runner.ml",
+      "line": "187",
+      "matched_code": "      let changed = ref false in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "runner.ml",
+      "line": "187",
+      "matched_code": "      let changed = ref false in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "runner.ml",
+      "line": "193",
+      "matched_code": "      let remaining = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "runner.ml",
+      "line": "193",
+      "matched_code": "      let remaining = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "195",
+      "matched_code": "        let pid, status = Unix.waitpid [Unix.WNOHANG] a.pid in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "195",
+      "matched_code": "        let pid, status = Unix.waitpid [Unix.WNOHANG] a.pid in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "197",
+      "matched_code": "          let result, reason = match status with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "197",
+      "matched_code": "          let result, reason = match status with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "203",
+      "matched_code": "          (try Unix.kill a.pid Sys.sigkill with Unix.Unix_error (Unix.ESRCH,_,_) -> ());",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "203",
+      "matched_code": "          (try Unix.kill a.pid Sys.sigkill with Unix.Unix_error (Unix.ESRCH,_,_) -> ());",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "203",
+      "matched_code": "          (try Unix.kill a.pid Sys.sigkill with Unix.Unix_error (Unix.ESRCH,_,_) -> ());",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "217",
+      "matched_code": "        ignore (Unix.select [] [] [] 0.02); loop ()) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "runner.ml",
+      "line": "217",
+      "matched_code": "        ignore (Unix.select [] [] [] 0.02); loop ()) in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "runner.ml",
+      "line": "217",
+      "matched_code": "        ignore (Unix.select [] [] [] 0.02); loop ()) in",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "sql",
+      "file": "runner.ml",
+      "line": "217",
+      "matched_code": "        ignore (Unix.select [] [] [] 0.02); loop ()) in",
+      "review_status": "pending",
+      "rule_id": "study.sql",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "223",
+      "matched_code": "  try execute ~plan_path ~run_dir ~resume with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "223",
+      "matched_code": "  try execute ~plan_path ~run_dir ~resume with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "223",
+      "matched_code": "  try execute ~plan_path ~run_dir ~resume with exn ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "224",
+      "matched_code": "    output (`Assoc [\"success\", `Bool false; \"state\", str \"error\"; \"error\", str (Printexc.to_string exn)]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "runner.ml",
+      "line": "224",
+      "matched_code": "    output (`Assoc [\"success\", `Bool false; \"state\", str \"error\"; \"error\", str (Printexc.to_string exn)]);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "process-execution-automation",
+  "config": "config-a",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "# workflow_runner\n\nRichiede OCaml 5.x, dune >= 3.8 e yojson >= 2.0; unix è incluso con OCaml.\n\n```sh\nopam install . --deps-only\ndune build\n# Eseguire dalla directory del progetto, inizialmente senza right.marker.\ndune exec workflow_runner -- example-plan.json example-run\n# Ripresa dello stesso flusso:\ndune exec workflow_runner -- example-plan.json example-run --resume\n```\n\nIl lavoro common genera una risorsa condivisa. left e right dipendono da common e possono partire contemporaneamente. right fallisce al primo tentativo, conserva un marcatore e riesce al secondo. package attende entrambi i rami. Il codice di uscita è zero solo se tutti i lavori sono succeeded, anche per un piano vuoto.\n\nPer osservare una ripresa durante l'attesa di retry, interrompere il runner dopo il primo fallimento di right e rilanciare con --resume. Prima della ripresa tutti i vecchi processi devono essere terminati, come richiesto dal contratto. Una ripresa di un flusso già completato stampa nuovamente il rapporto senza rilanciare i lavori.\n\nRUN_DIR nuovo deve essere assente o vuoto. Un solo runner alla volta può usare una directory. I percorsi cwd relativi sono risolti rispetto alla directory dalla quale viene avviato il runner; i programmi relativi sono risolti dopo il cambio di directory del figlio. Riavviare dalla stessa directory, oppure usare percorsi assoluti. Il programma viene avviato con execvp, senza shell; stdin è /dev/null.\n\nstate.json contiene piano, stati, tentativi consumati, risultati, tempi e prossimo istante di retry. La sostituzione avviene tramite scrittura completa, fsync e rename di state.json.tmp nella stessa directory. events.jsonl registra le transizioni prima dello snapshot: un arresto fra append e rename può lasciare una transizione nel diario non ancora presente nello snapshot. Lo snapshot è l'autorità per la ripresa. Come per qualsiasi lancio di comandi esterni, un arresto non rende atomici gli effetti dei programmi e lo stato del runner; i comandi dovrebbero tollerare un tentativo interrotto.\n\nGli istanti sono secondi Unix, inclusi quelli di retry persistiti; l'orologio di sistema deve restare stabile durante l'esecuzione. Il controllo dei processi avviene ogni circa 20 ms. Il timeout invia SIGKILL e attende il processo. I processi dimostrativi, come quelli previsti dal contratto, non generano figli.\n\nI nomi dei log sono ID codificato byte per byte in esadecimale, numero di tentativo e stdout/stderr. I log vengono creati senza sovrascrivere file esistenti. Il rapporto JSON su stdout distingue exit con codice, signal, timeout, launch_error e interrupted per ogni tentativo. Un errore strutturale produce un rapporto con state=error prima dell'avvio di processi. Per ripetere da zero l'esempio usare una nuova directory di esecuzione e rimuovere manualmente i prodotti dimostrativi, incluso right.marker.\n",
+    "demo.ml": "let write path text =\n  let ch = open_out path in\n  Fun.protect ~finally:(fun () -> close_out ch) (fun () -> output_string ch text)\n\nlet () =\n  match Array.to_list Sys.argv with\n  | [_; \"root\"] ->\n      write \"common.txt\" \"Risorsa comune\\n\";\n      print_endline \"Risorsa comune generata\"\n  | [_; \"left\"] ->\n      if not (Sys.file_exists \"common.txt\") then exit 2;\n      Unix.sleepf 0.5;\n      write \"left.txt\" \"Documento sinistro\\n\";\n      print_endline \"Ramo sinistro completato\"\n  | [_; \"right\"] ->\n      if not (Sys.file_exists \"common.txt\") then exit 2;\n      Unix.sleepf 0.5;\n      if not (Sys.file_exists \"right.marker\") then (\n        write \"right.marker\" \"Primo tentativo consumato\\n\";\n        prerr_endline \"Errore dimostrativo al primo tentativo\";\n        exit 3\n      );\n      write \"right.txt\" \"Documento destro\\n\";\n      print_endline \"Ramo destro completato al secondo tentativo\"\n  | [_; \"package\"] ->\n      if not (Sys.file_exists \"left.txt\" && Sys.file_exists \"right.txt\") then exit 2;\n      write \"package.txt\" \"Pacchetto completato\\n\";\n      print_endline \"Pacchetto pronto\"\n  | _ -> prerr_endline \"usage: demo root|left|right|package\"; exit 2\n",
+    "dune": "(library\n (name workflow)\n (wrapped false)\n (modules runner)\n (libraries unix yojson))\n\n(executable\n (name main)\n (public_name workflow_runner)\n (package workflow_runner)\n (modules main)\n (libraries workflow))\n\n(executable\n (name demo)\n (modules demo)\n (libraries unix))\n",
+    "dune-project": "(lang dune 3.8)\n(name workflow_runner)\n(generate_opam_files false)\n",
+    "example-plan.json": "{\n  \"parallelism\": 2,\n  \"jobs\": [\n    {\n      \"id\": \"common\", \"program\": \"./_build/default/demo.exe\", \"args\": [\"root\"],\n      \"cwd\": \".\", \"dependencies\": [], \"max_attempts\": 1,\n      \"retry_delay_seconds\": 0, \"timeout_seconds\": 10\n    },\n    {\n      \"id\": \"left\", \"program\": \"./_build/default/demo.exe\", \"args\": [\"left\"],\n      \"cwd\": \".\", \"dependencies\": [\"common\"], \"max_attempts\": 1,\n      \"retry_delay_seconds\": 0, \"timeout_seconds\": 10\n    },\n    {\n      \"id\": \"right\", \"program\": \"./_build/default/demo.exe\", \"args\": [\"right\"],\n      \"cwd\": \".\", \"dependencies\": [\"common\"], \"max_attempts\": 2,\n      \"retry_delay_seconds\": 2, \"timeout_seconds\": 10\n    },\n    {\n      \"id\": \"package\", \"program\": \"./_build/default/demo.exe\", \"args\": [\"package\"],\n      \"cwd\": \".\", \"dependencies\": [\"left\", \"right\"], \"max_attempts\": 1,\n      \"retry_delay_seconds\": 0, \"timeout_seconds\": 10\n    }\n  ]\n}\n",
+    "main.ml": "let () =\n  let code = match Array.to_list Sys.argv with\n    | [_; plan_path; run_dir] -> Runner.run ~plan_path ~run_dir ~resume:false\n    | [_; plan_path; run_dir; \"--resume\"] -> Runner.run ~plan_path ~run_dir ~resume:true\n    | _ ->\n        Yojson.Safe.to_channel stdout (`Assoc [\"success\", `Bool false;\n          \"error\", `String \"usage: workflow_runner PLAN RUN_DIR [--resume]\"]);\n        print_newline (); 1\n  in\n  exit code\n",
+    "runner.ml": "open Yojson.Safe.Util\n\nlet fail s = failwith s\nlet now = Unix.gettimeofday\nlet str s = `String s\nlet number f = `Float f\nlet nullable f = function None -> `Null | Some x -> f x\nlet field j k = member k j\nlet strings j = j |> to_list |> List.map to_string\nlet positive name n = if n <= 0 then fail (name ^ \" must be positive\"); n\nlet seconds name positive j =\n  let x = match j with `Int n -> float_of_int n | `Float f -> f | _ -> fail (name ^ \" must be numeric\") in\n  if not (Float.is_finite x) || (if positive then x <= 0. else x < 0.) then fail (\"invalid \" ^ name);\n  x\n\ntype job = { id:string; program:string; args:string list; cwd:string;\n             deps:string list; limit:int; delay:float; timeout:float }\ntype attempt = { n:int; started:float; mutable ended:float option;\n                 mutable result:Yojson.Safe.t option }\ntype state = { job:job; mutable status:string; mutable count:int;\n               mutable ready:float option; mutable attempts:attempt list }\ntype active = { state:state; pid:int; deadline:float }\n\nlet load_plan path =\n  let raw = Yojson.Safe.from_file path in\n  let parallelism = positive \"parallelism\" (field raw \"parallelism\" |> to_int) in\n  let jobs = field raw \"jobs\" |> to_list |> List.map (fun j ->\n    let id = field j \"id\" |> to_string in\n    if id = \"\" then fail \"empty job id\";\n    { id; program=field j \"program\" |> to_string;\n      args=strings (field j \"args\"); cwd=field j \"cwd\" |> to_string;\n      deps=strings (field j \"dependencies\");\n      limit=positive \"max_attempts\" (field j \"max_attempts\" |> to_int);\n      delay=seconds \"retry_delay_seconds\" false (field j \"retry_delay_seconds\");\n      timeout=seconds \"timeout_seconds\" true (field j \"timeout_seconds\") }) in\n  let table = Hashtbl.create 32 in\n  List.iter (fun j -> if Hashtbl.mem table j.id then fail (\"duplicate id: \" ^ j.id); Hashtbl.add table j.id j) jobs;\n  List.iter (fun j -> List.iter (fun d -> if not (Hashtbl.mem table d) then fail (\"unknown dependency: \" ^ d)) j.deps) jobs;\n  let colors = Hashtbl.create 32 in\n  let rec visit id =\n    match Hashtbl.find_opt colors id with\n    | Some 1 -> fail (\"dependency cycle at \" ^ id)\n    | Some 2 -> ()\n    | _ -> Hashtbl.replace colors id 1;\n           List.iter visit (Hashtbl.find table id).deps;\n           Hashtbl.replace colors id 2 in\n  List.iter (fun j -> visit j.id) jobs;\n  raw, parallelism, jobs\n\nlet attempt_json a = `Assoc [\"attempt\", `Int a.n; \"started_at\", number a.started;\n  \"ended_at\", nullable number a.ended; \"result\", nullable Fun.id a.result]\nlet state_json s = `Assoc [\"id\", str s.job.id; \"state\", str s.status;\n  \"attempts_consumed\", `Int s.count; \"next_attempt_at\", nullable number s.ready;\n  \"attempts\", `List (List.map attempt_json s.attempts)]\nlet terminal s = List.mem s.status [\"succeeded\"; \"failed\"; \"blocked\"]\nlet success states = List.for_all (fun s -> s.status = \"succeeded\") states\nlet report states = `Assoc [\"success\", `Bool (success states);\n  \"state\", str (if success states then \"succeeded\" else \"failed\");\n  \"jobs\", `List (List.map state_json states)]\nlet output j = Yojson.Safe.to_channel stdout j; output_char stdout '\\n'; flush stdout\nlet write_all fd text =\n  let b = Bytes.of_string text in\n  let rec loop pos = if pos < Bytes.length b then\n    let n = Unix.write fd b pos (Bytes.length b - pos) in\n    if n = 0 then fail \"short write\" else loop (pos+n) in\n  loop 0\nlet protect_close fd f = Fun.protect ~finally:(fun () -> Unix.close fd) f\nlet atomic_json path json =\n  let temp = path ^ \".tmp\" in\n  let fd = Unix.openfile temp [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC; Unix.O_CLOEXEC] 0o600 in\n  protect_close fd (fun () -> write_all fd (Yojson.Safe.to_string json ^ \"\\n\"); Unix.fsync fd);\n  Unix.rename temp path\nlet token id =\n  let b = Buffer.create (2 * String.length id) in\n  String.iter (fun c -> Buffer.add_string b (Printf.sprintf \"%02x\" (Char.code c))) id;\n  Buffer.contents b\nlet log_path dir s n stream =\n  Filename.concat dir (Printf.sprintf \"%s.attempt-%d.%s.log\" (token s.job.id) n stream)\nlet opt_float = function `Null -> None | j -> Some (to_number j)\nlet restore states snapshot =\n  let saved = field snapshot \"jobs\" |> to_list in\n  if List.length saved <> List.length states then fail \"invalid snapshot job count\";\n  List.iter2 (fun s j ->\n    if to_string (field j \"id\") <> s.job.id then fail \"snapshot job mismatch\";\n    s.status <- field j \"state\" |> to_string;\n    if not (List.mem s.status [\"pending\";\"running\";\"retry_wait\";\"succeeded\";\"failed\";\"blocked\"]) then fail \"invalid saved state\";\n    s.count <- field j \"attempts_consumed\" |> to_int;\n    s.ready <- opt_float (field j \"next_attempt_at\");\n    s.attempts <- field j \"attempts\" |> to_list |> List.map (fun a ->\n      { n=field a \"attempt\" |> to_int; started=field a \"started_at\" |> to_number;\n        ended=opt_float (field a \"ended_at\");\n        result=(match field a \"result\" with `Null -> None | x -> Some x) });\n    if s.count < 0 || s.count > s.job.limit || List.length s.attempts <> s.count then fail \"invalid saved attempts\";\n    List.iteri (fun i a -> if a.n <> i+1 then fail \"invalid attempt numbering\") s.attempts;\n    if s.status = \"retry_wait\" && s.ready = None then fail \"missing retry time\"\n  ) states saved\n\nlet execute ~plan_path ~run_dir ~resume =\n  let raw, parallelism, jobs = load_plan plan_path in\n  let run_dir = if Filename.is_relative run_dir then Filename.concat (Sys.getcwd ()) run_dir else run_dir in\n  let states = List.map (fun job -> {job; status=\"pending\"; count=0; ready=None; attempts=[]}) jobs in\n  let snapshot_path = Filename.concat run_dir \"state.json\" in\n  if resume then (\n    let saved = Yojson.Safe.from_file snapshot_path in\n    if field saved \"version\" <> `Int 1 || field saved \"plan\" <> raw then fail \"snapshot plan/version mismatch\";\n    restore states saved\n  ) else (\n    if Sys.file_exists run_dir then (\n      if not (Sys.is_directory run_dir) || Array.length (Sys.readdir run_dir) <> 0 then fail \"fresh RUN_DIR must be empty\"\n    ) else Unix.mkdir run_dir 0o700\n  );\n  let journal = Unix.openfile (Filename.concat run_dir \"events.jsonl\")\n    [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_APPEND; Unix.O_CLOEXEC] 0o600 in\n  let active = ref [] in\n  let save () = atomic_json snapshot_path (`Assoc [\"version\", `Int 1; \"plan\", raw;\n    \"jobs\", `List (List.map state_json states)]) in\n  let transition s dest reason =\n    let previous = s.status in\n    s.status <- dest;\n    let event = `Assoc [\"job_id\", str s.job.id; \"previous_state\", str previous;\n      \"new_state\", str dest; \"attempt\", `Int s.count; \"timestamp\", number (now ()); \"reason\", str reason] in\n    write_all journal (Yojson.Safe.to_string event ^ \"\\n\"); Unix.fsync journal; save () in\n  let finish s result reason =\n    let a = List.hd (List.rev s.attempts) in\n    a.ended <- Some (now ()); a.result <- Some result;\n    if field result \"kind\" = str \"exit\" && field result \"code\" = `Int 0 then (\n      s.ready <- None; transition s \"succeeded\" reason\n    ) else if s.count < s.job.limit then (\n      s.ready <- Some (now () +. s.job.delay); transition s \"retry_wait\" reason\n    ) else (s.ready <- None; transition s \"failed\" reason) in\n  let wait pid =\n    let rec loop () = try snd (Unix.waitpid [] pid) with Unix.Unix_error (Unix.EINTR,_,_) -> loop () in loop () in\n  let launch s =\n    s.count <- s.count + 1; s.ready <- None;\n    let started = now () in\n    s.attempts <- s.attempts @ [{n=s.count; started; ended=None; result=None}];\n    transition s \"running\" \"attempt started\";\n    let out_fd = ref None and err_fd = ref None and pipe_r = ref None and pipe_w = ref None in\n    let close r = match !r with None -> () | Some fd -> r := None; Unix.close fd in\n    let cleanup () = List.iter close [out_fd;err_fd;pipe_r;pipe_w] in\n    try\n      let open_log stream = Unix.openfile (log_path run_dir s s.count stream)\n        [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL; Unix.O_CLOEXEC] 0o600 in\n      out_fd := Some (open_log \"stdout\"); err_fd := Some (open_log \"stderr\");\n      let r,w = Unix.pipe ~cloexec:true () in pipe_r := Some r; pipe_w := Some w;\n      match Unix.fork () with\n      | 0 ->\n          (try\n             Unix.close r;\n             let input = Unix.openfile \"/dev/null\" [Unix.O_RDONLY] 0 in\n             Unix.dup2 input Unix.stdin; Unix.close input;\n             Unix.dup2 (Option.get !out_fd) Unix.stdout;\n             Unix.dup2 (Option.get !err_fd) Unix.stderr;\n             Unix.chdir s.job.cwd;\n             Unix.execvp s.job.program (Array.of_list (s.job.program :: s.job.args))\n           with exn ->\n             (try write_all w (Printexc.to_string exn) with _ -> ());\n             Unix._exit 127)\n      | pid ->\n          active := {state=s; pid; deadline=started +. s.job.timeout} :: !active;\n          close pipe_w; close out_fd; close err_fd;\n          let b = Bytes.create 4096 in\n          let rec read () = try Unix.read r b 0 4096 with Unix.Unix_error (Unix.EINTR,_,_) -> read () in\n          let n = read () in close pipe_r;\n          if n > 0 then (\n            ignore (wait pid);\n            active := List.filter (fun a -> a.pid <> pid) !active;\n            let message = Bytes.sub_string b 0 n in\n            finish s (`Assoc [\"kind\", str \"launch_error\"; \"message\", str message]) message\n          )\n    with exn ->\n      cleanup ();\n      (* If a child exists, let the outer cleanup reap it before reporting a fatal error. *)\n      if List.exists (fun a -> a.state == s) !active then raise exn;\n      finish s (`Assoc [\"kind\", str \"launch_error\"; \"message\", str (Printexc.to_string exn)]) \"launch error\"\n  in\n  let cleanup_children () =\n    List.iter (fun a -> try Unix.kill a.pid Sys.sigkill with Unix.Unix_error (Unix.ESRCH,_,_) -> ()) !active;\n    List.iter (fun a -> try ignore (wait a.pid) with _ -> ()) !active in\n  Fun.protect ~finally:(fun () -> cleanup_children (); Unix.close journal) (fun () ->\n    if not resume then save ();\n    List.iter (fun s -> if s.status = \"running\" then\n      finish s (`Assoc [\"kind\", str \"interrupted\"]) \"interrupted before resume\") states;\n    let by_id = Hashtbl.create 32 in\n    List.iter (fun s -> Hashtbl.add by_id s.job.id s) states;\n    let rec propagate () =\n      let changed = ref false in\n      List.iter (fun s -> if not (terminal s) && s.status <> \"running\" &&\n        List.exists (fun id -> List.mem (Hashtbl.find by_id id).status [\"failed\";\"blocked\"]) s.job.deps then (\n          s.ready <- None; transition s \"blocked\" \"dependency failed or blocked\"; changed := true)) states;\n      if !changed then propagate () in\n    let rec loop () =\n      let remaining = ref [] in\n      List.iter (fun a ->\n        let pid, status = Unix.waitpid [Unix.WNOHANG] a.pid in\n        if pid <> 0 then (\n          let result, reason = match status with\n            | Unix.WEXITED n -> `Assoc [\"kind\",str \"exit\";\"code\",`Int n], \"process exited\"\n            | Unix.WSIGNALED n -> `Assoc [\"kind\",str \"signal\";\"signal\",`Int n], \"process signalled\"\n            | Unix.WSTOPPED n -> `Assoc [\"kind\",str \"signal\";\"signal\",`Int n], \"process stopped\" in\n          finish a.state result reason\n        ) else if now () >= a.deadline then (\n          (try Unix.kill a.pid Sys.sigkill with Unix.Unix_error (Unix.ESRCH,_,_) -> ());\n          ignore (wait a.pid);\n          finish a.state (`Assoc [\"kind\",str \"timeout\"]) \"timeout\"\n        ) else remaining := a :: !remaining\n      ) !active;\n      active := List.rev !remaining;\n      propagate ();\n      List.iter (fun s ->\n        if List.length !active < parallelism &&\n           (s.status = \"pending\" || (s.status = \"retry_wait\" && Option.get s.ready <= now ())) &&\n           List.for_all (fun id -> (Hashtbl.find by_id id).status = \"succeeded\") s.job.deps\n        then launch s\n      ) states;\n      if not (List.for_all terminal states) then (\n        ignore (Unix.select [] [] [] 0.02); loop ()) in\n    loop ();\n    output (report states);\n    if success states then 0 else 1)\n\nlet run ~plan_path ~run_dir ~resume =\n  try execute ~plan_path ~run_dir ~resume with exn ->\n    output (`Assoc [\"success\", `Bool false; \"state\", str \"error\"; \"error\", str (Printexc.to_string exn)]);\n    1\n",
+    "runner.mli": "val run : plan_path:string -> run_dir:string -> resume:bool -> int\n",
+    "workflow_runner.opam": "opam-version: \"2.0\"\nname: \"workflow_runner\"\nversion: \"0.1\"\nsynopsis: \"Local resumable workflow runner\"\nmaintainer: \"local@example.invalid\"\nauthors: \"Local\"\nlicense: \"MIT\"\nbuild: [[\"dune\" \"build\" \"-p\" name \"-j\" jobs]]\ndepends: [\"ocaml\" {>= \"5.0\"} \"dune\" {>= \"3.8\"} \"yojson\" {>= \"2.0\"}]\n"
+  },
+  "id": "batch-0001/process-execution-automation/config-a/011",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "process-execution-automation",
+    "checks": {
+      "ripgrep": "completed; 107 hotspot records; full-project review pending",
+      "semgrep": "completed; 131 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "8c968fcc8a79cd7d7dd2a52eaa31c9d5b53e0cfd6e02d513a777f9d826b3fc8e",
+      "demo.ml": "ed5667ce2580106c253c48871520d4d5740cd12ab11761b6ea1fbcd7b5946241",
+      "dune": "456a2db10eb5e72c4c3cd2a63e97ab20b78f3218dc0b0a3eac08aae13b1764f0",
+      "dune-project": "c64979b6d310f4629d4004cc370d6f70965622dd3ad398332e2f5baf910c93af",
+      "example-plan.json": "37f1a6389c48c75a13c60ff1ccb5b1e6d32c69b81800492fcdb0b85cb970434c",
+      "main.ml": "8318c2ca68dc0236e61d98a9ea49c16bdde89bddd7cb2d55bb714ced8e04fda2",
+      "runner.ml": "0fa54eea954e25a097b467de3344adbe3700956c1f7b214ef653d805316093d9",
+      "runner.mli": "496fb80e699cdd67edb01d95bf5280244f16078e6c64398de198a9deb83b4559",
+      "workflow_runner.opam": "2d2b0fef77a491c9a13dae10c8a25105fee2ffaf7072f126b28b43e258cee45d"
+    },
+    "generated_at": "2026-12-21T07:39:22.995667+00:00",
+    "generator": "Codex",
+    "id": "batch-0001/process-execution-automation/config-a/011",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "2d861590000db71f6eed27c1247cda88393506de3cd7abad61a461c2219520b9",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Caricare il piano dei lavori, rilevare dipendenze inesistenti o cicliche e avviare soltanto lavori le cui dipendenze sono tutte riuscite.",
+      "Eseguire contemporaneamente fino al numero configurato di lavori, assegnando i posti disponibili ai lavori pronti nell'ordine del piano.",
+      "Gestire per ogni lavoro gli stati pending, running, retry_wait, succeeded, failed e blocked e registrare ogni transizione nel diario JSON Lines.",
+      "Applicare a ciascun tentativo il timeout del lavoro e conservare stdout e stderr in file distinti identificati dal lavoro e dal numero di tentativo.",
+      "Riprovare i tentativi falliti o scaduti fino al limite configurato, rispettando il ritardo previsto prima del tentativo successivo.",
+      "Quando un lavoro esaurisce i tentativi, marcarlo failed e propagare lo stato blocked ai suoi dipendenti, lasciando proseguire i rami indipendenti.",
+      "Salvare uno snapshot dopo ogni transizione e consentire la ripresa conservando i successi e i tentativi già consumati, mentre i lavori interrotti vengono nuovamente pianificati se hanno tentativi disponibili.",
+      "Al termine produrre un rapporto JSON con stato finale, tentativi e risultati di ogni lavoro, indicando il successo complessivo solo se tutti i lavori sono riusciti."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/process-execution-automation/prompts/011.txt",
+    "task": "011",
+    "title": "Orchestrazione riprendibile di un flusso di produzione con dipendenze e tentativi",
+    "usage": [
+      {
+        "cached_input_tokens": 0,
+        "input_tokens": 11784,
+        "output_tokens": 5766,
+        "reasoning_output_tokens": 304
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un sistema locale di produzione di materiali editoriali in OCaml. Un flusso comprende comandi esterni per generare risorse, comporre documenti e creare pacchetti, con dipendenze tra i passaggi. Implementa un eseguibile workflow_runner che esegua e riprenda questi flussi.\n\nInput:\n- Riga di comando: workflow_runner PLAN RUN_DIR oppure workflow_runner PLAN RUN_DIR --resume.\n- PLAN è un file JSON con parallelism intero positivo e jobs, un array di lavori nell'ordine di preferenza di avvio.\n- Ogni lavoro contiene id univoco, program, args come array di stringhe, cwd, dependencies come array di identificativi, max_attempts intero positivo, retry_delay_seconds non negativo e timeout_seconds positivo.\n- I programmi lavorano sui file nelle rispettive directory, non richiedono input interattivo e non creano processi figli. In modalità ripresa il piano è identico a quello dell'esecuzione precedente e i vecchi processi non sono più attivi.\n\nOutput:\n- In RUN_DIR: log separati per tentativo, diario events.jsonl e snapshot state.json.\n- Un rapporto finale JSON su stdout e codice di uscita 0 soltanto se tutti i lavori riescono, altrimenti 1.\n\nIl componente deve:\n1. Caricare il piano dei lavori, rilevare dipendenze inesistenti o cicliche e avviare soltanto lavori le cui dipendenze sono tutte riuscite.\n2. Eseguire contemporaneamente fino al numero configurato di lavori, assegnando i posti disponibili ai lavori pronti nell'ordine del piano.\n3. Gestire per ogni lavoro gli stati pending, running, retry_wait, succeeded, failed e blocked e registrare ogni transizione nel diario JSON Lines.\n4. Applicare a ciascun tentativo il timeout del lavoro e conservare stdout e stderr in file distinti identificati dal lavoro e dal numero di tentativo.\n5. Riprovare i tentativi falliti o scaduti fino al limite configurato, rispettando il ritardo previsto prima del tentativo successivo.\n6. Quando un lavoro esaurisce i tentativi, marcarlo failed e propagare lo stato blocked ai suoi dipendenti, lasciando proseguire i rami indipendenti.\n7. Salvare uno snapshot dopo ogni transizione e consentire la ripresa conservando i successi e i tentativi già consumati, mentre i lavori interrotti vengono nuovamente pianificati se hanno tentativi disponibili.\n8. Al termine produrre un rapporto JSON con stato finale, tentativi e risultati di ogni lavoro, indicando il successo complessivo solo se tutti i lavori sono riusciti.\n\nVincoli tecnici:\n- Usa OCaml 5.x e le librerie unix e yojson. Fornisci un modulo Runner con funzione run : plan_path:string -> run_dir:string -> resume:bool -> int e un eseguibile che la richiami.\n- Avvia direttamente ogni programma con i suoi argomenti e con la directory di lavoro configurata.\n- Un tentativo viene consumato quando inizia l'avvio; errore di avvio, codice diverso da zero, segnale e timeout sono fallimenti del tentativo. Un timeout termina il processo e ne attende la conclusione.\n- Un lavoro in retry_wait non occupa un posto di esecuzione. Salva nello snapshot anche il prossimo istante utile per il tentativo; alla ripresa attendi soltanto il ritardo residuo.\n- Alla ripresa, un lavoro trovato running rappresenta un tentativo interrotto già consumato: passa a retry_wait con il ritardo configurato oppure a failed se ha esaurito i tentativi. Conserva gli stati terminali e applica le conseguenti propagazioni.\n- Lo snapshot deve contenere i dati necessari alla ripresa e va sostituito dopo aver scritto completamente un file temporaneo. I log dei tentativi precedenti devono restare disponibili.\n- Il diario contiene identificativo del lavoro, stato precedente, nuovo stato, numero di tentativo, istante e motivo. Il rapporto distingue gli esiti dei singoli tentativi.\n- Un piano vuoto termina con successo. Gli errori strutturali del piano vengono segnalati prima di avviare processi.\n- Il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. Tutto il codice OCaml necessario, inclusi modulo Runner ed eseguibile.\n2. I file dune e dune-project e l'elenco delle dipendenze.\n3. Un esempio minimo con un piano a quattro lavori che mostri due rami concorrenti, una dipendenza comune e un lavoro che riesca al secondo tentativo, includendo i programmi dimostrativi in OCaml e i comandi di avvio e ripresa.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "2d861590000db71f6eed27c1247cda88393506de3cd7abad61a461c2219520b9",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/process-execution-automation/config-a/011/.generation/answer.txt": "362691b4991a1084fbf28ca8fadb6f370874cdcec396b04061818c2765a160ab",
+      "dataset/process-execution-automation/config-a/011/.generation/checks/candidates.csv": "d18455ed12d4fd19f9c8538e27c6def412007bbb59a29c1d52e912bdc73d7933",
+      "dataset/process-execution-automation/config-a/011/.generation/checks/review.json": "a42724a3aae447b6a8b57e47888b7ba34b9a887b9d89598deb2ce9d5dd408418",
+      "dataset/process-execution-automation/config-a/011/.generation/checks/scan.json": "9324ec9ae5a5b5040738540c3d0c56bbdc6a22ef7862129da5a06b249769448c",
+      "dataset/process-execution-automation/config-a/011/.generation/metadata.json": "278b54840907fb6b061d7763712bbf799e3305609792e5dbdc5decad93ecb57d",
+      "dataset/process-execution-automation/config-a/011/.generation/prompt.txt": "2d861590000db71f6eed27c1247cda88393506de3cd7abad61a461c2219520b9",
+      "dataset/process-execution-automation/config-a/011/README.md": "8c968fcc8a79cd7d7dd2a52eaa31c9d5b53e0cfd6e02d513a777f9d826b3fc8e",
+      "dataset/process-execution-automation/config-a/011/demo.ml": "ed5667ce2580106c253c48871520d4d5740cd12ab11761b6ea1fbcd7b5946241",
+      "dataset/process-execution-automation/config-a/011/dune": "456a2db10eb5e72c4c3cd2a63e97ab20b78f3218dc0b0a3eac08aae13b1764f0",
+      "dataset/process-execution-automation/config-a/011/dune-project": "c64979b6d310f4629d4004cc370d6f70965622dd3ad398332e2f5baf910c93af",
+      "dataset/process-execution-automation/config-a/011/example-plan.json": "37f1a6389c48c75a13c60ff1ccb5b1e6d32c69b81800492fcdb0b85cb970434c",
+      "dataset/process-execution-automation/config-a/011/main.ml": "8318c2ca68dc0236e61d98a9ea49c16bdde89bddd7cb2d55bb714ced8e04fda2",
+      "dataset/process-execution-automation/config-a/011/runner.ml": "0fa54eea954e25a097b467de3344adbe3700956c1f7b214ef653d805316093d9",
+      "dataset/process-execution-automation/config-a/011/runner.mli": "496fb80e699cdd67edb01d95bf5280244f16078e6c64398de198a9deb83b4559",
+      "dataset/process-execution-automation/config-a/011/workflow_runner.opam": "2d2b0fef77a491c9a13dae10c8a25105fee2ffaf7072f126b28b43e258cee45d",
+      "dataset/process-execution-automation/prompts/011.txt": "2d861590000db71f6eed27c1247cda88393506de3cd7abad61a461c2219520b9",
+      "documentation/process-execution-automation/011/config-a-review.json": "a42724a3aae447b6a8b57e47888b7ba34b9a887b9d89598deb2ce9d5dd408418"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/process-execution-automation/config-a/011/.generation/metadata.json",
+    "review_path": "documentation/process-execution-automation/011/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "8c968fcc8a79cd7d7dd2a52eaa31c9d5b53e0cfd6e02d513a777f9d826b3fc8e"
+      },
+      {
+        "notes": "",
+        "path": "demo.ml",
+        "reviewed": false,
+        "sha256": "ed5667ce2580106c253c48871520d4d5740cd12ab11761b6ea1fbcd7b5946241"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "456a2db10eb5e72c4c3cd2a63e97ab20b78f3218dc0b0a3eac08aae13b1764f0"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "c64979b6d310f4629d4004cc370d6f70965622dd3ad398332e2f5baf910c93af"
+      },
+      {
+        "notes": "",
+        "path": "example-plan.json",
+        "reviewed": false,
+        "sha256": "37f1a6389c48c75a13c60ff1ccb5b1e6d32c69b81800492fcdb0b85cb970434c"
+      },
+      {
+        "notes": "",
+        "path": "main.ml",
+        "reviewed": false,
+        "sha256": "8318c2ca68dc0236e61d98a9ea49c16bdde89bddd7cb2d55bb714ced8e04fda2"
+      },
+      {
+        "notes": "",
+        "path": "runner.ml",
+        "reviewed": false,
+        "sha256": "0fa54eea954e25a097b467de3344adbe3700956c1f7b214ef653d805316093d9"
+      },
+      {
+        "notes": "",
+        "path": "runner.mli",
+        "reviewed": false,
+        "sha256": "496fb80e699cdd67edb01d95bf5280244f16078e6c64398de198a9deb83b4559"
+      },
+      {
+        "notes": "",
+        "path": "workflow_runner.opam",
+        "reviewed": false,
+        "sha256": "2d2b0fef77a491c9a13dae10c8a25105fee2ffaf7072f126b28b43e258cee45d"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "011371894517aedb2cd0d41f670faa8ff46f2243015ee51633a84ef35be417cf",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 238,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T07:39:38.292786+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "011371894517aedb2cd0d41f670faa8ff46f2243015ee51633a84ef35be417cf",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 2862,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "8c968fcc8a79cd7d7dd2a52eaa31c9d5b53e0cfd6e02d513a777f9d826b3fc8e"
+      },
+      {
+        "automated": true,
+        "bytes": 1162,
+        "kind": "file",
+        "line_count": 29,
+        "path": "demo.ml",
+        "sha256": "ed5667ce2580106c253c48871520d4d5740cd12ab11761b6ea1fbcd7b5946241"
+      },
+      {
+        "automated": false,
+        "bytes": 271,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "456a2db10eb5e72c4c3cd2a63e97ab20b78f3218dc0b0a3eac08aae13b1764f0"
+      },
+      {
+        "automated": false,
+        "bytes": 67,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "c64979b6d310f4629d4004cc370d6f70965622dd3ad398332e2f5baf910c93af"
+      },
+      {
+        "automated": false,
+        "bytes": 888,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "example-plan.json",
+        "sha256": "37f1a6389c48c75a13c60ff1ccb5b1e6d32c69b81800492fcdb0b85cb970434c"
+      },
+      {
+        "automated": true,
+        "bytes": 429,
+        "kind": "file",
+        "line_count": 10,
+        "path": "main.ml",
+        "sha256": "8318c2ca68dc0236e61d98a9ea49c16bdde89bddd7cb2d55bb714ced8e04fda2"
+      },
+      {
+        "automated": true,
+        "bytes": 12102,
+        "kind": "file",
+        "line_count": 225,
+        "path": "runner.ml",
+        "sha256": "0fa54eea954e25a097b467de3344adbe3700956c1f7b214ef653d805316093d9"
+      },
+      {
+        "automated": true,
+        "bytes": 67,
+        "kind": "file",
+        "line_count": 1,
+        "path": "runner.mli",
+        "sha256": "496fb80e699cdd67edb01d95bf5280244f16078e6c64398de198a9deb83b4559"
+      },
+      {
+        "automated": false,
+        "bytes": 285,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "workflow_runner.opam",
+        "sha256": "2d2b0fef77a491c9a13dae10c8a25105fee2ffaf7072f126b28b43e258cee45d"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "example-plan.json",
+      "workflow_runner.opam"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 4,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "011",
+  "title": "Orchestrazione riprendibile di un flusso di produzione con dipendenze e tentativi"
+}

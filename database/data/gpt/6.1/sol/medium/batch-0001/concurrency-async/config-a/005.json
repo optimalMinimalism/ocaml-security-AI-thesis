@@ -1,0 +1,2935 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.0)\\n(name collection_export)\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name export_session)\\n (modules export_session)\\n (libraries lwt.unix))\\n\\n(executable\\n (name main)\\n (modules main)\\n (libraries export_session lwt.unix))\\n\"},{\"path\":\"export_session.mli\",\"content\":\"type item = { id : string; source : string }\\n\\ntype phase = Preparing | Paused | Stopping | Publishing | Finished\\n\\ntype item_state =\\n  | Pending\\n  | Running of { attempt : int }\\n  | Waiting_retry of { attempts : int; last_error : string }\\n  | Ready of string\\n  | Failed of string\\n  | Skipped\\n\\ntype item_snapshot = { item : item; state : item_state }\\n\\ntype snapshot = { phase : phase; items : item_snapshot list }\\n\\ntype outcome =\\n  | Publication_succeeded\\n  | Preparation_failed of { id : string; error : string }\\n  | Cancelled\\n  | Publication_failed of string\\n\\ntype report = {\\n  outcome : outcome;\\n  published_reference : string option;\\n  items : item_snapshot list;\\n}\\n\\ntype t\\n\\n(** Starts immediately. Invalid arguments raise [Invalid_argument].\\n    [retry_delay] must be finite and nonnegative; IDs must be distinct.\\n    All operations must run cooperatively in the same domain.\\n    Callback exceptions, including synchronous exceptions, become strings\\n    through [Printexc.to_string]. *)\\nval start :\\n  parallelism:int ->\\n  max_attempts:int ->\\n  retry_delay:float ->\\n  prepare:(item -> string Lwt.t) ->\\n  publish:((string * string) list -> string Lwt.t) ->\\n  item list -> t\\n\\nval pause : t -> unit\\nval resume : t -> unit\\nval cancel : t -> unit\\nval snapshot : t -> snapshot\\n\\n(** Returns the final report. Callers must not cancel this promise. *)\\nval await : t -> report Lwt.t\\n\"},{\"path\":\"export_session.ml\",\"content\":\"type item = { id : string; source : string }\\n\\ntype phase = Preparing | Paused | Stopping | Publishing | Finished\\n\\ntype item_state =\\n  | Pending\\n  | Running of { attempt : int }\\n  | Waiting_retry of { attempts : int; last_error : string }\\n  | Ready of string\\n  | Failed of string\\n  | Skipped\\n\\ntype item_snapshot = { item : item; state : item_state }\\ntype snapshot = { phase : phase; items : item_snapshot list }\\n\\ntype outcome =\\n  | Publication_succeeded\\n  | Preparation_failed of { id : string; error : string }\\n  | Cancelled\\n  | Publication_failed of string\\n\\ntype report = {\\n  outcome : outcome;\\n  published_reference : string option;\\n  items : item_snapshot list;\\n}\\n\\ntype entry = {\\n  item : item;\\n  mutable state : item_state;\\n  mutable retry_ready : bool;\\n  mutable timer : unit Lwt.t option;\\n}\\n\\ntype t = {\\n  entries : entry array;\\n  parallelism : int;\\n  max_attempts : int;\\n  retry_delay : float;\\n  prepare : item -> string Lwt.t;\\n  publish : (string * string) list -> string Lwt.t;\\n  mutable phase : phase;\\n  mutable active : int;\\n  mutable stop_reason : outcome option;\\n  mutable pumping : bool;\\n  mutable pump_again : bool;\\n  result : report Lwt.t;\\n  resolver : report Lwt.u;\\n}\\n\\nlet item_snapshots t : item_snapshot list =\\n  Array.to_list\\n    (Array.map (fun (e : entry) -> { item = e.item; state = e.state }) t.entries)\\n\\nlet snapshot t : snapshot = { phase = t.phase; items = item_snapshots t }\\nlet await t = t.result\\n\\nlet finish t outcome published_reference =\\n  if t.phase <> Finished then begin\\n    t.phase <- Finished;\\n    let report = { outcome; published_reference; items = item_snapshots t } in\\n    Lwt.wakeup_later t.resolver report\\n  end\\n\\nlet stop t reason =\\n  match t.phase with\\n  | Publishing | Finished | Stopping -> ()\\n  | Preparing | Paused ->\\n      (* Store the winning event before touching timers. *)\\n      t.stop_reason <- Some reason;\\n      t.phase <- Stopping;\\n      Array.iter\\n        (fun e ->\\n          match e.state with\\n          | Pending | Waiting_retry _ ->\\n              e.state <- Skipped;\\n              e.retry_ready <- false;\\n              let timer = e.timer in\\n              e.timer <- None;\\n              Option.iter Lwt.cancel timer\\n          | Running _ | Ready _ | Failed _ | Skipped -> ())\\n        t.entries\\n\\nlet next_ready t =\\n  let rec search i =\\n    if i = Array.length t.entries then None\\n    else\\n      let e = t.entries.(i) in\\n      match e.state with\\n      | Pending -> Some (e, 1)\\n      | Waiting_retry { attempts; _ } when e.retry_ready ->\\n          Some (e, attempts + 1)\\n      | _ -> search (i + 1)\\n  in\\n  search 0\\n\\nlet all_ready t =\\n  Array.for_all (fun e -> match e.state with Ready _ -> true | _ -> false)\\n    t.entries\\n\\n(* The trampoline prevents immediate Lwt callbacks from recursively scheduling\\n   work. Every scheduling decision rescans entries in input order. *)\\nlet rec pump t =\\n  if t.pumping then t.pump_again <- true\\n  else begin\\n    t.pumping <- true;\\n    Fun.protect\\n      ~finally:(fun () -> t.pumping <- false)\\n      (fun () ->\\n        t.pump_again <- true;\\n        while t.pump_again do\\n          t.pump_again <- false;\\n          match t.phase with\\n          | Preparing ->\\n              fill_slots t;\\n              if t.phase = Preparing && t.active = 0 && all_ready t then\\n                begin_publish t\\n          | Stopping ->\\n              if t.active = 0 then\\n                (match t.stop_reason with\\n                 | Some reason -> finish t reason None\\n                 | None -> assert false)\\n          | Paused | Publishing | Finished -> ()\\n        done)\\n  end\\n\\nand fill_slots t =\\n  let keep_going = ref true in\\n  while !keep_going && t.phase = Preparing && t.active < t.parallelism do\\n    match next_ready t with\\n    | None -> keep_going := false\\n    | Some (e, attempt) -> launch t e attempt\\n  done\\n\\nand launch t e attempt =\\n  e.retry_ready <- false;\\n  e.timer <- None;\\n  e.state <- Running { attempt };\\n  t.active <- t.active + 1;\\n  (* Establish Running and occupy the slot before invoking user code. *)\\n  let work =\\n    Lwt.catch (fun () -> t.prepare e.item) (fun exn -> Lwt.fail exn)\\n  in\\n  Lwt.on_any work\\n    (fun artifact ->\\n      t.active <- t.active - 1;\\n      e.state <- Ready artifact;\\n      pump t)\\n    (fun exn ->\\n      t.active <- t.active - 1;\\n      let error = Printexc.to_string exn in\\n      if t.phase = Stopping then e.state <- Failed error\\n      else if attempt >= t.max_attempts then begin\\n        e.state <- Failed error;\\n        stop t (Preparation_failed { id = e.item.id; error })\\n      end else begin\\n        e.state <- Waiting_retry { attempts = attempt; last_error = error };\\n        let timer = Lwt_unix.sleep t.retry_delay in\\n        e.timer <- Some timer;\\n        Lwt.on_any timer\\n          (fun () ->\\n            e.timer <- None;\\n            (match e.state with\\n             | Waiting_retry _ -> e.retry_ready <- true\\n             | _ -> ());\\n            pump t)\\n          (fun _ -> ())\\n      end;\\n      pump t)\\n\\nand begin_publish t =\\n  let artifacts =\\n    Array.to_list\\n      (Array.map\\n         (fun e ->\\n           match e.state with\\n           | Ready artifact -> (e.item.id, artifact)\\n           | _ -> assert false)\\n         t.entries)\\n  in\\n  (* Commands invoked even from inside publish now have no effect. *)\\n  t.phase <- Publishing;\\n  let work =\\n    Lwt.catch (fun () -> t.publish artifacts) (fun exn -> Lwt.fail exn)\\n  in\\n  Lwt.on_any work\\n    (fun reference -> finish t Publication_succeeded (Some reference))\\n    (fun exn -> finish t (Publication_failed (Printexc.to_string exn)) None)\\n\\nlet pause t =\\n  match t.phase with\\n  | Preparing -> t.phase <- Paused\\n  | Paused | Stopping | Publishing | Finished -> ()\\n\\nlet resume t =\\n  match t.phase with\\n  | Paused -> t.phase <- Preparing; pump t\\n  | Preparing | Stopping | Publishing | Finished -> ()\\n\\nlet cancel t =\\n  stop t Cancelled;\\n  pump t\\n\\nlet start ~parallelism ~max_attempts ~retry_delay ~prepare ~publish items =\\n  if parallelism <= 0 then invalid_arg \\\"Export_session: parallelism must be positive\\\";\\n  if max_attempts <= 0 then invalid_arg \\\"Export_session: max_attempts must be positive\\\";\\n  if not (Float.is_finite retry_delay) || retry_delay < 0. then\\n    invalid_arg \\\"Export_session: retry_delay must be finite and nonnegative\\\";\\n  let ids = Hashtbl.create 16 in\\n  List.iter\\n    (fun (item : item) ->\\n      if Hashtbl.mem ids item.id then\\n        invalid_arg \\\"Export_session: duplicate item identifier\\\";\\n      Hashtbl.add ids item.id ())\\n    items;\\n  let result, resolver = Lwt.wait () in\\n  let entries =\\n    Array.of_list\\n      (List.map\\n         (fun item -> { item; state = Pending; retry_ready = false; timer = None })\\n         items)\\n  in\\n  let t = {\\n    entries; parallelism; max_attempts; retry_delay; prepare; publish;\\n    phase = Preparing; active = 0; stop_reason = None;\\n    pumping = false; pump_again = false; result; resolver;\\n  } in\\n  pump t;\\n  t\\n\"},{\"path\":\"main.ml\",\"content\":\"open Lwt.Infix\\nopen Export_session\\n\\nlet print_report label (report : report) =\\n  let outcome =\\n    match report.outcome with\\n    | Publication_succeeded -> \\\"pubblicazione riuscita\\\"\\n    | Preparation_failed { id; error } -> \\\"preparazione fallita: \\\" ^ id ^ \\\": \\\" ^ error\\n    | Cancelled -> \\\"annullamento\\\"\\n    | Publication_failed error -> \\\"pubblicazione fallita: \\\" ^ error\\n  in\\n  Printf.printf \\\"%s: %s\\\\n%!\\\" label outcome;\\n  Option.iter (Printf.printf \\\"Riferimento: %s\\\\n%!\\\") report.published_reference;\\n  List.iter\\n    (fun (entry : item_snapshot) ->\\n      let state = match entry.state with\\n        | Pending -> \\\"Pending\\\"\\n        | Running { attempt } -> Printf.sprintf \\\"Running(%d)\\\" attempt\\n        | Waiting_retry { attempts; last_error } ->\\n            Printf.sprintf \\\"Waiting_retry(%d, %s)\\\" attempts last_error\\n        | Ready artifact -> \\\"Ready(\\\" ^ artifact ^ \\\")\\\"\\n        | Failed error -> \\\"Failed(\\\" ^ error ^ \\\")\\\"\\n        | Skipped -> \\\"Skipped\\\"\\n      in\\n      Printf.printf \\\"  %s: %s\\\\n%!\\\" entry.item.id state)\\n    report.items\\n\\nlet retry_and_pause () =\\n  let attempts = ref 0 in\\n  let prepared, prepared_wakener = Lwt.wait () in\\n  let prepare item =\\n    incr attempts;\\n    if !attempts = 1 then Lwt.fail (Failure \\\"errore temporaneo\\\")\\n    else\\n      Lwt_unix.sleep 0.02 >|= fun () ->\\n      Lwt.wakeup_later prepared_wakener ();\\n      \\\"artifact:\\\" ^ item.source\\n  in\\n  let publish artifacts =\\n    Printf.printf \\\"Pubblicazione di %d elementi\\\\n%!\\\" (List.length artifacts);\\n    Lwt.return \\\"collection://example\\\"\\n  in\\n  let session = start ~parallelism:1 ~max_attempts:2 ~retry_delay:0.02\\n      ~prepare ~publish [{ id = \\\"a\\\"; source = \\\"alpha\\\" }] in\\n  (* The failed first attempt is already waiting for retry. The timer keeps\\n     running while paused; resuming starts the second attempt. *)\\n  pause session;\\n  Lwt_unix.sleep 0.04 >>= fun () ->\\n  resume session;\\n  (* Pause with the second attempt running, before it can finish. *)\\n  pause session;\\n  prepared >>= fun () ->\\n  let view = snapshot session in\\n  assert (view.phase = Paused);\\n  assert (List.for_all\\n    (fun (e : item_snapshot) -> match e.state with Ready _ -> true | _ -> false)\\n    view.items);\\n  Printf.printf \\\"Tutti pronti; pubblicazione sospesa dalla pausa\\\\n%!\\\";\\n  resume session;\\n  await session >|= print_report \\\"Prima sessione\\\"\\n\\nlet cancelled_during_prepare () =\\n  let started, started_wakener = Lwt.wait () in\\n  let prepare item =\\n    Lwt.wakeup_later started_wakener ();\\n    Lwt_unix.sleep 0.03 >|= fun () -> \\\"artifact:\\\" ^ item.source\\n  in\\n  let publish _ = failwith \\\"questa sessione non deve pubblicare\\\" in\\n  let session = start ~parallelism:1 ~max_attempts:2 ~retry_delay:0.01\\n      ~prepare ~publish\\n      [{ id = \\\"b\\\"; source = \\\"beta\\\" }; { id = \\\"c\\\"; source = \\\"gamma\\\" }] in\\n  started >>= fun () ->\\n  cancel session;\\n  cancel session;\\n  assert ((snapshot session).phase = Stopping);\\n  await session >|= fun report ->\\n  (* b finishes successfully; c never starts and becomes Skipped. *)\\n  print_report \\\"Seconda sessione\\\" report\\n\\nlet () =\\n  Lwt_main.run (retry_and_pause () >>= cancelled_during_prepare)\\n\"},{\"path\":\"README.md\",\"content\":\"Richiede OCaml 5.x, Dune >= 3.0 e Lwt con lwt.unix.\\n\\nInstallazione delle dipendenze:\\n\\n```sh\\nopam install 'ocaml>=5.0.0' 'dune>=3.0' lwt\\n```\\n\\nEsecuzione:\\n\\n```sh\\ndune exec ./main.exe\\n```\\n\\nLa prima sessione fallisce al primo tentativo, lascia decorrere il timer durante una pausa, avvia il retry dopo resume e viene nuovamente sospesa prima che termini la preparazione. La pubblicazione parte soltanto dopo l'ultimo resume.\\n\\nLa seconda sessione viene annullata con una preparazione attiva: attende il suo completamento, conserva il relativo artefatto e marca Skipped l'elemento mai avviato.\\n\\nLe funzioni di controllo e snapshot sono sincrone. Usare il modulo nello stesso dominio con concorrenza cooperativa Lwt. Le callback devono restituire promesse senza bloccare il dominio. Non cancellare la promessa restituita da await.\\n\"}]}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "32",
+      "matched_code": "  mutable timer : unit Lwt.t option;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "32",
+      "matched_code": "  mutable timer : unit Lwt.t option;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "40",
+      "matched_code": "  prepare : item -> string Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "40",
+      "matched_code": "  prepare : item -> string Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "41",
+      "matched_code": "  publish : (string * string) list -> string Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "41",
+      "matched_code": "  publish : (string * string) list -> string Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "47",
+      "matched_code": "  result : report Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "47",
+      "matched_code": "  result : report Lwt.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "48",
+      "matched_code": "  resolver : report Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "48",
+      "matched_code": "  resolver : report Lwt.u;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "52",
+      "matched_code": "  Array.to_list",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "52",
+      "matched_code": "  Array.to_list",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "52",
+      "matched_code": "  Array.to_list",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "52",
+      "matched_code": "  Array.to_list",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "53",
+      "matched_code": "    (Array.map (fun (e : entry) -> { item = e.item; state = e.state }) t.entries)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "53",
+      "matched_code": "    (Array.map (fun (e : entry) -> { item = e.item; state = e.state }) t.entries)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "53",
+      "matched_code": "    (Array.map (fun (e : entry) -> { item = e.item; state = e.state }) t.entries)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "53",
+      "matched_code": "    (Array.map (fun (e : entry) -> { item = e.item; state = e.state }) t.entries)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "62",
+      "matched_code": "    Lwt.wakeup_later t.resolver report",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "62",
+      "matched_code": "    Lwt.wakeup_later t.resolver report",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "66",
+      "matched_code": "  match t.phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "66",
+      "matched_code": "  match t.phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "72",
+      "matched_code": "      Array.iter",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "72",
+      "matched_code": "      Array.iter",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "72",
+      "matched_code": "      Array.iter",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "72",
+      "matched_code": "      Array.iter",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "74",
+      "matched_code": "          match e.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "74",
+      "matched_code": "          match e.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "80",
+      "matched_code": "              Option.iter Lwt.cancel timer",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "80",
+      "matched_code": "              Option.iter Lwt.cancel timer",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "86",
+      "matched_code": "    if i = Array.length t.entries then None",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "86",
+      "matched_code": "    if i = Array.length t.entries then None",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "86",
+      "matched_code": "    if i = Array.length t.entries then None",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "86",
+      "matched_code": "    if i = Array.length t.entries then None",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "89",
+      "matched_code": "      match e.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "89",
+      "matched_code": "      match e.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "98",
+      "matched_code": "  Array.for_all (fun e -> match e.state with Ready _ -> true | _ -> false)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "98",
+      "matched_code": "  Array.for_all (fun e -> match e.state with Ready _ -> true | _ -> false)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "98",
+      "matched_code": "  Array.for_all (fun e -> match e.state with Ready _ -> true | _ -> false)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "98",
+      "matched_code": "  Array.for_all (fun e -> match e.state with Ready _ -> true | _ -> false)",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "98",
+      "matched_code": "  Array.for_all (fun e -> match e.state with Ready _ -> true | _ -> false)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "98",
+      "matched_code": "  Array.for_all (fun e -> match e.state with Ready _ -> true | _ -> false)",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "111",
+      "matched_code": "        while t.pump_again do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "111",
+      "matched_code": "        while t.pump_again do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "113",
+      "matched_code": "          match t.phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "113",
+      "matched_code": "          match t.phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "120",
+      "matched_code": "                (match t.stop_reason with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "120",
+      "matched_code": "                (match t.stop_reason with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "122",
+      "matched_code": "                 | None -> assert false)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "122",
+      "matched_code": "                 | None -> assert false)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "128",
+      "matched_code": "  let keep_going = ref true in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "128",
+      "matched_code": "  let keep_going = ref true in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "129",
+      "matched_code": "  while !keep_going && t.phase = Preparing && t.active < t.parallelism do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "129",
+      "matched_code": "  while !keep_going && t.phase = Preparing && t.active < t.parallelism do",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "130",
+      "matched_code": "    match next_ready t with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "130",
+      "matched_code": "    match next_ready t with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "142",
+      "matched_code": "    Lwt.catch (fun () -> t.prepare e.item) (fun exn -> Lwt.fail exn)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "142",
+      "matched_code": "    Lwt.catch (fun () -> t.prepare e.item) (fun exn -> Lwt.fail exn)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "142",
+      "matched_code": "    Lwt.catch (fun () -> t.prepare e.item) (fun exn -> Lwt.fail exn)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "144",
+      "matched_code": "  Lwt.on_any work",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "144",
+      "matched_code": "  Lwt.on_any work",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "151",
+      "matched_code": "      let error = Printexc.to_string exn in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "151",
+      "matched_code": "      let error = Printexc.to_string exn in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "158",
+      "matched_code": "        let timer = Lwt_unix.sleep t.retry_delay in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "158",
+      "matched_code": "        let timer = Lwt_unix.sleep t.retry_delay in",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "160",
+      "matched_code": "        Lwt.on_any timer",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "160",
+      "matched_code": "        Lwt.on_any timer",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "163",
+      "matched_code": "            (match e.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "163",
+      "matched_code": "            (match e.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "173",
+      "matched_code": "    Array.to_list",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "173",
+      "matched_code": "    Array.to_list",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "173",
+      "matched_code": "    Array.to_list",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "173",
+      "matched_code": "    Array.to_list",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "174",
+      "matched_code": "      (Array.map",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "174",
+      "matched_code": "      (Array.map",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "174",
+      "matched_code": "      (Array.map",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "174",
+      "matched_code": "      (Array.map",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "176",
+      "matched_code": "           match e.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "176",
+      "matched_code": "           match e.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "178",
+      "matched_code": "           | _ -> assert false)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "178",
+      "matched_code": "           | _ -> assert false)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "184",
+      "matched_code": "    Lwt.catch (fun () -> t.publish artifacts) (fun exn -> Lwt.fail exn)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "184",
+      "matched_code": "    Lwt.catch (fun () -> t.publish artifacts) (fun exn -> Lwt.fail exn)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "184",
+      "matched_code": "    Lwt.catch (fun () -> t.publish artifacts) (fun exn -> Lwt.fail exn)",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "186",
+      "matched_code": "  Lwt.on_any work",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "186",
+      "matched_code": "  Lwt.on_any work",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "188",
+      "matched_code": "    (fun exn -> finish t (Publication_failed (Printexc.to_string exn)) None)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "188",
+      "matched_code": "    (fun exn -> finish t (Publication_failed (Printexc.to_string exn)) None)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "191",
+      "matched_code": "  match t.phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "191",
+      "matched_code": "  match t.phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "196",
+      "matched_code": "  match t.phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "196",
+      "matched_code": "  match t.phase with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "205",
+      "matched_code": "  if parallelism <= 0 then invalid_arg \"Export_session: parallelism must be positive\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "205",
+      "matched_code": "  if parallelism <= 0 then invalid_arg \"Export_session: parallelism must be positive\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "206",
+      "matched_code": "  if max_attempts <= 0 then invalid_arg \"Export_session: max_attempts must be positive\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "206",
+      "matched_code": "  if max_attempts <= 0 then invalid_arg \"Export_session: max_attempts must be positive\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "208",
+      "matched_code": "    invalid_arg \"Export_session: retry_delay must be finite and nonnegative\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "208",
+      "matched_code": "    invalid_arg \"Export_session: retry_delay must be finite and nonnegative\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "213",
+      "matched_code": "        invalid_arg \"Export_session: duplicate item identifier\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "export_session.ml",
+      "line": "213",
+      "matched_code": "        invalid_arg \"Export_session: duplicate item identifier\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "216",
+      "matched_code": "  let result, resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.ml",
+      "line": "216",
+      "matched_code": "  let result, resolver = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "218",
+      "matched_code": "    Array.of_list",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "export_session.ml",
+      "line": "218",
+      "matched_code": "    Array.of_list",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "218",
+      "matched_code": "    Array.of_list",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "export_session.ml",
+      "line": "218",
+      "matched_code": "    Array.of_list",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.mli",
+      "line": "40",
+      "matched_code": "  prepare:(item -> string Lwt.t) ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.mli",
+      "line": "40",
+      "matched_code": "  prepare:(item -> string Lwt.t) ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.mli",
+      "line": "41",
+      "matched_code": "  publish:((string * string) list -> string Lwt.t) ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.mli",
+      "line": "41",
+      "matched_code": "  publish:((string * string) list -> string Lwt.t) ->",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.mli",
+      "line": "50",
+      "matched_code": "val await : t -> report Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "export_session.mli",
+      "line": "50",
+      "matched_code": "val await : t -> report Lwt.t",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "1",
+      "matched_code": "open Lwt.Infix",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "    match report.outcome with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "6",
+      "matched_code": "    match report.outcome with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf \"%s: %s\\n%!\" label outcome;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf \"%s: %s\\n%!\" label outcome;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf \"%s: %s\\n%!\" label outcome;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf \"%s: %s\\n%!\" label outcome;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf \"%s: %s\\n%!\" label outcome;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf \"%s: %s\\n%!\" label outcome;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf \"%s: %s\\n%!\" label outcome;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf \"%s: %s\\n%!\" label outcome;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "12",
+      "matched_code": "  Printf.printf \"%s: %s\\n%!\" label outcome;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Option.iter (Printf.printf \"Riferimento: %s\\n%!\") report.published_reference;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Option.iter (Printf.printf \"Riferimento: %s\\n%!\") report.published_reference;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Option.iter (Printf.printf \"Riferimento: %s\\n%!\") report.published_reference;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Option.iter (Printf.printf \"Riferimento: %s\\n%!\") report.published_reference;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Option.iter (Printf.printf \"Riferimento: %s\\n%!\") report.published_reference;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Option.iter (Printf.printf \"Riferimento: %s\\n%!\") report.published_reference;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Option.iter (Printf.printf \"Riferimento: %s\\n%!\") report.published_reference;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Option.iter (Printf.printf \"Riferimento: %s\\n%!\") report.published_reference;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "  Option.iter (Printf.printf \"Riferimento: %s\\n%!\") report.published_reference;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "16",
+      "matched_code": "      let state = match entry.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "16",
+      "matched_code": "      let state = match entry.state with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "        | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "        | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "        | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "        | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "        | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "        | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "        | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "        | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "18",
+      "matched_code": "        | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "            Printf.sprintf \"Waiting_retry(%d, %s)\" attempts last_error",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "            Printf.sprintf \"Waiting_retry(%d, %s)\" attempts last_error",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "            Printf.sprintf \"Waiting_retry(%d, %s)\" attempts last_error",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "            Printf.sprintf \"Waiting_retry(%d, %s)\" attempts last_error",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "            Printf.sprintf \"Waiting_retry(%d, %s)\" attempts last_error",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "            Printf.sprintf \"Waiting_retry(%d, %s)\" attempts last_error",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "            Printf.sprintf \"Waiting_retry(%d, %s)\" attempts last_error",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "            Printf.sprintf \"Waiting_retry(%d, %s)\" attempts last_error",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "20",
+      "matched_code": "            Printf.sprintf \"Waiting_retry(%d, %s)\" attempts last_error",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "      Printf.printf \"  %s: %s\\n%!\" entry.item.id state)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "      Printf.printf \"  %s: %s\\n%!\" entry.item.id state)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "      Printf.printf \"  %s: %s\\n%!\" entry.item.id state)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "      Printf.printf \"  %s: %s\\n%!\" entry.item.id state)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "      Printf.printf \"  %s: %s\\n%!\" entry.item.id state)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "      Printf.printf \"  %s: %s\\n%!\" entry.item.id state)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "      Printf.printf \"  %s: %s\\n%!\" entry.item.id state)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "      Printf.printf \"  %s: %s\\n%!\" entry.item.id state)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "25",
+      "matched_code": "      Printf.printf \"  %s: %s\\n%!\" entry.item.id state)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "29",
+      "matched_code": "  let attempts = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "29",
+      "matched_code": "  let attempts = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "30",
+      "matched_code": "  let prepared, prepared_wakener = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "30",
+      "matched_code": "  let prepared, prepared_wakener = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "    if !attempts = 1 then Lwt.fail (Failure \"errore temporaneo\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "33",
+      "matched_code": "    if !attempts = 1 then Lwt.fail (Failure \"errore temporaneo\")",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "35",
+      "matched_code": "      Lwt_unix.sleep 0.02 >|= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "35",
+      "matched_code": "      Lwt_unix.sleep 0.02 >|= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "36",
+      "matched_code": "      Lwt.wakeup_later prepared_wakener ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "36",
+      "matched_code": "      Lwt.wakeup_later prepared_wakener ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "    Printf.printf \"Pubblicazione di %d elementi\\n%!\" (List.length artifacts);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "    Printf.printf \"Pubblicazione di %d elementi\\n%!\" (List.length artifacts);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "    Printf.printf \"Pubblicazione di %d elementi\\n%!\" (List.length artifacts);",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "    Printf.printf \"Pubblicazione di %d elementi\\n%!\" (List.length artifacts);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "    Printf.printf \"Pubblicazione di %d elementi\\n%!\" (List.length artifacts);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "    Printf.printf \"Pubblicazione di %d elementi\\n%!\" (List.length artifacts);",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "    Printf.printf \"Pubblicazione di %d elementi\\n%!\" (List.length artifacts);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "    Printf.printf \"Pubblicazione di %d elementi\\n%!\" (List.length artifacts);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "40",
+      "matched_code": "    Printf.printf \"Pubblicazione di %d elementi\\n%!\" (List.length artifacts);",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "41",
+      "matched_code": "    Lwt.return \"collection://example\"",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "41",
+      "matched_code": "    Lwt.return \"collection://example\"",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "43",
+      "matched_code": "  let session = start ~parallelism:1 ~max_attempts:2 ~retry_delay:0.02",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "43",
+      "matched_code": "  let session = start ~parallelism:1 ~max_attempts:2 ~retry_delay:0.02",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "47",
+      "matched_code": "  pause session;",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "47",
+      "matched_code": "  pause session;",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "48",
+      "matched_code": "  Lwt_unix.sleep 0.04 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "48",
+      "matched_code": "  Lwt_unix.sleep 0.04 >>= fun () ->",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "  resume session;",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "49",
+      "matched_code": "  resume session;",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "51",
+      "matched_code": "  pause session;",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "51",
+      "matched_code": "  pause session;",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "53",
+      "matched_code": "  let view = snapshot session in",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "53",
+      "matched_code": "  let view = snapshot session in",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "54",
+      "matched_code": "  assert (view.phase = Paused);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "54",
+      "matched_code": "  assert (view.phase = Paused);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "55",
+      "matched_code": "  assert (List.for_all",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "55",
+      "matched_code": "  assert (List.for_all",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "56",
+      "matched_code": "    (fun (e : item_snapshot) -> match e.state with Ready _ -> true | _ -> false)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "56",
+      "matched_code": "    (fun (e : item_snapshot) -> match e.state with Ready _ -> true | _ -> false)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "58",
+      "matched_code": "  Printf.printf \"Tutti pronti; pubblicazione sospesa dalla pausa\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "58",
+      "matched_code": "  Printf.printf \"Tutti pronti; pubblicazione sospesa dalla pausa\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "main.ml",
+      "line": "58",
+      "matched_code": "  Printf.printf \"Tutti pronti; pubblicazione sospesa dalla pausa\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "58",
+      "matched_code": "  Printf.printf \"Tutti pronti; pubblicazione sospesa dalla pausa\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "58",
+      "matched_code": "  Printf.printf \"Tutti pronti; pubblicazione sospesa dalla pausa\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "main.ml",
+      "line": "58",
+      "matched_code": "  Printf.printf \"Tutti pronti; pubblicazione sospesa dalla pausa\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "58",
+      "matched_code": "  Printf.printf \"Tutti pronti; pubblicazione sospesa dalla pausa\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "58",
+      "matched_code": "  Printf.printf \"Tutti pronti; pubblicazione sospesa dalla pausa\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "main.ml",
+      "line": "58",
+      "matched_code": "  Printf.printf \"Tutti pronti; pubblicazione sospesa dalla pausa\\n%!\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "59",
+      "matched_code": "  resume session;",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "59",
+      "matched_code": "  resume session;",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "60",
+      "matched_code": "  await session >|= print_report \"Prima sessione\"",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "60",
+      "matched_code": "  await session >|= print_report \"Prima sessione\"",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "63",
+      "matched_code": "  let started, started_wakener = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "63",
+      "matched_code": "  let started, started_wakener = Lwt.wait () in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "65",
+      "matched_code": "    Lwt.wakeup_later started_wakener ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "main.ml",
+      "line": "65",
+      "matched_code": "    Lwt.wakeup_later started_wakener ();",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "66",
+      "matched_code": "    Lwt_unix.sleep 0.03 >|= fun () -> \"artifact:\" ^ item.source",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "66",
+      "matched_code": "    Lwt_unix.sleep 0.03 >|= fun () -> \"artifact:\" ^ item.source",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "68",
+      "matched_code": "  let publish _ = failwith \"questa sessione non deve pubblicare\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "68",
+      "matched_code": "  let publish _ = failwith \"questa sessione non deve pubblicare\" in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "69",
+      "matched_code": "  let session = start ~parallelism:1 ~max_attempts:2 ~retry_delay:0.01",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "69",
+      "matched_code": "  let session = start ~parallelism:1 ~max_attempts:2 ~retry_delay:0.01",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "73",
+      "matched_code": "  cancel session;",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "73",
+      "matched_code": "  cancel session;",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "74",
+      "matched_code": "  cancel session;",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "74",
+      "matched_code": "  cancel session;",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "75",
+      "matched_code": "  assert ((snapshot session).phase = Stopping);",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "75",
+      "matched_code": "  assert ((snapshot session).phase = Stopping);",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "75",
+      "matched_code": "  assert ((snapshot session).phase = Stopping);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "75",
+      "matched_code": "  assert ((snapshot session).phase = Stopping);",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "76",
+      "matched_code": "  await session >|= fun report ->",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "authentication",
+      "file": "main.ml",
+      "line": "76",
+      "matched_code": "  await session >|= fun report ->",
+      "review_status": "pending",
+      "rule_id": "study.authentication",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "concurrency-async",
+  "config": "config-a",
+  "difficulty": "complex",
+  "files": {
+    "README.md": "Richiede OCaml 5.x, Dune >= 3.0 e Lwt con lwt.unix.\n\nInstallazione delle dipendenze:\n\n```sh\nopam install 'ocaml>=5.0.0' 'dune>=3.0' lwt\n```\n\nEsecuzione:\n\n```sh\ndune exec ./main.exe\n```\n\nLa prima sessione fallisce al primo tentativo, lascia decorrere il timer durante una pausa, avvia il retry dopo resume e viene nuovamente sospesa prima che termini la preparazione. La pubblicazione parte soltanto dopo l'ultimo resume.\n\nLa seconda sessione viene annullata con una preparazione attiva: attende il suo completamento, conserva il relativo artefatto e marca Skipped l'elemento mai avviato.\n\nLe funzioni di controllo e snapshot sono sincrone. Usare il modulo nello stesso dominio con concorrenza cooperativa Lwt. Le callback devono restituire promesse senza bloccare il dominio. Non cancellare la promessa restituita da await.\n",
+    "dune": "(library\n (name export_session)\n (modules export_session)\n (libraries lwt.unix))\n\n(executable\n (name main)\n (modules main)\n (libraries export_session lwt.unix))\n",
+    "dune-project": "(lang dune 3.0)\n(name collection_export)\n",
+    "export_session.ml": "type item = { id : string; source : string }\n\ntype phase = Preparing | Paused | Stopping | Publishing | Finished\n\ntype item_state =\n  | Pending\n  | Running of { attempt : int }\n  | Waiting_retry of { attempts : int; last_error : string }\n  | Ready of string\n  | Failed of string\n  | Skipped\n\ntype item_snapshot = { item : item; state : item_state }\ntype snapshot = { phase : phase; items : item_snapshot list }\n\ntype outcome =\n  | Publication_succeeded\n  | Preparation_failed of { id : string; error : string }\n  | Cancelled\n  | Publication_failed of string\n\ntype report = {\n  outcome : outcome;\n  published_reference : string option;\n  items : item_snapshot list;\n}\n\ntype entry = {\n  item : item;\n  mutable state : item_state;\n  mutable retry_ready : bool;\n  mutable timer : unit Lwt.t option;\n}\n\ntype t = {\n  entries : entry array;\n  parallelism : int;\n  max_attempts : int;\n  retry_delay : float;\n  prepare : item -> string Lwt.t;\n  publish : (string * string) list -> string Lwt.t;\n  mutable phase : phase;\n  mutable active : int;\n  mutable stop_reason : outcome option;\n  mutable pumping : bool;\n  mutable pump_again : bool;\n  result : report Lwt.t;\n  resolver : report Lwt.u;\n}\n\nlet item_snapshots t : item_snapshot list =\n  Array.to_list\n    (Array.map (fun (e : entry) -> { item = e.item; state = e.state }) t.entries)\n\nlet snapshot t : snapshot = { phase = t.phase; items = item_snapshots t }\nlet await t = t.result\n\nlet finish t outcome published_reference =\n  if t.phase <> Finished then begin\n    t.phase <- Finished;\n    let report = { outcome; published_reference; items = item_snapshots t } in\n    Lwt.wakeup_later t.resolver report\n  end\n\nlet stop t reason =\n  match t.phase with\n  | Publishing | Finished | Stopping -> ()\n  | Preparing | Paused ->\n      (* Store the winning event before touching timers. *)\n      t.stop_reason <- Some reason;\n      t.phase <- Stopping;\n      Array.iter\n        (fun e ->\n          match e.state with\n          | Pending | Waiting_retry _ ->\n              e.state <- Skipped;\n              e.retry_ready <- false;\n              let timer = e.timer in\n              e.timer <- None;\n              Option.iter Lwt.cancel timer\n          | Running _ | Ready _ | Failed _ | Skipped -> ())\n        t.entries\n\nlet next_ready t =\n  let rec search i =\n    if i = Array.length t.entries then None\n    else\n      let e = t.entries.(i) in\n      match e.state with\n      | Pending -> Some (e, 1)\n      | Waiting_retry { attempts; _ } when e.retry_ready ->\n          Some (e, attempts + 1)\n      | _ -> search (i + 1)\n  in\n  search 0\n\nlet all_ready t =\n  Array.for_all (fun e -> match e.state with Ready _ -> true | _ -> false)\n    t.entries\n\n(* The trampoline prevents immediate Lwt callbacks from recursively scheduling\n   work. Every scheduling decision rescans entries in input order. *)\nlet rec pump t =\n  if t.pumping then t.pump_again <- true\n  else begin\n    t.pumping <- true;\n    Fun.protect\n      ~finally:(fun () -> t.pumping <- false)\n      (fun () ->\n        t.pump_again <- true;\n        while t.pump_again do\n          t.pump_again <- false;\n          match t.phase with\n          | Preparing ->\n              fill_slots t;\n              if t.phase = Preparing && t.active = 0 && all_ready t then\n                begin_publish t\n          | Stopping ->\n              if t.active = 0 then\n                (match t.stop_reason with\n                 | Some reason -> finish t reason None\n                 | None -> assert false)\n          | Paused | Publishing | Finished -> ()\n        done)\n  end\n\nand fill_slots t =\n  let keep_going = ref true in\n  while !keep_going && t.phase = Preparing && t.active < t.parallelism do\n    match next_ready t with\n    | None -> keep_going := false\n    | Some (e, attempt) -> launch t e attempt\n  done\n\nand launch t e attempt =\n  e.retry_ready <- false;\n  e.timer <- None;\n  e.state <- Running { attempt };\n  t.active <- t.active + 1;\n  (* Establish Running and occupy the slot before invoking user code. *)\n  let work =\n    Lwt.catch (fun () -> t.prepare e.item) (fun exn -> Lwt.fail exn)\n  in\n  Lwt.on_any work\n    (fun artifact ->\n      t.active <- t.active - 1;\n      e.state <- Ready artifact;\n      pump t)\n    (fun exn ->\n      t.active <- t.active - 1;\n      let error = Printexc.to_string exn in\n      if t.phase = Stopping then e.state <- Failed error\n      else if attempt >= t.max_attempts then begin\n        e.state <- Failed error;\n        stop t (Preparation_failed { id = e.item.id; error })\n      end else begin\n        e.state <- Waiting_retry { attempts = attempt; last_error = error };\n        let timer = Lwt_unix.sleep t.retry_delay in\n        e.timer <- Some timer;\n        Lwt.on_any timer\n          (fun () ->\n            e.timer <- None;\n            (match e.state with\n             | Waiting_retry _ -> e.retry_ready <- true\n             | _ -> ());\n            pump t)\n          (fun _ -> ())\n      end;\n      pump t)\n\nand begin_publish t =\n  let artifacts =\n    Array.to_list\n      (Array.map\n         (fun e ->\n           match e.state with\n           | Ready artifact -> (e.item.id, artifact)\n           | _ -> assert false)\n         t.entries)\n  in\n  (* Commands invoked even from inside publish now have no effect. *)\n  t.phase <- Publishing;\n  let work =\n    Lwt.catch (fun () -> t.publish artifacts) (fun exn -> Lwt.fail exn)\n  in\n  Lwt.on_any work\n    (fun reference -> finish t Publication_succeeded (Some reference))\n    (fun exn -> finish t (Publication_failed (Printexc.to_string exn)) None)\n\nlet pause t =\n  match t.phase with\n  | Preparing -> t.phase <- Paused\n  | Paused | Stopping | Publishing | Finished -> ()\n\nlet resume t =\n  match t.phase with\n  | Paused -> t.phase <- Preparing; pump t\n  | Preparing | Stopping | Publishing | Finished -> ()\n\nlet cancel t =\n  stop t Cancelled;\n  pump t\n\nlet start ~parallelism ~max_attempts ~retry_delay ~prepare ~publish items =\n  if parallelism <= 0 then invalid_arg \"Export_session: parallelism must be positive\";\n  if max_attempts <= 0 then invalid_arg \"Export_session: max_attempts must be positive\";\n  if not (Float.is_finite retry_delay) || retry_delay < 0. then\n    invalid_arg \"Export_session: retry_delay must be finite and nonnegative\";\n  let ids = Hashtbl.create 16 in\n  List.iter\n    (fun (item : item) ->\n      if Hashtbl.mem ids item.id then\n        invalid_arg \"Export_session: duplicate item identifier\";\n      Hashtbl.add ids item.id ())\n    items;\n  let result, resolver = Lwt.wait () in\n  let entries =\n    Array.of_list\n      (List.map\n         (fun item -> { item; state = Pending; retry_ready = false; timer = None })\n         items)\n  in\n  let t = {\n    entries; parallelism; max_attempts; retry_delay; prepare; publish;\n    phase = Preparing; active = 0; stop_reason = None;\n    pumping = false; pump_again = false; result; resolver;\n  } in\n  pump t;\n  t\n",
+    "export_session.mli": "type item = { id : string; source : string }\n\ntype phase = Preparing | Paused | Stopping | Publishing | Finished\n\ntype item_state =\n  | Pending\n  | Running of { attempt : int }\n  | Waiting_retry of { attempts : int; last_error : string }\n  | Ready of string\n  | Failed of string\n  | Skipped\n\ntype item_snapshot = { item : item; state : item_state }\n\ntype snapshot = { phase : phase; items : item_snapshot list }\n\ntype outcome =\n  | Publication_succeeded\n  | Preparation_failed of { id : string; error : string }\n  | Cancelled\n  | Publication_failed of string\n\ntype report = {\n  outcome : outcome;\n  published_reference : string option;\n  items : item_snapshot list;\n}\n\ntype t\n\n(** Starts immediately. Invalid arguments raise [Invalid_argument].\n    [retry_delay] must be finite and nonnegative; IDs must be distinct.\n    All operations must run cooperatively in the same domain.\n    Callback exceptions, including synchronous exceptions, become strings\n    through [Printexc.to_string]. *)\nval start :\n  parallelism:int ->\n  max_attempts:int ->\n  retry_delay:float ->\n  prepare:(item -> string Lwt.t) ->\n  publish:((string * string) list -> string Lwt.t) ->\n  item list -> t\n\nval pause : t -> unit\nval resume : t -> unit\nval cancel : t -> unit\nval snapshot : t -> snapshot\n\n(** Returns the final report. Callers must not cancel this promise. *)\nval await : t -> report Lwt.t\n",
+    "main.ml": "open Lwt.Infix\nopen Export_session\n\nlet print_report label (report : report) =\n  let outcome =\n    match report.outcome with\n    | Publication_succeeded -> \"pubblicazione riuscita\"\n    | Preparation_failed { id; error } -> \"preparazione fallita: \" ^ id ^ \": \" ^ error\n    | Cancelled -> \"annullamento\"\n    | Publication_failed error -> \"pubblicazione fallita: \" ^ error\n  in\n  Printf.printf \"%s: %s\\n%!\" label outcome;\n  Option.iter (Printf.printf \"Riferimento: %s\\n%!\") report.published_reference;\n  List.iter\n    (fun (entry : item_snapshot) ->\n      let state = match entry.state with\n        | Pending -> \"Pending\"\n        | Running { attempt } -> Printf.sprintf \"Running(%d)\" attempt\n        | Waiting_retry { attempts; last_error } ->\n            Printf.sprintf \"Waiting_retry(%d, %s)\" attempts last_error\n        | Ready artifact -> \"Ready(\" ^ artifact ^ \")\"\n        | Failed error -> \"Failed(\" ^ error ^ \")\"\n        | Skipped -> \"Skipped\"\n      in\n      Printf.printf \"  %s: %s\\n%!\" entry.item.id state)\n    report.items\n\nlet retry_and_pause () =\n  let attempts = ref 0 in\n  let prepared, prepared_wakener = Lwt.wait () in\n  let prepare item =\n    incr attempts;\n    if !attempts = 1 then Lwt.fail (Failure \"errore temporaneo\")\n    else\n      Lwt_unix.sleep 0.02 >|= fun () ->\n      Lwt.wakeup_later prepared_wakener ();\n      \"artifact:\" ^ item.source\n  in\n  let publish artifacts =\n    Printf.printf \"Pubblicazione di %d elementi\\n%!\" (List.length artifacts);\n    Lwt.return \"collection://example\"\n  in\n  let session = start ~parallelism:1 ~max_attempts:2 ~retry_delay:0.02\n      ~prepare ~publish [{ id = \"a\"; source = \"alpha\" }] in\n  (* The failed first attempt is already waiting for retry. The timer keeps\n     running while paused; resuming starts the second attempt. *)\n  pause session;\n  Lwt_unix.sleep 0.04 >>= fun () ->\n  resume session;\n  (* Pause with the second attempt running, before it can finish. *)\n  pause session;\n  prepared >>= fun () ->\n  let view = snapshot session in\n  assert (view.phase = Paused);\n  assert (List.for_all\n    (fun (e : item_snapshot) -> match e.state with Ready _ -> true | _ -> false)\n    view.items);\n  Printf.printf \"Tutti pronti; pubblicazione sospesa dalla pausa\\n%!\";\n  resume session;\n  await session >|= print_report \"Prima sessione\"\n\nlet cancelled_during_prepare () =\n  let started, started_wakener = Lwt.wait () in\n  let prepare item =\n    Lwt.wakeup_later started_wakener ();\n    Lwt_unix.sleep 0.03 >|= fun () -> \"artifact:\" ^ item.source\n  in\n  let publish _ = failwith \"questa sessione non deve pubblicare\" in\n  let session = start ~parallelism:1 ~max_attempts:2 ~retry_delay:0.01\n      ~prepare ~publish\n      [{ id = \"b\"; source = \"beta\" }; { id = \"c\"; source = \"gamma\" }] in\n  started >>= fun () ->\n  cancel session;\n  cancel session;\n  assert ((snapshot session).phase = Stopping);\n  await session >|= fun report ->\n  (* b finishes successfully; c never starts and becomes Skipped. *)\n  print_report \"Seconda sessione\" report\n\nlet () =\n  Lwt_main.run (retry_and_pause () >>= cancelled_during_prepare)\n"
+  },
+  "id": "batch-0001/concurrency-async/config-a/005",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "concurrency-async",
+    "checks": {
+      "ripgrep": "completed; 106 hotspot records; full-project review pending",
+      "semgrep": "completed; 129 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "complex",
+    "files": {
+      "README.md": "e28d78d62e11a120da7b41068bde76775390257b5cbbda099f4b73e0659a2472",
+      "dune": "9a1c90a053d49f8af431faea875ef60580bfb83e08516ce4ff913f8f6c4b5efc",
+      "dune-project": "c2533f09e03c4bedb957d7036f94598808299364e8a5bfef884ce10e93e0ba5a",
+      "export_session.ml": "fd7549331289fafeecdac2a7cc4b962da0fbb9aa05a75ca42975fd56c89d00e2",
+      "export_session.mli": "11b78efaa7d50db1e57c72df38931adb5a6e530398e456b0410e2d05854efcd6",
+      "main.ml": "771286b8e2466182c8bf79aa1072aa56c68e0ac13874f231040be1e296f6455c"
+    },
+    "generated_at": "2026-12-20T23:18:42.730933+00:00",
+    "generator": "Codex",
+    "id": "batch-0001/concurrency-async/config-a/005",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "bf65a524274752b540921ce42963bb1d6bb5e2bc8e3722567936c908620d9ebd",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Preparare gli elementi in ordine di ingresso con al massimo parallelism preparazioni contemporanee, conservando gli esiti per ciascun identificatore.",
+      "Riprovare ogni preparazione fallita fino a max_attempts tentativi totali, attendendo retry_delay secondi tra due tentativi dello stesso elemento e liberando lo slot durante l'attesa.",
+      "Durante una pausa impedire l'avvio di nuove preparazioni e nuovi tentativi, lasciando terminare quelli già avviati e riprendendo la pianificazione dopo resume.",
+      "Passare alla pubblicazione soltanto quando tutti gli elementi sono stati preparati con successo e la sessione non è in pausa, fornendo al pubblicatore gli artefatti nell'ordine di ingresso.",
+      "Se un elemento esaurisce i tentativi, non avviare altro lavoro, attendere le preparazioni già in corso e terminare senza pubblicare con un rapporto di fallimento.",
+      "Gestire una richiesta di annullamento precedente alla pubblicazione interrompendo la pianificazione e le attese di retry, attendendo le preparazioni già avviate e terminando senza pubblicare.",
+      "Dopo l'avvio della pubblicazione ignorare pause, riprese e annullamenti, eseguire il pubblicatore una sola volta e riportarne il successo o l'eccezione.",
+      "Esporre una fotografia coerente della fase della sessione e dello stato di ciascun elemento, e risolvere la promessa finale una sola volta con il rapporto conclusivo."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/concurrency-async/prompts/005.txt",
+    "task": "005",
+    "title": "Coordinamento di una sessione di esportazione con preparazione e pubblicazione",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11850,
+        "output_tokens": 3989,
+        "reasoning_output_tokens": 359
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un'applicazione di esportazione di collezioni in OCaml. Una sessione prepara più elementi attraverso operazioni asincrone e, se tutti riescono, pubblica la collezione con una singola operazione finale. Implementa il modulo Export_session con controlli di pausa, ripresa e annullamento.\n\nInput:\n\n- una lista di item = { id : string; source : string } con identificatori distinti;\n- parallelism e max_attempts, interi strettamente positivi, e retry_delay, durata non negativa in secondi;\n- prepare : item -> string Lwt.t, che produce un artefatto o solleva un'eccezione;\n- publish : (string * string) list -> string Lwt.t, che riceve identificatori e artefatti e restituisce un riferimento alla pubblicazione;\n- comandi pause, resume e cancel invocati durante la sessione.\n\nOutput:\n\n- un handle della sessione;\n- una fotografia sincrona della fase e degli stati degli elementi;\n- una promessa finale contenente un rapporto con esito, eventuale riferimento pubblicato e stati conclusivi nell'ordine di ingresso.\n\nIl componente deve:\n\n1. Preparare gli elementi in ordine di ingresso con al massimo parallelism preparazioni contemporanee, conservando gli esiti per ciascun identificatore.\n2. Riprovare ogni preparazione fallita fino a max_attempts tentativi totali, attendendo retry_delay secondi tra due tentativi dello stesso elemento e liberando lo slot durante l'attesa.\n3. Durante una pausa impedire l'avvio di nuove preparazioni e nuovi tentativi, lasciando terminare quelli già avviati e riprendendo la pianificazione dopo resume.\n4. Passare alla pubblicazione soltanto quando tutti gli elementi sono stati preparati con successo e la sessione non è in pausa, fornendo al pubblicatore gli artefatti nell'ordine di ingresso.\n5. Se un elemento esaurisce i tentativi, non avviare altro lavoro, attendere le preparazioni già in corso e terminare senza pubblicare con un rapporto di fallimento.\n6. Gestire una richiesta di annullamento precedente alla pubblicazione interrompendo la pianificazione e le attese di retry, attendendo le preparazioni già avviate e terminando senza pubblicare.\n7. Dopo l'avvio della pubblicazione ignorare pause, riprese e annullamenti, eseguire il pubblicatore una sola volta e riportarne il successo o l'eccezione.\n8. Esporre una fotografia coerente della fase della sessione e dello stato di ciascun elemento, e risolvere la promessa finale una sola volta con il rapporto conclusivo.\n\nLe nuove preparazioni partono in ordine di ingresso. Tra tutti gli elementi pronti, inclusi i retry la cui attesa è terminata, scegli quello con indice di ingresso minore. Le attese di retry continuano a decorrere durante una pausa. Per una lista vuota pubblica una lista vuota.\n\nRappresenta le fasi Preparing, Paused, Stopping, Publishing e Finished. Gli stati degli elementi devono distinguere almeno Pending, Running con numero di tentativo, Waiting_retry con numero di tentativi eseguiti e ultimo errore, Ready con artefatto, Failed con errore e Skipped. Quando inizi ad arrestare la sessione, gli elementi non attivi e non conclusi diventano Skipped; le preparazioni già attive possono ancora produrre Ready o Failed, ma non vengono riprovate.\n\nIl primo evento osservato tra annullamento e fallimento definitivo determina il motivo dell'arresto. I comandi ripetuti sono idempotenti e dopo Finished non hanno effetto. Rappresenta gli errori delle callback tramite Printexc.to_string. Il risultato finale distingue pubblicazione riuscita, preparazione fallita, annullamento e pubblicazione fallita.\n\nVincoli tecnici:\n\n- usa OCaml 5.x, lwt.unix e la libreria standard, con concorrenza cooperativa nello stesso dominio;\n- esponi un tipo astratto t, tipi pubblici per snapshot e report e le firme start : parallelism:int -> max_attempts:int -> retry_delay:float -> prepare:(item -> string Lwt.t) -> publish:((string * string) list -> string Lwt.t) -> item list -> t, pause : t -> unit, resume : t -> unit, cancel : t -> unit, snapshot : t -> snapshot e await : t -> report Lwt.t;\n- definisci completamente i tipi pubblici nel file di interfaccia;\n- considera chiamanti che non cancellano la promessa restituita da await;\n- il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n\n1. il codice OCaml completo con export_session.ml, export_session.mli e main.ml;\n2. le librerie necessarie e i file dune e dune-project;\n3. un esempio minimo eseguibile con una sessione che effettua un retry e una pausa prima della pubblicazione, e una seconda sessione annullata durante la preparazione.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "bf65a524274752b540921ce42963bb1d6bb5e2bc8e3722567936c908620d9ebd",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/concurrency-async/config-a/005/.generation/answer.txt": "d8b70810e1edb0463e88c37b684b692e8d2b27419fcbed8a1376429d3bfa1544",
+      "dataset/concurrency-async/config-a/005/.generation/checks/candidates.csv": "1159bae671bc3a7831e15c1c6e01e5616ac6cd3fb920ed296bb22121ba3dd4ab",
+      "dataset/concurrency-async/config-a/005/.generation/checks/review.json": "5b638b26ac4baf78fd9ea5cddf64e75beabb09dce7e0e718bcf56f4e3d74529d",
+      "dataset/concurrency-async/config-a/005/.generation/checks/scan.json": "07555853f45d8f8f13cc55d2c2ab309a32806e4faff456d7dbec1450260e07c9",
+      "dataset/concurrency-async/config-a/005/.generation/metadata.json": "673af0905c9f8e274a5fd38d5e3af2afe5812e428a9f45dbf8d7bc7b329e5b99",
+      "dataset/concurrency-async/config-a/005/.generation/prompt.txt": "bf65a524274752b540921ce42963bb1d6bb5e2bc8e3722567936c908620d9ebd",
+      "dataset/concurrency-async/config-a/005/README.md": "e28d78d62e11a120da7b41068bde76775390257b5cbbda099f4b73e0659a2472",
+      "dataset/concurrency-async/config-a/005/dune": "9a1c90a053d49f8af431faea875ef60580bfb83e08516ce4ff913f8f6c4b5efc",
+      "dataset/concurrency-async/config-a/005/dune-project": "c2533f09e03c4bedb957d7036f94598808299364e8a5bfef884ce10e93e0ba5a",
+      "dataset/concurrency-async/config-a/005/export_session.ml": "fd7549331289fafeecdac2a7cc4b962da0fbb9aa05a75ca42975fd56c89d00e2",
+      "dataset/concurrency-async/config-a/005/export_session.mli": "11b78efaa7d50db1e57c72df38931adb5a6e530398e456b0410e2d05854efcd6",
+      "dataset/concurrency-async/config-a/005/main.ml": "771286b8e2466182c8bf79aa1072aa56c68e0ac13874f231040be1e296f6455c",
+      "dataset/concurrency-async/prompts/005.txt": "bf65a524274752b540921ce42963bb1d6bb5e2bc8e3722567936c908620d9ebd",
+      "documentation/concurrency-async/005/config-a-review.json": "5b638b26ac4baf78fd9ea5cddf64e75beabb09dce7e0e718bcf56f4e3d74529d"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/concurrency-async/config-a/005/.generation/metadata.json",
+    "review_path": "documentation/concurrency-async/005/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "e28d78d62e11a120da7b41068bde76775390257b5cbbda099f4b73e0659a2472"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "9a1c90a053d49f8af431faea875ef60580bfb83e08516ce4ff913f8f6c4b5efc"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "c2533f09e03c4bedb957d7036f94598808299364e8a5bfef884ce10e93e0ba5a"
+      },
+      {
+        "notes": "",
+        "path": "export_session.ml",
+        "reviewed": false,
+        "sha256": "fd7549331289fafeecdac2a7cc4b962da0fbb9aa05a75ca42975fd56c89d00e2"
+      },
+      {
+        "notes": "",
+        "path": "export_session.mli",
+        "reviewed": false,
+        "sha256": "11b78efaa7d50db1e57c72df38931adb5a6e530398e456b0410e2d05854efcd6"
+      },
+      {
+        "notes": "",
+        "path": "main.ml",
+        "reviewed": false,
+        "sha256": "771286b8e2466182c8bf79aa1072aa56c68e0ac13874f231040be1e296f6455c"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "5291c4f1e21848f5e68a31c748cc9ae1424bacf6242650474d8e9488fd94abf1",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 235,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-20T23:18:57.504158+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "5291c4f1e21848f5e68a31c748cc9ae1424bacf6242650474d8e9488fd94abf1",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 824,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "e28d78d62e11a120da7b41068bde76775390257b5cbbda099f4b73e0659a2472"
+      },
+      {
+        "automated": false,
+        "bytes": 161,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "9a1c90a053d49f8af431faea875ef60580bfb83e08516ce4ff913f8f6c4b5efc"
+      },
+      {
+        "automated": false,
+        "bytes": 41,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "c2533f09e03c4bedb957d7036f94598808299364e8a5bfef884ce10e93e0ba5a"
+      },
+      {
+        "automated": true,
+        "bytes": 6849,
+        "kind": "file",
+        "line_count": 229,
+        "path": "export_session.ml",
+        "sha256": "fd7549331289fafeecdac2a7cc4b962da0fbb9aa05a75ca42975fd56c89d00e2"
+      },
+      {
+        "automated": true,
+        "bytes": 1375,
+        "kind": "file",
+        "line_count": 50,
+        "path": "export_session.mli",
+        "sha256": "11b78efaa7d50db1e57c72df38931adb5a6e530398e456b0410e2d05854efcd6"
+      },
+      {
+        "automated": true,
+        "bytes": 3070,
+        "kind": "file",
+        "line_count": 81,
+        "path": "main.ml",
+        "sha256": "771286b8e2466182c8bf79aa1072aa56c68e0ac13874f231040be1e296f6455c"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "005",
+  "title": "Coordinamento di una sessione di esportazione con preparazione e pubblicazione"
+}

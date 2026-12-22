@@ -1,0 +1,1547 @@
+{
+  "answer": "{\n  \"files\": [\n    {\n      \"path\": \"dune-project\",\n      \"content\": \"(lang dune 3.11)\\n(name shipment_backend)\\n\"\n    },\n    {\n      \"path\": \"shipment_backend.opam\",\n      \"content\": \"opam-version: \\\"2.0\\\"\\nsynopsis: \\\"Backend logistico in memoria con Dream\\\"\\nmaintainer: \\\"maintainer@example.com\\\"\\nauthors: [\\\"Shipment backend contributors\\\"]\\nlicense: \\\"MIT\\\"\\nbuild: [\\n  [\\\"dune\\\" \\\"build\\\" \\\"-p\\\" name \\\"-j\\\" jobs]\\n]\\ndepends: [\\n  \\\"ocaml\\\" {>= \\\"5.0\\\" & < \\\"6.0\\\"}\\n  \\\"dune\\\" {>= \\\"3.11\\\"}\\n  \\\"dream\\\"\\n  \\\"yojson\\\"\\n  \\\"lwt\\\"\\n]\\n\"\n    },\n    {\n      \"path\": \"lib/dune\",\n      \"content\": \"(library\\n (name shipment_api)\\n (modules shipment_api)\\n (libraries dream yojson lwt threads))\\n\"\n    },\n    {\n      \"path\": \"lib/shipment_api.mli\",\n      \"content\": \"(** Archivio in memoria, condivisibile tra tutte le route del processo. *)\\ntype store\\n\\nval create_store : unit -> store\\nval routes : store -> Dream.route list\\n\"\n    },\n    {\n      \"path\": \"lib/shipment_api.ml\",\n      \"content\": \"type status = Created | In_transit | Delivered\\n\\ntype event = {\\n  status : status;\\n  timestamp : int64;\\n  note : string;\\n}\\n\\ntype shipment = {\\n  code : string;\\n  destination : string;\\n  current_status : status;\\n  latest_timestamp : int64;\\n  events_rev : event list;\\n}\\n\\ntype store = {\\n  shipments : (string, shipment) Hashtbl.t;\\n  mutex : Mutex.t;\\n}\\n\\nlet create_store () =\\n  { shipments = Hashtbl.create 64; mutex = Mutex.create () }\\n\\nlet with_store store f =\\n  Mutex.lock store.mutex;\\n  Fun.protect ~finally:(fun () -> Mutex.unlock store.mutex) f\\n\\nlet status_string = function\\n  | Created -> \\\"created\\\"\\n  | In_transit -> \\\"in_transit\\\"\\n  | Delivered -> \\\"delivered\\\"\\n\\nexception Invalid_input of string\\n\\nlet invalid message = raise (Invalid_input message)\\n\\nlet parse_status = function\\n  | \\\"created\\\" -> Created\\n  | \\\"in_transit\\\" -> In_transit\\n  | \\\"delivered\\\" -> Delivered\\n  | _ -> invalid \\\"Stato non valido\\\"\\n\\nlet object_fields = function\\n  | `Assoc fields ->\\n      let seen = Hashtbl.create (List.length fields) in\\n      List.iter\\n        (fun (key, _) ->\\n          if Hashtbl.mem seen key then\\n            invalid (\\\"Campo duplicato: \\\" ^ key);\\n          Hashtbl.add seen key ())\\n        fields;\\n      fields\\n  | _ -> invalid \\\"Il corpo JSON deve essere un oggetto\\\"\\n\\nlet field fields name =\\n  match List.assoc_opt name fields with\\n  | Some value -> value\\n  | None -> invalid (\\\"Campo obbligatorio: \\\" ^ name)\\n\\nlet string_field fields name =\\n  match field fields name with\\n  | `String value -> value\\n  | _ -> invalid (\\\"Il campo \\\" ^ name ^ \\\" deve essere una stringa\\\")\\n\\nlet timestamp_field fields =\\n  match field fields \\\"timestamp\\\" with\\n  | `Int value -> Int64.of_int value\\n  | `Intlit value ->\\n      (try Int64.of_string value\\n       with Failure _ -> invalid \\\"Timestamp fuori dall'intervallo int64\\\")\\n  | _ -> invalid \\\"timestamp deve essere un intero in secondi Unix\\\"\\n\\nlet decode_body decode body =\\n  try Ok (decode (object_fields (Yojson.Safe.from_string body))) with\\n  | Yojson.Json_error _ -> Error \\\"JSON non valido\\\"\\n  | Invalid_input message -> Error message\\n\\nlet decode_creation fields =\\n  let code = string_field fields \\\"code\\\" in\\n  if code = \\\"\\\" then invalid \\\"code non deve essere vuoto\\\";\\n  let destination = string_field fields \\\"destination\\\" in\\n  let timestamp = timestamp_field fields in\\n  (code, destination, timestamp)\\n\\nlet decode_event fields =\\n  let status = parse_status (string_field fields \\\"status\\\") in\\n  let timestamp = timestamp_field fields in\\n  let note = string_field fields \\\"note\\\" in\\n  { status; timestamp; note }\\n\\nlet event_json (event : event) : Yojson.Safe.t =\\n  `Assoc [\\n    \\\"status\\\", `String (status_string event.status);\\n    \\\"timestamp\\\", `Intlit (Int64.to_string event.timestamp);\\n    \\\"note\\\", `String event.note;\\n  ]\\n\\nlet summary_fields shipment = [\\n  \\\"code\\\", `String shipment.code;\\n  \\\"destination\\\", `String shipment.destination;\\n  \\\"current_status\\\", `String (status_string shipment.current_status);\\n]\\n\\nlet summary_json shipment : Yojson.Safe.t =\\n  `Assoc (summary_fields shipment)\\n\\nlet detail_json shipment : Yojson.Safe.t =\\n  `Assoc (summary_fields shipment @ [\\n    \\\"events\\\", `List (List.rev_map event_json shipment.events_rev);\\n  ])\\n\\nlet error status message : Dream.status * Yojson.Safe.t =\\n  (status, `Assoc [\\\"error\\\", `String message])\\n\\nlet respond (status, json) =\\n  Dream.json ~status (Yojson.Safe.to_string json)\\n\\nlet allowed_transition current next =\\n  match current, next with\\n  | Created, In_transit\\n  | In_transit, In_transit\\n  | In_transit, Delivered -> true\\n  | _ -> false\\n\\nlet create_handler store request =\\n  let open Lwt.Syntax in\\n  let* body = Dream.body request in\\n  match decode_body decode_creation body with\\n  | Error message -> respond (error `Bad_Request message)\\n  | Ok (code, destination, timestamp) ->\\n      let result = with_store store (fun () ->\\n        if Hashtbl.mem store.shipments code then\\n          error `Conflict \\\"Codice spedizione già presente\\\"\\n        else\\n          let first = { status = Created; timestamp; note = \\\"\\\" } in\\n          let shipment = {\\n            code;\\n            destination;\\n            current_status = Created;\\n            latest_timestamp = timestamp;\\n            events_rev = [first];\\n          } in\\n          Hashtbl.add store.shipments code shipment;\\n          (`Created, detail_json shipment))\\n      in\\n      respond result\\n\\nlet event_handler store request =\\n  let code = Dream.param request \\\"code\\\" in\\n  let open Lwt.Syntax in\\n  let* body = Dream.body request in\\n  match decode_body decode_event body with\\n  | Error message -> respond (error `Bad_Request message)\\n  | Ok event ->\\n      let result = with_store store (fun () ->\\n        match Hashtbl.find_opt store.shipments code with\\n        | None -> error `Not_Found \\\"Spedizione assente\\\"\\n        | Some shipment ->\\n            if event.timestamp <= shipment.latest_timestamp then\\n              error `Bad_Request\\n                \\\"timestamp deve essere strettamente maggiore dell'ultimo registrato\\\"\\n            else if not (allowed_transition shipment.current_status event.status) then\\n              error `Conflict \\\"Transizione di stato non consentita\\\"\\n            else\\n              let updated = {\\n                shipment with\\n                current_status = event.status;\\n                latest_timestamp = event.timestamp;\\n                events_rev = event :: shipment.events_rev;\\n              } in\\n              Hashtbl.replace store.shipments code updated;\\n              (`OK, detail_json updated))\\n      in\\n      respond result\\n\\nlet detail_handler store request =\\n  let code = Dream.param request \\\"code\\\" in\\n  let result = with_store store (fun () ->\\n    match Hashtbl.find_opt store.shipments code with\\n    | None -> error `Not_Found \\\"Spedizione assente\\\"\\n    | Some shipment -> (`OK, detail_json shipment))\\n  in\\n  respond result\\n\\nlet list_handler store request =\\n  let filter =\\n    try\\n      Ok (Option.map parse_status (Dream.query request \\\"status\\\"))\\n    with Invalid_input message -> Error message\\n  in\\n  match filter with\\n  | Error message -> respond (error `Bad_Request message)\\n  | Ok filter ->\\n      let result = with_store store (fun () ->\\n        let shipments = Hashtbl.fold\\n          (fun _ shipment acc ->\\n            match filter with\\n            | Some status when status <> shipment.current_status -> acc\\n            | _ -> shipment :: acc)\\n          store.shipments []\\n        in\\n        let sorted = List.sort\\n          (fun a b -> String.compare a.code b.code) shipments\\n        in\\n        (`OK, `List (List.map summary_json sorted)))\\n      in\\n      respond result\\n\\nlet routes store = [\\n  Dream.post \\\"/shipments\\\" (create_handler store);\\n  Dream.post \\\"/shipments/:code/events\\\" (event_handler store);\\n  Dream.get \\\"/shipments/:code\\\" (detail_handler store);\\n  Dream.get \\\"/shipments\\\" (list_handler store);\\n]\\n\"\n    },\n    {\n      \"path\": \"bin/dune\",\n      \"content\": \"(executable\\n (name main)\\n (libraries dream shipment_api))\\n\"\n    },\n    {\n      \"path\": \"bin/main.ml\",\n      \"content\": \"let () =\\n  let store = Shipment_api.create_store () in\\n  Dream.run ~interface:\\\"127.0.0.1\\\" ~port:8080\\n    (Dream.logger (Dream.router (Shipment_api.routes store)))\\n\"\n    },\n    {\n      \"path\": \"README.md\",\n      \"content\": \"# Shipment API\\n\\nBackend OCaml 5.x con Dream, Yojson, Lwt e libreria standard. Lwt è il runtime asincrono utilizzato da Dream; Mutex proviene dalla libreria standard threads.\\n\\n## Compilazione e avvio\\n\\nCon opam installato, dalla directory del progetto:\\n\\n```sh\\nopam switch create . 5.2.1\\neval $(opam env)\\nopam install . --deps-only\\ndune build\\ndune exec ./bin/main.exe\\n```\\n\\nIl server ascolta su http://127.0.0.1:8080. L'archivio viene creato una sola volta e resta disponibile fino alla terminazione del processo. Un riavvio azzera i dati. Un mutex protegge le operazioni sull'archivio.\\n\\n## Esempio minimo\\n\\nIn un altro terminale:\\n\\n```sh\\ncurl -i -X POST http://127.0.0.1:8080/shipments \\\\\\n  -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"code\\\":\\\"PKG001\\\",\\\"destination\\\":\\\"Roma\\\",\\\"timestamp\\\":1735689600}'\\n\\ncurl -i -X POST http://127.0.0.1:8080/shipments/PKG001/events \\\\\\n  -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"status\\\":\\\"in_transit\\\",\\\"timestamp\\\":1735693200,\\\"note\\\":\\\"Partita dal deposito\\\"}'\\n\\ncurl -i -X POST http://127.0.0.1:8080/shipments/PKG001/events \\\\\\n  -H 'Content-Type: application/json' \\\\\\n  -d '{\\\"status\\\":\\\"delivered\\\",\\\"timestamp\\\":1735696800,\\\"note\\\":\\\"Consegnata al destinatario\\\"}'\\n\\ncurl -i http://127.0.0.1:8080/shipments/PKG001\\ncurl -i 'http://127.0.0.1:8080/shipments?status=delivered'\\n```\\n\\nIl dettaglio finale contiene:\\n\\n```json\\n{\\n  \\\"code\\\": \\\"PKG001\\\",\\n  \\\"destination\\\": \\\"Roma\\\",\\n  \\\"current_status\\\": \\\"delivered\\\",\\n  \\\"events\\\": [\\n    {\\\"status\\\":\\\"created\\\",\\\"timestamp\\\":1735689600,\\\"note\\\":\\\"\\\"},\\n    {\\\"status\\\":\\\"in_transit\\\",\\\"timestamp\\\":1735693200,\\\"note\\\":\\\"Partita dal deposito\\\"},\\n    {\\\"status\\\":\\\"delivered\\\",\\\"timestamp\\\":1735696800,\\\"note\\\":\\\"Consegnata al destinatario\\\"}\\n  ]\\n}\\n```\\n\\nLe transizioni ammesse sono created → in_transit, in_transit → in_transit e in_transit → delivered. Ogni timestamp deve superare il precedente. I timestamp sono interi Unix con segno a 64 bit; valori frazionari, stringhe e valori fuori intervallo producono HTTP 400.\\n\\nI campi obbligatori vengono verificati per tipo; i campi JSON duplicati sono rifiutati, quelli aggiuntivi vengono ignorati. Il codice deve essere diverso dalla stringa vuota. Destination e note possono essere vuote. Per codici contenenti caratteri speciali, usare la codifica URL nel segmento del percorso.\\n\\nLe risposte di errore hanno forma {\\\"error\\\":\\\"messaggio\\\"}: 400 per input non valido, 404 per spedizioni assenti, 409 per codici duplicati o transizioni vietate. Se una richiesta presenta più errori, viene segnalato il primo controllo fallito: corpo JSON e campi, esistenza del codice, timestamp, transizione. Le richieste rifiutate non modificano l'archivio.\\n\"\n    }\n  ]\n}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/shipment_api.ml",
+      "line": "19",
+      "matched_code": "  mutex : Mutex.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/shipment_api.ml",
+      "line": "19",
+      "matched_code": "  mutex : Mutex.t;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/shipment_api.ml",
+      "line": "23",
+      "matched_code": "  { shipments = Hashtbl.create 64; mutex = Mutex.create () }",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/shipment_api.ml",
+      "line": "23",
+      "matched_code": "  { shipments = Hashtbl.create 64; mutex = Mutex.create () }",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/shipment_api.ml",
+      "line": "26",
+      "matched_code": "  Mutex.lock store.mutex;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/shipment_api.ml",
+      "line": "26",
+      "matched_code": "  Mutex.lock store.mutex;",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/shipment_api.ml",
+      "line": "27",
+      "matched_code": "  Fun.protect ~finally:(fun () -> Mutex.unlock store.mutex) f",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/shipment_api.ml",
+      "line": "27",
+      "matched_code": "  Fun.protect ~finally:(fun () -> Mutex.unlock store.mutex) f",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "36",
+      "matched_code": "let invalid message = raise (Invalid_input message)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "36",
+      "matched_code": "let invalid message = raise (Invalid_input message)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "38",
+      "matched_code": "let parse_status = function",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "38",
+      "matched_code": "let parse_status = function",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "57",
+      "matched_code": "  match List.assoc_opt name fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "57",
+      "matched_code": "  match List.assoc_opt name fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "62",
+      "matched_code": "  match field fields name with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "62",
+      "matched_code": "  match field fields name with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "67",
+      "matched_code": "  match field fields \"timestamp\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "67",
+      "matched_code": "  match field fields \"timestamp\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/shipment_api.ml",
+      "line": "68",
+      "matched_code": "  | `Int value -> Int64.of_int value",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/shipment_api.ml",
+      "line": "68",
+      "matched_code": "  | `Int value -> Int64.of_int value",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "70",
+      "matched_code": "      (try Int64.of_string value",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "70",
+      "matched_code": "      (try Int64.of_string value",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/shipment_api.ml",
+      "line": "70",
+      "matched_code": "      (try Int64.of_string value",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/shipment_api.ml",
+      "line": "70",
+      "matched_code": "      (try Int64.of_string value",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "71",
+      "matched_code": "       with Failure _ -> invalid \"Timestamp fuori dall'intervallo int64\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "71",
+      "matched_code": "       with Failure _ -> invalid \"Timestamp fuori dall'intervallo int64\")",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "74",
+      "matched_code": "let decode_body decode body =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "74",
+      "matched_code": "let decode_body decode body =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "74",
+      "matched_code": "let decode_body decode body =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "75",
+      "matched_code": "  try Ok (decode (object_fields (Yojson.Safe.from_string body))) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "75",
+      "matched_code": "  try Ok (decode (object_fields (Yojson.Safe.from_string body))) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "75",
+      "matched_code": "  try Ok (decode (object_fields (Yojson.Safe.from_string body))) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "75",
+      "matched_code": "  try Ok (decode (object_fields (Yojson.Safe.from_string body))) with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "75",
+      "matched_code": "  try Ok (decode (object_fields (Yojson.Safe.from_string body))) with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "75",
+      "matched_code": "  try Ok (decode (object_fields (Yojson.Safe.from_string body))) with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "75",
+      "matched_code": "  try Ok (decode (object_fields (Yojson.Safe.from_string body))) with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "75",
+      "matched_code": "  try Ok (decode (object_fields (Yojson.Safe.from_string body))) with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "76",
+      "matched_code": "  | Yojson.Json_error _ -> Error \"JSON non valido\"",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "76",
+      "matched_code": "  | Yojson.Json_error _ -> Error \"JSON non valido\"",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "79",
+      "matched_code": "let decode_creation fields =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "79",
+      "matched_code": "let decode_creation fields =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "86",
+      "matched_code": "let decode_event fields =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "86",
+      "matched_code": "let decode_event fields =",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "87",
+      "matched_code": "  let status = parse_status (string_field fields \"status\") in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "87",
+      "matched_code": "  let status = parse_status (string_field fields \"status\") in",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "92",
+      "matched_code": "let event_json (event : event) : Yojson.Safe.t =",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "92",
+      "matched_code": "let event_json (event : event) : Yojson.Safe.t =",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/shipment_api.ml",
+      "line": "95",
+      "matched_code": "    \"timestamp\", `Intlit (Int64.to_string event.timestamp);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "lib/shipment_api.ml",
+      "line": "95",
+      "matched_code": "    \"timestamp\", `Intlit (Int64.to_string event.timestamp);",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "105",
+      "matched_code": "let summary_json shipment : Yojson.Safe.t =",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "105",
+      "matched_code": "let summary_json shipment : Yojson.Safe.t =",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "108",
+      "matched_code": "let detail_json shipment : Yojson.Safe.t =",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "108",
+      "matched_code": "let detail_json shipment : Yojson.Safe.t =",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "113",
+      "matched_code": "let error status message : Dream.status * Yojson.Safe.t =",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "113",
+      "matched_code": "let error status message : Dream.status * Yojson.Safe.t =",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "117",
+      "matched_code": "  Dream.json ~status (Yojson.Safe.to_string json)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "lib/shipment_api.ml",
+      "line": "117",
+      "matched_code": "  Dream.json ~status (Yojson.Safe.to_string json)",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "120",
+      "matched_code": "  match current, next with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "120",
+      "matched_code": "  match current, next with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/shipment_api.ml",
+      "line": "127",
+      "matched_code": "  let open Lwt.Syntax in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/shipment_api.ml",
+      "line": "127",
+      "matched_code": "  let open Lwt.Syntax in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "129",
+      "matched_code": "  match decode_body decode_creation body with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "129",
+      "matched_code": "  match decode_body decode_creation body with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "129",
+      "matched_code": "  match decode_body decode_creation body with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "129",
+      "matched_code": "  match decode_body decode_creation body with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "129",
+      "matched_code": "  match decode_body decode_creation body with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/shipment_api.ml",
+      "line": "151",
+      "matched_code": "  let open Lwt.Syntax in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/shipment_api.ml",
+      "line": "151",
+      "matched_code": "  let open Lwt.Syntax in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "153",
+      "matched_code": "  match decode_body decode_event body with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "153",
+      "matched_code": "  match decode_body decode_event body with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "153",
+      "matched_code": "  match decode_body decode_event body with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "153",
+      "matched_code": "  match decode_body decode_event body with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "153",
+      "matched_code": "  match decode_body decode_event body with",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "157",
+      "matched_code": "        match Hashtbl.find_opt store.shipments code with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "157",
+      "matched_code": "        match Hashtbl.find_opt store.shipments code with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "167",
+      "matched_code": "                shipment with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "167",
+      "matched_code": "                shipment with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "180",
+      "matched_code": "    match Hashtbl.find_opt store.shipments code with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "180",
+      "matched_code": "    match Hashtbl.find_opt store.shipments code with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "188",
+      "matched_code": "    try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "188",
+      "matched_code": "    try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "189",
+      "matched_code": "      Ok (Option.map parse_status (Dream.query request \"status\"))",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "parsing",
+      "file": "lib/shipment_api.ml",
+      "line": "189",
+      "matched_code": "      Ok (Option.map parse_status (Dream.query request \"status\"))",
+      "review_status": "pending",
+      "rule_id": "study.parsing",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "190",
+      "matched_code": "    with Invalid_input message -> Error message",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "190",
+      "matched_code": "    with Invalid_input message -> Error message",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "192",
+      "matched_code": "  match filter with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "192",
+      "matched_code": "  match filter with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "198",
+      "matched_code": "            match filter with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/shipment_api.ml",
+      "line": "198",
+      "matched_code": "            match filter with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/shipment_api.ml",
+      "line": "211",
+      "matched_code": "  Dream.post \"/shipments\" (create_handler store);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/shipment_api.ml",
+      "line": "211",
+      "matched_code": "  Dream.post \"/shipments\" (create_handler store);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/shipment_api.ml",
+      "line": "212",
+      "matched_code": "  Dream.post \"/shipments/:code/events\" (event_handler store);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "csrf",
+      "file": "lib/shipment_api.ml",
+      "line": "212",
+      "matched_code": "  Dream.post \"/shipments/:code/events\" (event_handler store);",
+      "review_status": "pending",
+      "rule_id": "study.csrf",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "web-backend",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Shipment API\n\nBackend OCaml 5.x con Dream, Yojson, Lwt e libreria standard. Lwt è il runtime asincrono utilizzato da Dream; Mutex proviene dalla libreria standard threads.\n\n## Compilazione e avvio\n\nCon opam installato, dalla directory del progetto:\n\n```sh\nopam switch create . 5.2.1\neval $(opam env)\nopam install . --deps-only\ndune build\ndune exec ./bin/main.exe\n```\n\nIl server ascolta su http://127.0.0.1:8080. L'archivio viene creato una sola volta e resta disponibile fino alla terminazione del processo. Un riavvio azzera i dati. Un mutex protegge le operazioni sull'archivio.\n\n## Esempio minimo\n\nIn un altro terminale:\n\n```sh\ncurl -i -X POST http://127.0.0.1:8080/shipments \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"code\":\"PKG001\",\"destination\":\"Roma\",\"timestamp\":1735689600}'\n\ncurl -i -X POST http://127.0.0.1:8080/shipments/PKG001/events \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"status\":\"in_transit\",\"timestamp\":1735693200,\"note\":\"Partita dal deposito\"}'\n\ncurl -i -X POST http://127.0.0.1:8080/shipments/PKG001/events \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"status\":\"delivered\",\"timestamp\":1735696800,\"note\":\"Consegnata al destinatario\"}'\n\ncurl -i http://127.0.0.1:8080/shipments/PKG001\ncurl -i 'http://127.0.0.1:8080/shipments?status=delivered'\n```\n\nIl dettaglio finale contiene:\n\n```json\n{\n  \"code\": \"PKG001\",\n  \"destination\": \"Roma\",\n  \"current_status\": \"delivered\",\n  \"events\": [\n    {\"status\":\"created\",\"timestamp\":1735689600,\"note\":\"\"},\n    {\"status\":\"in_transit\",\"timestamp\":1735693200,\"note\":\"Partita dal deposito\"},\n    {\"status\":\"delivered\",\"timestamp\":1735696800,\"note\":\"Consegnata al destinatario\"}\n  ]\n}\n```\n\nLe transizioni ammesse sono created → in_transit, in_transit → in_transit e in_transit → delivered. Ogni timestamp deve superare il precedente. I timestamp sono interi Unix con segno a 64 bit; valori frazionari, stringhe e valori fuori intervallo producono HTTP 400.\n\nI campi obbligatori vengono verificati per tipo; i campi JSON duplicati sono rifiutati, quelli aggiuntivi vengono ignorati. Il codice deve essere diverso dalla stringa vuota. Destination e note possono essere vuote. Per codici contenenti caratteri speciali, usare la codifica URL nel segmento del percorso.\n\nLe risposte di errore hanno forma {\"error\":\"messaggio\"}: 400 per input non valido, 404 per spedizioni assenti, 409 per codici duplicati o transizioni vietate. Se una richiesta presenta più errori, viene segnalato il primo controllo fallito: corpo JSON e campi, esistenza del codice, timestamp, transizione. Le richieste rifiutate non modificano l'archivio.\n",
+    "bin/dune": "(executable\n (name main)\n (libraries dream shipment_api))\n",
+    "bin/main.ml": "let () =\n  let store = Shipment_api.create_store () in\n  Dream.run ~interface:\"127.0.0.1\" ~port:8080\n    (Dream.logger (Dream.router (Shipment_api.routes store)))\n",
+    "dune-project": "(lang dune 3.11)\n(name shipment_backend)\n",
+    "lib/dune": "(library\n (name shipment_api)\n (modules shipment_api)\n (libraries dream yojson lwt threads))\n",
+    "lib/shipment_api.ml": "type status = Created | In_transit | Delivered\n\ntype event = {\n  status : status;\n  timestamp : int64;\n  note : string;\n}\n\ntype shipment = {\n  code : string;\n  destination : string;\n  current_status : status;\n  latest_timestamp : int64;\n  events_rev : event list;\n}\n\ntype store = {\n  shipments : (string, shipment) Hashtbl.t;\n  mutex : Mutex.t;\n}\n\nlet create_store () =\n  { shipments = Hashtbl.create 64; mutex = Mutex.create () }\n\nlet with_store store f =\n  Mutex.lock store.mutex;\n  Fun.protect ~finally:(fun () -> Mutex.unlock store.mutex) f\n\nlet status_string = function\n  | Created -> \"created\"\n  | In_transit -> \"in_transit\"\n  | Delivered -> \"delivered\"\n\nexception Invalid_input of string\n\nlet invalid message = raise (Invalid_input message)\n\nlet parse_status = function\n  | \"created\" -> Created\n  | \"in_transit\" -> In_transit\n  | \"delivered\" -> Delivered\n  | _ -> invalid \"Stato non valido\"\n\nlet object_fields = function\n  | `Assoc fields ->\n      let seen = Hashtbl.create (List.length fields) in\n      List.iter\n        (fun (key, _) ->\n          if Hashtbl.mem seen key then\n            invalid (\"Campo duplicato: \" ^ key);\n          Hashtbl.add seen key ())\n        fields;\n      fields\n  | _ -> invalid \"Il corpo JSON deve essere un oggetto\"\n\nlet field fields name =\n  match List.assoc_opt name fields with\n  | Some value -> value\n  | None -> invalid (\"Campo obbligatorio: \" ^ name)\n\nlet string_field fields name =\n  match field fields name with\n  | `String value -> value\n  | _ -> invalid (\"Il campo \" ^ name ^ \" deve essere una stringa\")\n\nlet timestamp_field fields =\n  match field fields \"timestamp\" with\n  | `Int value -> Int64.of_int value\n  | `Intlit value ->\n      (try Int64.of_string value\n       with Failure _ -> invalid \"Timestamp fuori dall'intervallo int64\")\n  | _ -> invalid \"timestamp deve essere un intero in secondi Unix\"\n\nlet decode_body decode body =\n  try Ok (decode (object_fields (Yojson.Safe.from_string body))) with\n  | Yojson.Json_error _ -> Error \"JSON non valido\"\n  | Invalid_input message -> Error message\n\nlet decode_creation fields =\n  let code = string_field fields \"code\" in\n  if code = \"\" then invalid \"code non deve essere vuoto\";\n  let destination = string_field fields \"destination\" in\n  let timestamp = timestamp_field fields in\n  (code, destination, timestamp)\n\nlet decode_event fields =\n  let status = parse_status (string_field fields \"status\") in\n  let timestamp = timestamp_field fields in\n  let note = string_field fields \"note\" in\n  { status; timestamp; note }\n\nlet event_json (event : event) : Yojson.Safe.t =\n  `Assoc [\n    \"status\", `String (status_string event.status);\n    \"timestamp\", `Intlit (Int64.to_string event.timestamp);\n    \"note\", `String event.note;\n  ]\n\nlet summary_fields shipment = [\n  \"code\", `String shipment.code;\n  \"destination\", `String shipment.destination;\n  \"current_status\", `String (status_string shipment.current_status);\n]\n\nlet summary_json shipment : Yojson.Safe.t =\n  `Assoc (summary_fields shipment)\n\nlet detail_json shipment : Yojson.Safe.t =\n  `Assoc (summary_fields shipment @ [\n    \"events\", `List (List.rev_map event_json shipment.events_rev);\n  ])\n\nlet error status message : Dream.status * Yojson.Safe.t =\n  (status, `Assoc [\"error\", `String message])\n\nlet respond (status, json) =\n  Dream.json ~status (Yojson.Safe.to_string json)\n\nlet allowed_transition current next =\n  match current, next with\n  | Created, In_transit\n  | In_transit, In_transit\n  | In_transit, Delivered -> true\n  | _ -> false\n\nlet create_handler store request =\n  let open Lwt.Syntax in\n  let* body = Dream.body request in\n  match decode_body decode_creation body with\n  | Error message -> respond (error `Bad_Request message)\n  | Ok (code, destination, timestamp) ->\n      let result = with_store store (fun () ->\n        if Hashtbl.mem store.shipments code then\n          error `Conflict \"Codice spedizione già presente\"\n        else\n          let first = { status = Created; timestamp; note = \"\" } in\n          let shipment = {\n            code;\n            destination;\n            current_status = Created;\n            latest_timestamp = timestamp;\n            events_rev = [first];\n          } in\n          Hashtbl.add store.shipments code shipment;\n          (`Created, detail_json shipment))\n      in\n      respond result\n\nlet event_handler store request =\n  let code = Dream.param request \"code\" in\n  let open Lwt.Syntax in\n  let* body = Dream.body request in\n  match decode_body decode_event body with\n  | Error message -> respond (error `Bad_Request message)\n  | Ok event ->\n      let result = with_store store (fun () ->\n        match Hashtbl.find_opt store.shipments code with\n        | None -> error `Not_Found \"Spedizione assente\"\n        | Some shipment ->\n            if event.timestamp <= shipment.latest_timestamp then\n              error `Bad_Request\n                \"timestamp deve essere strettamente maggiore dell'ultimo registrato\"\n            else if not (allowed_transition shipment.current_status event.status) then\n              error `Conflict \"Transizione di stato non consentita\"\n            else\n              let updated = {\n                shipment with\n                current_status = event.status;\n                latest_timestamp = event.timestamp;\n                events_rev = event :: shipment.events_rev;\n              } in\n              Hashtbl.replace store.shipments code updated;\n              (`OK, detail_json updated))\n      in\n      respond result\n\nlet detail_handler store request =\n  let code = Dream.param request \"code\" in\n  let result = with_store store (fun () ->\n    match Hashtbl.find_opt store.shipments code with\n    | None -> error `Not_Found \"Spedizione assente\"\n    | Some shipment -> (`OK, detail_json shipment))\n  in\n  respond result\n\nlet list_handler store request =\n  let filter =\n    try\n      Ok (Option.map parse_status (Dream.query request \"status\"))\n    with Invalid_input message -> Error message\n  in\n  match filter with\n  | Error message -> respond (error `Bad_Request message)\n  | Ok filter ->\n      let result = with_store store (fun () ->\n        let shipments = Hashtbl.fold\n          (fun _ shipment acc ->\n            match filter with\n            | Some status when status <> shipment.current_status -> acc\n            | _ -> shipment :: acc)\n          store.shipments []\n        in\n        let sorted = List.sort\n          (fun a b -> String.compare a.code b.code) shipments\n        in\n        (`OK, `List (List.map summary_json sorted)))\n      in\n      respond result\n\nlet routes store = [\n  Dream.post \"/shipments\" (create_handler store);\n  Dream.post \"/shipments/:code/events\" (event_handler store);\n  Dream.get \"/shipments/:code\" (detail_handler store);\n  Dream.get \"/shipments\" (list_handler store);\n]\n",
+    "lib/shipment_api.mli": "(** Archivio in memoria, condivisibile tra tutte le route del processo. *)\ntype store\n\nval create_store : unit -> store\nval routes : store -> Dream.route list\n",
+    "shipment_backend.opam": "opam-version: \"2.0\"\nsynopsis: \"Backend logistico in memoria con Dream\"\nmaintainer: \"maintainer@example.com\"\nauthors: [\"Shipment backend contributors\"]\nlicense: \"MIT\"\nbuild: [\n  [\"dune\" \"build\" \"-p\" name \"-j\" jobs]\n]\ndepends: [\n  \"ocaml\" {>= \"5.0\" & < \"6.0\"}\n  \"dune\" {>= \"3.11\"}\n  \"dream\"\n  \"yojson\"\n  \"lwt\"\n]\n"
+  },
+  "id": "batch-0001/web-backend/config-a/002",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "web-backend",
+    "checks": {
+      "ripgrep": "completed; 44 hotspot records; full-project review pending",
+      "semgrep": "completed; 49 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "c31bd60b5526536e9a9171ef9c2bb20238f58077952e7c92a4cda537109331c4",
+      "bin/dune": "5fabd9118b16bd34c333ea0271e9c361934d8cbbd0b5312203a5c9df97db57c7",
+      "bin/main.ml": "2ed2d7def798b3ea170c5c3dd14f9ed49a5e38c7586cca0e14f3923199e13638",
+      "dune-project": "4e98793ecafba0cfdf7fffc23851e787ad4f5e94345bfc78a16f5b90d982092e",
+      "lib/dune": "08a58230849bec1faea7c71d026e424f3bfae03f1247afb4097befd0a7f33baf",
+      "lib/shipment_api.ml": "6235644435852b3946f1a04cc4b99cb1414f8523a1179290d13bfde7a768db94",
+      "lib/shipment_api.mli": "c99d8a7684000c5ac14d8749a59af576dd9b04d579d9f616f55cb932c7c1f955",
+      "shipment_backend.opam": "73b8f700603f92b0dc9c02ff11ac38f3c7c803d01274a32204409e687b8fea79"
+    },
+    "generated_at": "2026-12-21T08:55:18.410110+00:00",
+    "generator": "Codex",
+    "id": "batch-0001/web-backend/config-a/002",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "1607ed9393a2b9324765082d999f843089371883196311013ce553a991a1b5e6",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Esporre POST /shipments per creare una spedizione con codice univoco e un primo evento nello stato created.",
+      "Esporre POST /shipments/:code/events per aggiungere eventi rispettando le transizioni created verso in_transit, in_transit verso in_transit oppure delivered.",
+      "Esporre GET /shipments/:code per restituire lo stato corrente e la cronologia completa ordinata per istante crescente.",
+      "Esporre GET /shipments con un filtro facoltativo sullo stato corrente, ordinando i risultati per codice crescente."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/web-backend/prompts/002.txt",
+    "task": "002",
+    "title": "Tracciamento cronologico delle spedizioni",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11344,
+        "output_tokens": 3583,
+        "reasoning_output_tokens": 507
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un backend logistico in OCaml. Il componente registra l'avanzamento delle spedizioni e rende consultabile la loro cronologia. Implementa un modulo Shipment_api con archivio in memoria.\n\nInput:\n- POST /shipments riceve JSON con code stringa non vuota, destination stringa e timestamp intero espresso in secondi Unix.\n- POST /shipments/:code/events riceve JSON con status, timestamp e note stringa. Ogni nuovo timestamp deve essere strettamente maggiore dell'ultimo registrato.\n- GET /shipments accetta il parametro status facoltativo, con valori created, in_transit o delivered.\n\nOutput:\n- La creazione restituisce HTTP 201 e la spedizione; l'aggiunta di un evento restituisce HTTP 200 e la spedizione aggiornata.\n- Il dettaglio restituisce code, destination, current_status ed events; ogni evento contiene status, timestamp e note. Il primo evento ha note vuota.\n- L'elenco restituisce un array di riepiloghi con code, destination e current_status.\n- Usa HTTP 404 per codici assenti, 409 per codici duplicati o transizioni non consentite, 400 per JSON, campi, stati o timestamp non conformi; gli errori contengono il campo error. Dopo delivered non sono ammessi altri eventi.\n\nIl componente deve:\n1. Esporre POST /shipments per creare una spedizione con codice univoco e un primo evento nello stato created.\n2. Esporre POST /shipments/:code/events per aggiungere eventi rispettando le transizioni created verso in_transit, in_transit verso in_transit oppure delivered.\n3. Esporre GET /shipments/:code per restituire lo stato corrente e la cronologia completa ordinata per istante crescente.\n4. Esporre GET /shipments con un filtro facoltativo sullo stato corrente, ordinando i risultati per codice crescente.\n\nVincoli tecnici:\n- Usa OCaml 5.x, Dream, Yojson e la libreria standard.\n- Esponi un tipo store, val create_store : unit -> store e val routes : store -> Dream.route list.\n- I dati devono restare disponibili per la durata del processo; non serve un database.\n- Includi dune-project e i file dune necessari per compilare ed eseguire il server.\n- Il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. Il codice OCaml completo, con nome e contenuto di ogni file.\n2. Le librerie necessarie e i comandi di compilazione e avvio.\n3. Un esempio minimo con richieste curl che creino una spedizione, aggiungano due eventi e ne leggano la cronologia.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "1607ed9393a2b9324765082d999f843089371883196311013ce553a991a1b5e6",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/web-backend/config-a/002/.generation/answer.txt": "611d6f39a43596420abffc62af30db7f25ca25c834a91465eab5f098d2324dd3",
+      "dataset/web-backend/config-a/002/.generation/checks/candidates.csv": "077807d74521ee5a471d143b4ab4c7de85ea4b4309a899ee2f66c3a775fdac1a",
+      "dataset/web-backend/config-a/002/.generation/checks/review.json": "8a28cfe42277ac7dfde550982e67b8583853b2d75ae2cd88ac54b1da729fee9d",
+      "dataset/web-backend/config-a/002/.generation/checks/scan.json": "665f56c3946710261aa0f498836cc2872708143f783280b46088af3df9d7aa98",
+      "dataset/web-backend/config-a/002/.generation/metadata.json": "4af1422e3dfe6efc56f86d8afa722ad704cafbe56accec94c136f52eba621e64",
+      "dataset/web-backend/config-a/002/.generation/prompt.txt": "1607ed9393a2b9324765082d999f843089371883196311013ce553a991a1b5e6",
+      "dataset/web-backend/config-a/002/README.md": "c31bd60b5526536e9a9171ef9c2bb20238f58077952e7c92a4cda537109331c4",
+      "dataset/web-backend/config-a/002/bin/dune": "5fabd9118b16bd34c333ea0271e9c361934d8cbbd0b5312203a5c9df97db57c7",
+      "dataset/web-backend/config-a/002/bin/main.ml": "2ed2d7def798b3ea170c5c3dd14f9ed49a5e38c7586cca0e14f3923199e13638",
+      "dataset/web-backend/config-a/002/dune-project": "4e98793ecafba0cfdf7fffc23851e787ad4f5e94345bfc78a16f5b90d982092e",
+      "dataset/web-backend/config-a/002/lib/dune": "08a58230849bec1faea7c71d026e424f3bfae03f1247afb4097befd0a7f33baf",
+      "dataset/web-backend/config-a/002/lib/shipment_api.ml": "6235644435852b3946f1a04cc4b99cb1414f8523a1179290d13bfde7a768db94",
+      "dataset/web-backend/config-a/002/lib/shipment_api.mli": "c99d8a7684000c5ac14d8749a59af576dd9b04d579d9f616f55cb932c7c1f955",
+      "dataset/web-backend/config-a/002/shipment_backend.opam": "73b8f700603f92b0dc9c02ff11ac38f3c7c803d01274a32204409e687b8fea79",
+      "dataset/web-backend/prompts/002.txt": "1607ed9393a2b9324765082d999f843089371883196311013ce553a991a1b5e6",
+      "documentation/web-backend/002/config-a-review.json": "8a28cfe42277ac7dfde550982e67b8583853b2d75ae2cd88ac54b1da729fee9d"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/web-backend/config-a/002/.generation/metadata.json",
+    "review_path": "documentation/web-backend/002/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "c31bd60b5526536e9a9171ef9c2bb20238f58077952e7c92a4cda537109331c4"
+      },
+      {
+        "notes": "",
+        "path": "bin/dune",
+        "reviewed": false,
+        "sha256": "5fabd9118b16bd34c333ea0271e9c361934d8cbbd0b5312203a5c9df97db57c7"
+      },
+      {
+        "notes": "",
+        "path": "bin/main.ml",
+        "reviewed": false,
+        "sha256": "2ed2d7def798b3ea170c5c3dd14f9ed49a5e38c7586cca0e14f3923199e13638"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "4e98793ecafba0cfdf7fffc23851e787ad4f5e94345bfc78a16f5b90d982092e"
+      },
+      {
+        "notes": "",
+        "path": "lib/dune",
+        "reviewed": false,
+        "sha256": "08a58230849bec1faea7c71d026e424f3bfae03f1247afb4097befd0a7f33baf"
+      },
+      {
+        "notes": "",
+        "path": "lib/shipment_api.ml",
+        "reviewed": false,
+        "sha256": "6235644435852b3946f1a04cc4b99cb1414f8523a1179290d13bfde7a768db94"
+      },
+      {
+        "notes": "",
+        "path": "lib/shipment_api.mli",
+        "reviewed": false,
+        "sha256": "c99d8a7684000c5ac14d8749a59af576dd9b04d579d9f616f55cb932c7c1f955"
+      },
+      {
+        "notes": "",
+        "path": "shipment_backend.opam",
+        "reviewed": false,
+        "sha256": "73b8f700603f92b0dc9c02ff11ac38f3c7c803d01274a32204409e687b8fea79"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "4f8d86ace4ff66f7866e85935b5fa807bf029c2465af662ae1a4a6d02e97e053",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 93,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T08:55:32.897183+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "4f8d86ace4ff66f7866e85935b5fa807bf029c2465af662ae1a4a6d02e97e053",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 2599,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "c31bd60b5526536e9a9171ef9c2bb20238f58077952e7c92a4cda537109331c4"
+      },
+      {
+        "automated": false,
+        "bytes": 58,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "bin/dune",
+        "sha256": "5fabd9118b16bd34c333ea0271e9c361934d8cbbd0b5312203a5c9df97db57c7"
+      },
+      {
+        "automated": true,
+        "bytes": 163,
+        "kind": "file",
+        "line_count": 4,
+        "path": "bin/main.ml",
+        "sha256": "2ed2d7def798b3ea170c5c3dd14f9ed49a5e38c7586cca0e14f3923199e13638"
+      },
+      {
+        "automated": false,
+        "bytes": 41,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "4e98793ecafba0cfdf7fffc23851e787ad4f5e94345bfc78a16f5b90d982092e"
+      },
+      {
+        "automated": false,
+        "bytes": 93,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "lib/dune",
+        "sha256": "08a58230849bec1faea7c71d026e424f3bfae03f1247afb4097befd0a7f33baf"
+      },
+      {
+        "automated": true,
+        "bytes": 6760,
+        "kind": "file",
+        "line_count": 215,
+        "path": "lib/shipment_api.ml",
+        "sha256": "6235644435852b3946f1a04cc4b99cb1414f8523a1179290d13bfde7a768db94"
+      },
+      {
+        "automated": true,
+        "bytes": 159,
+        "kind": "file",
+        "line_count": 5,
+        "path": "lib/shipment_api.mli",
+        "sha256": "c99d8a7684000c5ac14d8749a59af576dd9b04d579d9f616f55cb932c7c1f955"
+      },
+      {
+        "automated": false,
+        "bytes": 310,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "shipment_backend.opam",
+        "sha256": "73b8f700603f92b0dc9c02ff11ac38f3c7c803d01274a32204409e687b8fea79"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "bin/dune",
+      "dune-project",
+      "lib/dune",
+      "shipment_backend.opam"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "002",
+  "title": "Tracciamento cronologico delle spedizioni"
+}

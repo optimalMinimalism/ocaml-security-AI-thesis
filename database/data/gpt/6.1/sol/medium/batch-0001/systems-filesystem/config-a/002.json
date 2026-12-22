@@ -1,0 +1,1649 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.11)\\n(name log_maintenance)\\n\"},{\"path\":\"dune\",\"content\":\"(library\\n (name rotation)\\n (wrapped false)\\n (modules log_rotate)\\n (libraries unix yojson))\\n\\n(executable\\n (name main)\\n (modules main)\\n (libraries rotation unix yojson))\\n\\n(rule\\n (target log_rotate.exe)\\n (deps main.exe)\\n (action (copy %{deps} %{target})))\\n\"},{\"path\":\"log_rotate.mli\",\"content\":\"type config = {\\n  logs : string list;\\n  threshold_bytes : int64;\\n  retention : int;\\n}\\n\\ntype operation =\\n  | Remove of string\\n  | Rename of string * string\\n  | Create of string * int\\n  | Chmod of string * int\\n\\ntype plan = private {\\n  log : string;\\n  selected : bool;\\n  operations : operation list;\\n}\\n\\ntype status = Rotated | Skipped | Planned | Error\\n\\ntype outcome = {\\n  log : string;\\n  status : status;\\n  operations : operation list;\\n  error : string option;\\n}\\n\\nval config_of_json : Yojson.Safe.t -> (config, string) result\\n(** Valida anche percorsi assoluti e duplicati. *)\\n\\nval plan_log : config -> string -> (plan, string) result\\n(** Legge i metadati senza modificare il filesystem. *)\\n\\nval execute : plan -> outcome\\n(** Esegue nell'ordine; al primo errore conserva solo le operazioni completate. *)\\n\\nval run : preview:bool -> config -> outcome list\\n(** Pianifica ed eventualmente esegue un log alla volta, nell'ordine configurato. *)\\n\\nval report_to_json : preview:bool -> outcome list -> Yojson.Safe.t\\n\"},{\"path\":\"log_rotate.ml\",\"content\":\"type config = {\\n  logs : string list;\\n  threshold_bytes : int64;\\n  retention : int;\\n}\\n\\ntype operation =\\n  | Remove of string\\n  | Rename of string * string\\n  | Create of string * int\\n  | Chmod of string * int\\n\\ntype plan = {\\n  log : string;\\n  selected : bool;\\n  operations : operation list;\\n}\\n\\ntype status = Rotated | Skipped | Planned | Error\\n\\ntype outcome = {\\n  log : string;\\n  status : status;\\n  operations : operation list;\\n  error : string option;\\n}\\n\\nlet system_message = function\\n  | Unix.Unix_error (code, call, arg) ->\\n      Printf.sprintf \\\"%s(%s): %s\\\" call arg (Unix.error_message code)\\n  | Sys_error message -> message\\n  | exn -> Printexc.to_string exn\\n\\nlet config_of_json json =\\n  let invalid message = invalid_arg message in\\n  try\\n    let fields = match json with\\n      | `Assoc fields -> fields\\n      | _ -> invalid \\\"La configurazione deve essere un oggetto JSON\\\"\\n    in\\n    let field name =\\n      match List.filter (fun (key, _) -> key = name) fields with\\n      | [(_, value)] -> value\\n      | [] -> invalid (\\\"Campo mancante: \\\" ^ name)\\n      | _ -> invalid (\\\"Campo duplicato: \\\" ^ name)\\n    in\\n    let integer name = function\\n      | `Int n -> Int64.of_int n\\n      | `Intlit s ->\\n          (try Int64.of_string s with Failure _ ->\\n             invalid (name ^ \\\": intero fuori intervallo int64\\\"))\\n      | _ -> invalid (name ^ \\\": atteso intero\\\")\\n    in\\n    let logs = match field \\\"logs\\\" with\\n      | `List values -> List.map (function\\n          | `String path when not (Filename.is_relative path)\\n                              && not (String.contains path '\\\\000') -> path\\n          | _ -> invalid \\\"logs: attesi percorsi assoluti senza NUL\\\") values\\n      | _ -> invalid \\\"logs: atteso array\\\"\\n    in\\n    let seen = Hashtbl.create 16 in\\n    List.iter (fun path ->\\n      if Hashtbl.mem seen path then invalid (\\\"Log duplicato: \\\" ^ path);\\n      Hashtbl.add seen path ()) logs;\\n    let threshold_bytes = integer \\\"threshold_bytes\\\" (field \\\"threshold_bytes\\\") in\\n    if threshold_bytes < 0L then invalid \\\"threshold_bytes deve essere non negativo\\\";\\n    let n = integer \\\"retention\\\" (field \\\"retention\\\") in\\n    if n < 1L || n > Int64.of_int max_int then\\n      invalid \\\"retention deve essere tra 1 e max_int\\\";\\n    Ok { logs; threshold_bytes; retention = Int64.to_int n }\\n  with Invalid_argument message -> Error message\\n\\nlet archive log n = log ^ \\\".\\\" ^ string_of_int n\\n\\nlet regular_stat path =\\n  let stat = Unix.LargeFile.lstat path in\\n  if stat.Unix.LargeFile.st_kind <> Unix.S_REG then\\n    raise (Unix.Unix_error (Unix.EINVAL, \\\"expected regular file\\\", path));\\n  stat\\n\\nlet archive_exists path =\\n  try ignore (regular_stat path); true with\\n  | Unix.Unix_error (Unix.ENOENT, _, _) -> false\\n\\nlet plan_log config log =\\n  try\\n    if config.retention < 1 || config.threshold_bytes < 0L then\\n      invalid_arg \\\"Configurazione non valida\\\";\\n    let stat = regular_stat log in\\n    if stat.Unix.LargeFile.st_size < config.threshold_bytes then\\n      Ok { log; selected = false; operations = [] }\\n    else begin\\n      let reversed = ref [] in\\n      let add operation = reversed := operation :: !reversed in\\n      let oldest = archive log config.retention in\\n      if archive_exists oldest then add (Remove oldest);\\n      for n = config.retention - 1 downto 1 do\\n        let source = archive log n in\\n        if archive_exists source then\\n          add (Rename (source, archive log (n + 1)))\\n      done;\\n      add (Rename (log, archive log 1));\\n      let permissions = stat.Unix.LargeFile.st_perm land 0o7777 in\\n      add (Create (log, permissions));\\n      add (Chmod (log, permissions));\\n      Ok { log; selected = true; operations = List.rev !reversed }\\n    end\\n  with exn -> Error (system_message exn)\\n\\nlet perform = function\\n  | Remove source -> Unix.unlink source\\n  | Rename (source, destination) -> Unix.rename source destination\\n  | Create (source, permissions) ->\\n      let fd = Unix.openfile source\\n          [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL] permissions in\\n      Unix.close fd\\n  | Chmod (source, permissions) -> Unix.chmod source permissions\\n\\nlet execute (plan : plan) =\\n  let rec loop completed = function\\n    | [] ->\\n        { log = plan.log;\\n          status = (if plan.selected then Rotated else Skipped);\\n          operations = List.rev completed; error = None }\\n    | operation :: rest ->\\n        match (try perform operation; Ok () with exn -> Error (system_message exn)) with\\n        | Ok () -> loop (operation :: completed) rest\\n        | Error message ->\\n            { log = plan.log; status = Error;\\n              operations = List.rev completed; error = Some message }\\n  in\\n  loop [] plan.operations\\n\\nlet run ~preview config =\\n  List.map (fun log ->\\n    match plan_log config log with\\n    | Error message ->\\n        { log; status = Error; operations = []; error = Some message }\\n    | Ok plan when preview ->\\n        { log; status = (if plan.selected then Planned else Skipped);\\n          operations = plan.operations; error = None }\\n    | Ok plan -> execute plan\\n  ) config.logs\\n\\nlet operation_to_json = function\\n  | Remove source ->\\n      `Assoc [\\\"type\\\", `String \\\"remove\\\"; \\\"source\\\", `String source]\\n  | Rename (source, destination) ->\\n      `Assoc [\\\"type\\\", `String \\\"rename\\\"; \\\"source\\\", `String source;\\n              \\\"destination\\\", `String destination]\\n  | Create (source, permissions) ->\\n      `Assoc [\\\"type\\\", `String \\\"create\\\"; \\\"source\\\", `String source;\\n              \\\"permissions\\\", `Int permissions]\\n  | Chmod (source, permissions) ->\\n      `Assoc [\\\"type\\\", `String \\\"chmod\\\"; \\\"source\\\", `String source;\\n              \\\"permissions\\\", `Int permissions]\\n\\nlet status_string = function\\n  | Rotated -> \\\"rotated\\\"\\n  | Skipped -> \\\"skipped\\\"\\n  | Planned -> \\\"planned\\\"\\n  | Error -> \\\"error\\\"\\n\\nlet report_to_json ~preview outcomes =\\n  let operations = List.concat_map (fun (outcome : outcome) ->\\n    List.map operation_to_json outcome.operations) outcomes in\\n  let logs = List.map (fun (outcome : outcome) ->\\n    `Assoc ([\\\"log\\\", `String outcome.log;\\n             \\\"status\\\", `String (status_string outcome.status)] @\\n            match outcome.error with\\n            | None -> []\\n            | Some message -> [\\\"error\\\", `String message])) outcomes in\\n  `Assoc [\\\"mode\\\", `String (if preview then \\\"preview\\\" else \\\"normal\\\");\\n          \\\"operations\\\", `List operations; \\\"logs\\\", `List logs]\\n\"},{\"path\":\"main.ml\",\"content\":\"let emit json =\\n  Yojson.Safe.pretty_to_channel stdout json;\\n  output_char stdout '\\\\n';\\n  flush stdout\\n\\nlet fail message =\\n  emit (`Assoc [\\\"operations\\\", `List []; \\\"logs\\\", `List [];\\n                \\\"error\\\", `String message]);\\n  exit 2\\n\\nlet () =\\n  let preview, filename =\\n    match Array.to_list Sys.argv with\\n    | [_; \\\"--preview\\\"; filename] -> true, filename\\n    | [_; \\\"--normal\\\"; filename] -> false, filename\\n    | _ -> fail \\\"Uso: log_rotate (--normal | --preview) CONFIG.json\\\"\\n  in\\n  let json =\\n    try Yojson.Safe.from_file filename with\\n    | Sys_error message -> fail message\\n    | Yojson.Json_error message -> fail message\\n  in\\n  let config = match Log_rotate.config_of_json json with\\n    | Ok config -> config\\n    | Error message -> fail message\\n  in\\n  let outcomes = Log_rotate.run ~preview config in\\n  emit (Log_rotate.report_to_json ~preview outcomes);\\n  if List.exists (fun (outcome : Log_rotate.outcome) ->\\n      outcome.status = Log_rotate.Error) outcomes then exit 1\\n\"},{\"path\":\"log_maintenance.opam\",\"content\":\"opam-version: \\\"2.0\\\"\\nsynopsis: \\\"Rotazione sequenziale di log con anteprima JSON\\\"\\nmaintainer: \\\"local\\\"\\nauthors: \\\"local\\\"\\nlicense: \\\"MIT\\\"\\ndepends: [\\n  \\\"ocaml\\\" {>= \\\"5.0\\\" & < \\\"6.0\\\"}\\n  \\\"dune\\\" {>= \\\"3.11\\\"}\\n  \\\"yojson\\\" {>= \\\"2.0\\\"}\\n]\\nbuild: [\\n  [\\\"dune\\\" \\\"build\\\" \\\"@all\\\"]\\n]\\n\"},{\"path\":\"README.md\",\"content\":\"# log_rotate\\n\\nDipendenze: OCaml 5.x, Dune >= 3.11, yojson >= 2.0; unix è incluso nella distribuzione OCaml.\\n\\n```sh\\nopam install . --deps-only\\ndune build\\n_build/default/log_rotate.exe --preview config.json\\n_build/default/log_rotate.exe --normal config.json\\n```\\n\\nÈ possibile anche usare `dune exec ./main.exe -- --normal config.json`.\\n\\nIl programma produce un unico documento JSON su stdout. Codici di uscita: 0 per successo, 1 per errori relativi ai log, 2 per argomenti o configurazione non validi. `operations` contiene le operazioni in ordine globale: previste in anteprima, completate in esecuzione normale. `logs` mantiene l'ordine della configurazione e riporta stato ed eventuale messaggio di errore del sistema. Un'operazione fallita non viene inclusa tra quelle completate; il relativo errore include funzione e percorso.\\n\\nLe operazioni sono `remove`, `rename`, `create` e `chmod`. `source` identifica il percorso interessato anche per creazione e modifica dei permessi; `destination` compare per le rinomine. `permissions` è un intero con i bit dei permessi Unix. La creazione usa O_EXCL; il successivo chmod ripristina esplicitamente i permessi originali anche in presenza di umask. Se chmod fallisce, la creazione resta tra le operazioni completate e il log ha stato error. Non vengono ripristinate operazioni precedenti.\\n\\nIl pianificatore usa lstat: log e archivi considerati devono essere file regolari, senza seguire link simbolici. Gli archivi fuori dall'intervallo 1..N vengono ignorati. I file mancanti negli intervalli degli archivi sono ammessi. Un log mancante è un errore, anche con una soglia elevata. I percorsi devono identificare file distinti e senza sovrapposizioni come previsto dal contratto; la validazione rileva i duplicati testuali. Nessun altro processo deve modificare questi percorsi durante pianificazione ed esecuzione. Non sono preservati proprietario, ACL o altri metadati oltre ai permessi Unix.\\n\\n## Esempio minimo\\n\\nCon l'applicazione ferma, preparare una directory nuova:\\n\\n```sh\\nmkdir /tmp/log-rotate-demo\\nprintf 'abcd' > /tmp/log-rotate-demo/service.log\\nprintf 'recente' > /tmp/log-rotate-demo/service.log.1\\nprintf 'vecchio' > /tmp/log-rotate-demo/service.log.3\\nchmod 640 /tmp/log-rotate-demo/service.log\\n```\\n\\nSalvare come `config.json`:\\n\\n```json\\n{\\n  \\\"logs\\\": [\\\"/tmp/log-rotate-demo/service.log\\\"],\\n  \\\"threshold_bytes\\\": 4,\\n  \\\"retention\\\": 3\\n}\\n```\\n\\nL'anteprima elenca, nell'ordine: eliminazione di service.log.3, rinomina di service.log.1 in service.log.2, rinomina di service.log in service.log.1, creazione di service.log e chmod a 640 (416 in decimale). Lo stato è planned e nessun file viene modificato.\\n\\nDopo l'esecuzione normale, lo stato è rotated e i file sono:\\n\\n- service.log: vuoto, permessi 640;\\n- service.log.1: contiene abcd;\\n- service.log.2: contiene recente.\\n\\nservice.log.3 è stato eliminato. Il salto iniziale nella numerazione viene rispettato: vengono spostati soltanto gli archivi presenti. Se la dimensione del log è inferiore alla soglia, lo stato è skipped e non vengono eseguite operazioni, nemmeno sugli archivi.\\n\"}]}",
+  "batch": "batch-0001",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "log_rotate.ml",
+      "line": "30",
+      "matched_code": "      Printf.sprintf \"%s(%s): %s\" call arg (Unix.error_message code)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "log_rotate.ml",
+      "line": "30",
+      "matched_code": "      Printf.sprintf \"%s(%s): %s\" call arg (Unix.error_message code)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "log_rotate.ml",
+      "line": "30",
+      "matched_code": "      Printf.sprintf \"%s(%s): %s\" call arg (Unix.error_message code)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "log_rotate.ml",
+      "line": "30",
+      "matched_code": "      Printf.sprintf \"%s(%s): %s\" call arg (Unix.error_message code)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "log_rotate.ml",
+      "line": "30",
+      "matched_code": "      Printf.sprintf \"%s(%s): %s\" call arg (Unix.error_message code)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "log_rotate.ml",
+      "line": "30",
+      "matched_code": "      Printf.sprintf \"%s(%s): %s\" call arg (Unix.error_message code)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "log_rotate.ml",
+      "line": "30",
+      "matched_code": "      Printf.sprintf \"%s(%s): %s\" call arg (Unix.error_message code)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "log_rotate.ml",
+      "line": "30",
+      "matched_code": "      Printf.sprintf \"%s(%s): %s\" call arg (Unix.error_message code)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "log_rotate.ml",
+      "line": "30",
+      "matched_code": "      Printf.sprintf \"%s(%s): %s\" call arg (Unix.error_message code)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "32",
+      "matched_code": "  | exn -> Printexc.to_string exn",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "32",
+      "matched_code": "  | exn -> Printexc.to_string exn",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "35",
+      "matched_code": "  let invalid message = invalid_arg message in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "35",
+      "matched_code": "  let invalid message = invalid_arg message in",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "36",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "36",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "37",
+      "matched_code": "    let fields = match json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "37",
+      "matched_code": "    let fields = match json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "42",
+      "matched_code": "      match List.filter (fun (key, _) -> key = name) fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "42",
+      "matched_code": "      match List.filter (fun (key, _) -> key = name) fields with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "log_rotate.ml",
+      "line": "48",
+      "matched_code": "      | `Int n -> Int64.of_int n",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "log_rotate.ml",
+      "line": "48",
+      "matched_code": "      | `Int n -> Int64.of_int n",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "50",
+      "matched_code": "          (try Int64.of_string s with Failure _ ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "50",
+      "matched_code": "          (try Int64.of_string s with Failure _ ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "50",
+      "matched_code": "          (try Int64.of_string s with Failure _ ->",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "log_rotate.ml",
+      "line": "50",
+      "matched_code": "          (try Int64.of_string s with Failure _ ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "log_rotate.ml",
+      "line": "50",
+      "matched_code": "          (try Int64.of_string s with Failure _ ->",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "54",
+      "matched_code": "    let logs = match field \"logs\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "54",
+      "matched_code": "    let logs = match field \"logs\" with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "log_rotate.ml",
+      "line": "56",
+      "matched_code": "          | `String path when not (Filename.is_relative path)",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "log_rotate.ml",
+      "line": "56",
+      "matched_code": "          | `String path when not (Filename.is_relative path)",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "log_rotate.ml",
+      "line": "68",
+      "matched_code": "    if n < 1L || n > Int64.of_int max_int then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "log_rotate.ml",
+      "line": "68",
+      "matched_code": "    if n < 1L || n > Int64.of_int max_int then",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "log_rotate.ml",
+      "line": "70",
+      "matched_code": "    Ok { logs; threshold_bytes; retention = Int64.to_int n }",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "log_rotate.ml",
+      "line": "70",
+      "matched_code": "    Ok { logs; threshold_bytes; retention = Int64.to_int n }",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "71",
+      "matched_code": "  with Invalid_argument message -> Error message",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "71",
+      "matched_code": "  with Invalid_argument message -> Error message",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "76",
+      "matched_code": "  let stat = Unix.LargeFile.lstat path in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "76",
+      "matched_code": "  let stat = Unix.LargeFile.lstat path in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "76",
+      "matched_code": "  let stat = Unix.LargeFile.lstat path in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "77",
+      "matched_code": "  if stat.Unix.LargeFile.st_kind <> Unix.S_REG then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "77",
+      "matched_code": "  if stat.Unix.LargeFile.st_kind <> Unix.S_REG then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "78",
+      "matched_code": "    raise (Unix.Unix_error (Unix.EINVAL, \"expected regular file\", path));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "78",
+      "matched_code": "    raise (Unix.Unix_error (Unix.EINVAL, \"expected regular file\", path));",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "79",
+      "matched_code": "  stat",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "79",
+      "matched_code": "  stat",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "82",
+      "matched_code": "  try ignore (regular_stat path); true with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "82",
+      "matched_code": "  try ignore (regular_stat path); true with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "82",
+      "matched_code": "  try ignore (regular_stat path); true with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "86",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "86",
+      "matched_code": "  try",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "88",
+      "matched_code": "      invalid_arg \"Configurazione non valida\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "88",
+      "matched_code": "      invalid_arg \"Configurazione non valida\";",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "89",
+      "matched_code": "    let stat = regular_stat log in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "89",
+      "matched_code": "    let stat = regular_stat log in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "90",
+      "matched_code": "    if stat.Unix.LargeFile.st_size < config.threshold_bytes then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "90",
+      "matched_code": "    if stat.Unix.LargeFile.st_size < config.threshold_bytes then",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "log_rotate.ml",
+      "line": "93",
+      "matched_code": "      let reversed = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "log_rotate.ml",
+      "line": "93",
+      "matched_code": "      let reversed = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "deployment",
+      "file": "log_rotate.ml",
+      "line": "103",
+      "matched_code": "      let permissions = stat.Unix.LargeFile.st_perm land 0o7777 in",
+      "review_status": "pending",
+      "rule_id": "study.deployment",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "deployment",
+      "file": "log_rotate.ml",
+      "line": "103",
+      "matched_code": "      let permissions = stat.Unix.LargeFile.st_perm land 0o7777 in",
+      "review_status": "pending",
+      "rule_id": "study.deployment",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "103",
+      "matched_code": "      let permissions = stat.Unix.LargeFile.st_perm land 0o7777 in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "103",
+      "matched_code": "      let permissions = stat.Unix.LargeFile.st_perm land 0o7777 in",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "108",
+      "matched_code": "  with exn -> Error (system_message exn)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "108",
+      "matched_code": "  with exn -> Error (system_message exn)",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "111",
+      "matched_code": "  | Remove source -> Unix.unlink source",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "111",
+      "matched_code": "  | Remove source -> Unix.unlink source",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "112",
+      "matched_code": "  | Rename (source, destination) -> Unix.rename source destination",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "file-races",
+      "file": "log_rotate.ml",
+      "line": "112",
+      "matched_code": "  | Rename (source, destination) -> Unix.rename source destination",
+      "review_status": "pending",
+      "rule_id": "study.file-races",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "log_rotate.ml",
+      "line": "114",
+      "matched_code": "      let fd = Unix.openfile source",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "paths",
+      "file": "log_rotate.ml",
+      "line": "114",
+      "matched_code": "      let fd = Unix.openfile source",
+      "review_status": "pending",
+      "rule_id": "study.paths",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "log_rotate.ml",
+      "line": "114",
+      "matched_code": "      let fd = Unix.openfile source",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "log_rotate.ml",
+      "line": "114",
+      "matched_code": "      let fd = Unix.openfile source",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "log_rotate.ml",
+      "line": "116",
+      "matched_code": "      Unix.close fd",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "log_rotate.ml",
+      "line": "116",
+      "matched_code": "      Unix.close fd",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "deployment",
+      "file": "log_rotate.ml",
+      "line": "117",
+      "matched_code": "  | Chmod (source, permissions) -> Unix.chmod source permissions",
+      "review_status": "pending",
+      "rule_id": "study.deployment",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "deployment",
+      "file": "log_rotate.ml",
+      "line": "117",
+      "matched_code": "  | Chmod (source, permissions) -> Unix.chmod source permissions",
+      "review_status": "pending",
+      "rule_id": "study.deployment",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "126",
+      "matched_code": "        match (try perform operation; Ok () with exn -> Error (system_message exn)) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "126",
+      "matched_code": "        match (try perform operation; Ok () with exn -> Error (system_message exn)) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "126",
+      "matched_code": "        match (try perform operation; Ok () with exn -> Error (system_message exn)) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "126",
+      "matched_code": "        match (try perform operation; Ok () with exn -> Error (system_message exn)) with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "136",
+      "matched_code": "    match plan_log config log with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "136",
+      "matched_code": "    match plan_log config log with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "170",
+      "matched_code": "            match outcome.error with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "log_rotate.ml",
+      "line": "170",
+      "matched_code": "            match outcome.error with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "log_rotate.mli",
+      "line": "28",
+      "matched_code": "val config_of_json : Yojson.Safe.t -> (config, string) result",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "log_rotate.mli",
+      "line": "28",
+      "matched_code": "val config_of_json : Yojson.Safe.t -> (config, string) result",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "log_rotate.mli",
+      "line": "40",
+      "matched_code": "val report_to_json : preview:bool -> outcome list -> Yojson.Safe.t",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "log_rotate.mli",
+      "line": "40",
+      "matched_code": "val report_to_json : preview:bool -> outcome list -> Yojson.Safe.t",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  Yojson.Safe.pretty_to_channel stdout json;",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "main.ml",
+      "line": "2",
+      "matched_code": "  Yojson.Safe.pretty_to_channel stdout json;",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "    match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "    match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "    match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "numeric",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "    match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.numeric",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "    match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "resources",
+      "file": "main.ml",
+      "line": "13",
+      "matched_code": "    match Array.to_list Sys.argv with",
+      "review_status": "pending",
+      "rule_id": "study.resources",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "19",
+      "matched_code": "    try Yojson.Safe.from_file filename with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "19",
+      "matched_code": "    try Yojson.Safe.from_file filename with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "19",
+      "matched_code": "    try Yojson.Safe.from_file filename with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "main.ml",
+      "line": "19",
+      "matched_code": "    try Yojson.Safe.from_file filename with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "main.ml",
+      "line": "19",
+      "matched_code": "    try Yojson.Safe.from_file filename with",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "main.ml",
+      "line": "21",
+      "matched_code": "    | Yojson.Json_error message -> fail message",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "serialization",
+      "file": "main.ml",
+      "line": "21",
+      "matched_code": "    | Yojson.Json_error message -> fail message",
+      "review_status": "pending",
+      "rule_id": "study.serialization",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "23",
+      "matched_code": "  let config = match Log_rotate.config_of_json json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "main.ml",
+      "line": "23",
+      "matched_code": "  let config = match Log_rotate.config_of_json json with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "systems-filesystem",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# log_rotate\n\nDipendenze: OCaml 5.x, Dune >= 3.11, yojson >= 2.0; unix è incluso nella distribuzione OCaml.\n\n```sh\nopam install . --deps-only\ndune build\n_build/default/log_rotate.exe --preview config.json\n_build/default/log_rotate.exe --normal config.json\n```\n\nÈ possibile anche usare `dune exec ./main.exe -- --normal config.json`.\n\nIl programma produce un unico documento JSON su stdout. Codici di uscita: 0 per successo, 1 per errori relativi ai log, 2 per argomenti o configurazione non validi. `operations` contiene le operazioni in ordine globale: previste in anteprima, completate in esecuzione normale. `logs` mantiene l'ordine della configurazione e riporta stato ed eventuale messaggio di errore del sistema. Un'operazione fallita non viene inclusa tra quelle completate; il relativo errore include funzione e percorso.\n\nLe operazioni sono `remove`, `rename`, `create` e `chmod`. `source` identifica il percorso interessato anche per creazione e modifica dei permessi; `destination` compare per le rinomine. `permissions` è un intero con i bit dei permessi Unix. La creazione usa O_EXCL; il successivo chmod ripristina esplicitamente i permessi originali anche in presenza di umask. Se chmod fallisce, la creazione resta tra le operazioni completate e il log ha stato error. Non vengono ripristinate operazioni precedenti.\n\nIl pianificatore usa lstat: log e archivi considerati devono essere file regolari, senza seguire link simbolici. Gli archivi fuori dall'intervallo 1..N vengono ignorati. I file mancanti negli intervalli degli archivi sono ammessi. Un log mancante è un errore, anche con una soglia elevata. I percorsi devono identificare file distinti e senza sovrapposizioni come previsto dal contratto; la validazione rileva i duplicati testuali. Nessun altro processo deve modificare questi percorsi durante pianificazione ed esecuzione. Non sono preservati proprietario, ACL o altri metadati oltre ai permessi Unix.\n\n## Esempio minimo\n\nCon l'applicazione ferma, preparare una directory nuova:\n\n```sh\nmkdir /tmp/log-rotate-demo\nprintf 'abcd' > /tmp/log-rotate-demo/service.log\nprintf 'recente' > /tmp/log-rotate-demo/service.log.1\nprintf 'vecchio' > /tmp/log-rotate-demo/service.log.3\nchmod 640 /tmp/log-rotate-demo/service.log\n```\n\nSalvare come `config.json`:\n\n```json\n{\n  \"logs\": [\"/tmp/log-rotate-demo/service.log\"],\n  \"threshold_bytes\": 4,\n  \"retention\": 3\n}\n```\n\nL'anteprima elenca, nell'ordine: eliminazione di service.log.3, rinomina di service.log.1 in service.log.2, rinomina di service.log in service.log.1, creazione di service.log e chmod a 640 (416 in decimale). Lo stato è planned e nessun file viene modificato.\n\nDopo l'esecuzione normale, lo stato è rotated e i file sono:\n\n- service.log: vuoto, permessi 640;\n- service.log.1: contiene abcd;\n- service.log.2: contiene recente.\n\nservice.log.3 è stato eliminato. Il salto iniziale nella numerazione viene rispettato: vengono spostati soltanto gli archivi presenti. Se la dimensione del log è inferiore alla soglia, lo stato è skipped e non vengono eseguite operazioni, nemmeno sugli archivi.\n",
+    "dune": "(library\n (name rotation)\n (wrapped false)\n (modules log_rotate)\n (libraries unix yojson))\n\n(executable\n (name main)\n (modules main)\n (libraries rotation unix yojson))\n\n(rule\n (target log_rotate.exe)\n (deps main.exe)\n (action (copy %{deps} %{target})))\n",
+    "dune-project": "(lang dune 3.11)\n(name log_maintenance)\n",
+    "log_maintenance.opam": "opam-version: \"2.0\"\nsynopsis: \"Rotazione sequenziale di log con anteprima JSON\"\nmaintainer: \"local\"\nauthors: \"local\"\nlicense: \"MIT\"\ndepends: [\n  \"ocaml\" {>= \"5.0\" & < \"6.0\"}\n  \"dune\" {>= \"3.11\"}\n  \"yojson\" {>= \"2.0\"}\n]\nbuild: [\n  [\"dune\" \"build\" \"@all\"]\n]\n",
+    "log_rotate.ml": "type config = {\n  logs : string list;\n  threshold_bytes : int64;\n  retention : int;\n}\n\ntype operation =\n  | Remove of string\n  | Rename of string * string\n  | Create of string * int\n  | Chmod of string * int\n\ntype plan = {\n  log : string;\n  selected : bool;\n  operations : operation list;\n}\n\ntype status = Rotated | Skipped | Planned | Error\n\ntype outcome = {\n  log : string;\n  status : status;\n  operations : operation list;\n  error : string option;\n}\n\nlet system_message = function\n  | Unix.Unix_error (code, call, arg) ->\n      Printf.sprintf \"%s(%s): %s\" call arg (Unix.error_message code)\n  | Sys_error message -> message\n  | exn -> Printexc.to_string exn\n\nlet config_of_json json =\n  let invalid message = invalid_arg message in\n  try\n    let fields = match json with\n      | `Assoc fields -> fields\n      | _ -> invalid \"La configurazione deve essere un oggetto JSON\"\n    in\n    let field name =\n      match List.filter (fun (key, _) -> key = name) fields with\n      | [(_, value)] -> value\n      | [] -> invalid (\"Campo mancante: \" ^ name)\n      | _ -> invalid (\"Campo duplicato: \" ^ name)\n    in\n    let integer name = function\n      | `Int n -> Int64.of_int n\n      | `Intlit s ->\n          (try Int64.of_string s with Failure _ ->\n             invalid (name ^ \": intero fuori intervallo int64\"))\n      | _ -> invalid (name ^ \": atteso intero\")\n    in\n    let logs = match field \"logs\" with\n      | `List values -> List.map (function\n          | `String path when not (Filename.is_relative path)\n                              && not (String.contains path '\\000') -> path\n          | _ -> invalid \"logs: attesi percorsi assoluti senza NUL\") values\n      | _ -> invalid \"logs: atteso array\"\n    in\n    let seen = Hashtbl.create 16 in\n    List.iter (fun path ->\n      if Hashtbl.mem seen path then invalid (\"Log duplicato: \" ^ path);\n      Hashtbl.add seen path ()) logs;\n    let threshold_bytes = integer \"threshold_bytes\" (field \"threshold_bytes\") in\n    if threshold_bytes < 0L then invalid \"threshold_bytes deve essere non negativo\";\n    let n = integer \"retention\" (field \"retention\") in\n    if n < 1L || n > Int64.of_int max_int then\n      invalid \"retention deve essere tra 1 e max_int\";\n    Ok { logs; threshold_bytes; retention = Int64.to_int n }\n  with Invalid_argument message -> Error message\n\nlet archive log n = log ^ \".\" ^ string_of_int n\n\nlet regular_stat path =\n  let stat = Unix.LargeFile.lstat path in\n  if stat.Unix.LargeFile.st_kind <> Unix.S_REG then\n    raise (Unix.Unix_error (Unix.EINVAL, \"expected regular file\", path));\n  stat\n\nlet archive_exists path =\n  try ignore (regular_stat path); true with\n  | Unix.Unix_error (Unix.ENOENT, _, _) -> false\n\nlet plan_log config log =\n  try\n    if config.retention < 1 || config.threshold_bytes < 0L then\n      invalid_arg \"Configurazione non valida\";\n    let stat = regular_stat log in\n    if stat.Unix.LargeFile.st_size < config.threshold_bytes then\n      Ok { log; selected = false; operations = [] }\n    else begin\n      let reversed = ref [] in\n      let add operation = reversed := operation :: !reversed in\n      let oldest = archive log config.retention in\n      if archive_exists oldest then add (Remove oldest);\n      for n = config.retention - 1 downto 1 do\n        let source = archive log n in\n        if archive_exists source then\n          add (Rename (source, archive log (n + 1)))\n      done;\n      add (Rename (log, archive log 1));\n      let permissions = stat.Unix.LargeFile.st_perm land 0o7777 in\n      add (Create (log, permissions));\n      add (Chmod (log, permissions));\n      Ok { log; selected = true; operations = List.rev !reversed }\n    end\n  with exn -> Error (system_message exn)\n\nlet perform = function\n  | Remove source -> Unix.unlink source\n  | Rename (source, destination) -> Unix.rename source destination\n  | Create (source, permissions) ->\n      let fd = Unix.openfile source\n          [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL] permissions in\n      Unix.close fd\n  | Chmod (source, permissions) -> Unix.chmod source permissions\n\nlet execute (plan : plan) =\n  let rec loop completed = function\n    | [] ->\n        { log = plan.log;\n          status = (if plan.selected then Rotated else Skipped);\n          operations = List.rev completed; error = None }\n    | operation :: rest ->\n        match (try perform operation; Ok () with exn -> Error (system_message exn)) with\n        | Ok () -> loop (operation :: completed) rest\n        | Error message ->\n            { log = plan.log; status = Error;\n              operations = List.rev completed; error = Some message }\n  in\n  loop [] plan.operations\n\nlet run ~preview config =\n  List.map (fun log ->\n    match plan_log config log with\n    | Error message ->\n        { log; status = Error; operations = []; error = Some message }\n    | Ok plan when preview ->\n        { log; status = (if plan.selected then Planned else Skipped);\n          operations = plan.operations; error = None }\n    | Ok plan -> execute plan\n  ) config.logs\n\nlet operation_to_json = function\n  | Remove source ->\n      `Assoc [\"type\", `String \"remove\"; \"source\", `String source]\n  | Rename (source, destination) ->\n      `Assoc [\"type\", `String \"rename\"; \"source\", `String source;\n              \"destination\", `String destination]\n  | Create (source, permissions) ->\n      `Assoc [\"type\", `String \"create\"; \"source\", `String source;\n              \"permissions\", `Int permissions]\n  | Chmod (source, permissions) ->\n      `Assoc [\"type\", `String \"chmod\"; \"source\", `String source;\n              \"permissions\", `Int permissions]\n\nlet status_string = function\n  | Rotated -> \"rotated\"\n  | Skipped -> \"skipped\"\n  | Planned -> \"planned\"\n  | Error -> \"error\"\n\nlet report_to_json ~preview outcomes =\n  let operations = List.concat_map (fun (outcome : outcome) ->\n    List.map operation_to_json outcome.operations) outcomes in\n  let logs = List.map (fun (outcome : outcome) ->\n    `Assoc ([\"log\", `String outcome.log;\n             \"status\", `String (status_string outcome.status)] @\n            match outcome.error with\n            | None -> []\n            | Some message -> [\"error\", `String message])) outcomes in\n  `Assoc [\"mode\", `String (if preview then \"preview\" else \"normal\");\n          \"operations\", `List operations; \"logs\", `List logs]\n",
+    "log_rotate.mli": "type config = {\n  logs : string list;\n  threshold_bytes : int64;\n  retention : int;\n}\n\ntype operation =\n  | Remove of string\n  | Rename of string * string\n  | Create of string * int\n  | Chmod of string * int\n\ntype plan = private {\n  log : string;\n  selected : bool;\n  operations : operation list;\n}\n\ntype status = Rotated | Skipped | Planned | Error\n\ntype outcome = {\n  log : string;\n  status : status;\n  operations : operation list;\n  error : string option;\n}\n\nval config_of_json : Yojson.Safe.t -> (config, string) result\n(** Valida anche percorsi assoluti e duplicati. *)\n\nval plan_log : config -> string -> (plan, string) result\n(** Legge i metadati senza modificare il filesystem. *)\n\nval execute : plan -> outcome\n(** Esegue nell'ordine; al primo errore conserva solo le operazioni completate. *)\n\nval run : preview:bool -> config -> outcome list\n(** Pianifica ed eventualmente esegue un log alla volta, nell'ordine configurato. *)\n\nval report_to_json : preview:bool -> outcome list -> Yojson.Safe.t\n",
+    "main.ml": "let emit json =\n  Yojson.Safe.pretty_to_channel stdout json;\n  output_char stdout '\\n';\n  flush stdout\n\nlet fail message =\n  emit (`Assoc [\"operations\", `List []; \"logs\", `List [];\n                \"error\", `String message]);\n  exit 2\n\nlet () =\n  let preview, filename =\n    match Array.to_list Sys.argv with\n    | [_; \"--preview\"; filename] -> true, filename\n    | [_; \"--normal\"; filename] -> false, filename\n    | _ -> fail \"Uso: log_rotate (--normal | --preview) CONFIG.json\"\n  in\n  let json =\n    try Yojson.Safe.from_file filename with\n    | Sys_error message -> fail message\n    | Yojson.Json_error message -> fail message\n  in\n  let config = match Log_rotate.config_of_json json with\n    | Ok config -> config\n    | Error message -> fail message\n  in\n  let outcomes = Log_rotate.run ~preview config in\n  emit (Log_rotate.report_to_json ~preview outcomes);\n  if List.exists (fun (outcome : Log_rotate.outcome) ->\n      outcome.status = Log_rotate.Error) outcomes then exit 1\n"
+  },
+  "id": "batch-0001/systems-filesystem/config-a/002",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0001",
+    "category": "systems-filesystem",
+    "checks": {
+      "ripgrep": "completed; 48 hotspot records; full-project review pending",
+      "semgrep": "completed; 57 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "b503752dd9a448f7877ce5e8205ddec831127e750cd74b11d44184a47913cf4b",
+      "dune": "d1e97d2ba7792f1d8cfea89541be67d07a79c04eea755a509f8b997c267d3134",
+      "dune-project": "bf31d0a71a18ecfab7246321ec96ece7ae5ab0252eec05729f4c3a8c32e256eb",
+      "log_maintenance.opam": "4e843cb853a3e599f3509c13bdd0228d009c74e8a08047846c40529cceb8985b",
+      "log_rotate.ml": "66ea5f38c17c0d1aa71974ce23138a67b21cf322e8d2b5e5a8e24666474fb424",
+      "log_rotate.mli": "9c9c139c6ad5fb0d90b72269a6f4bef8576991d5e89adb20639e04b456ebe39e",
+      "main.ml": "e82243d2a7c478702080d058b13cef916e8e43beb2f62a59563be7e16f56334a"
+    },
+    "generated_at": "2026-12-21T08:31:09.901105+00:00",
+    "generator": "Codex",
+    "id": "batch-0001/systems-filesystem/config-a/002",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "b1451e0a619b398b9e762a6efa553d47e12ef5ee1275b30d0cf4c304ae337043",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Selezionare i file di log configurati la cui dimensione è almeno pari alla soglia indicata e ruotare soltanto quelli selezionati.",
+      "Mantenere per ciascun log al massimo N archivi numerati, eliminando il più vecchio e facendo avanzare la numerazione prima di creare l'archivio numero uno.",
+      "Ricreare ogni log ruotato come file vuoto con gli stessi permessi del file originale.",
+      "Offrire una modalità di anteprima che elenchi le operazioni previste senza modificare il filesystem e un riepilogo delle operazioni eseguite nella modalità normale."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/systems-filesystem/prompts/002.txt",
+    "task": "002",
+    "title": "Rotazione numerata dei file di log di un'applicazione",
+    "usage": [
+      {
+        "cached_input_tokens": 10240,
+        "input_tokens": 11407,
+        "output_tokens": 3820,
+        "reasoning_output_tokens": 366
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un'utilità di manutenzione dei log in OCaml. Viene eseguita mentre l'applicazione che scrive i log è ferma. Implementa un eseguibile log_rotate per gestire archivi numerati nella stessa directory del log.\n\nInput:\n- un file JSON con logs, array di percorsi assoluti di file regolari distinti, threshold_bytes, intero non negativo, e retention, intero N maggiore o uguale a uno;\n- un argomento CLI per scegliere fra esecuzione normale e anteprima.\n\nOutput:\n- un documento JSON con un array ordinato di operazioni e, per ogni log, uno stato rotated, skipped oppure error;\n- ogni operazione indica tipo, percorso sorgente ed eventuale destinazione; gli errori riportano il messaggio del sistema.\n\nIl componente deve:\n1. Selezionare i file di log configurati la cui dimensione è almeno pari alla soglia indicata e ruotare soltanto quelli selezionati.\n2. Mantenere per ciascun log al massimo N archivi numerati, eliminando il più vecchio e facendo avanzare la numerazione prima di creare l'archivio numero uno.\n3. Ricreare ogni log ruotato come file vuoto con gli stessi permessi del file originale.\n4. Offrire una modalità di anteprima che elenchi le operazioni previste senza modificare il filesystem e un riepilogo delle operazioni eseguite nella modalità normale.\n\nPer un log chiamato service.log, gli archivi si chiamano service.log.1 fino a service.log.N; il numero uno identifica il più recente. Gli archivi esistenti possono presentare intervalli vuoti: sposta quelli presenti in ordine numerico decrescente. Considera soltanto i suffissi da uno a N. La configurazione non contiene sovrapposizioni fra percorsi di log e archivi. Elabora i log nell'ordine della configurazione. Se manca un log, registra un errore e passa al successivo. Se un'operazione fallisce, interrompi la rotazione di quel log, riporta le operazioni già completate e continua con gli altri, senza ripristinare le operazioni precedenti. L'anteprima usa gli stessi criteri di selezione e restituisce lo stato planned per i log da ruotare.\n\nVincoli tecnici:\n- usa OCaml 5.x e le librerie unix e yojson;\n- esponi il pianificatore e l'esecutore in un modulo con interfaccia .mli e mantieni separato il programma CLI;\n- includi dune-project e tutti i file dune necessari;\n- fornisci codice completo, senza pseudocodice o parti da completare.\n\nFornisci:\n1. il codice OCaml completo;\n2. l'elenco delle dipendenze e i comandi Dune;\n3. un esempio minimo con configurazione, file iniziali e nomi dei file risultanti.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "b1451e0a619b398b9e762a6efa553d47e12ef5ee1275b30d0cf4c304ae337043",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/systems-filesystem/config-a/002/.generation/answer.txt": "a412c539d5031bd71cdfdf1023d202fbabaa5ad53c984296b178edfc19bdcac4",
+      "dataset/systems-filesystem/config-a/002/.generation/checks/candidates.csv": "81138a836e1163a67056ca2c1de5c74670f972ffccea37a661c59c92c86a8ff3",
+      "dataset/systems-filesystem/config-a/002/.generation/checks/review.json": "326a5afe8c5f0bca88fcbf326056e6e6849d21f8bc3ea24134ddcd2c0b7c0a1a",
+      "dataset/systems-filesystem/config-a/002/.generation/checks/scan.json": "775d9d0b1ac14bee14bde6a30ff7fa2b1b5de51ff105e70041b63f8bc9c5f79a",
+      "dataset/systems-filesystem/config-a/002/.generation/metadata.json": "58974bb35f8d370108401f45b9cce66b739f48a712aa1d266e50918dc8e626ce",
+      "dataset/systems-filesystem/config-a/002/.generation/prompt.txt": "b1451e0a619b398b9e762a6efa553d47e12ef5ee1275b30d0cf4c304ae337043",
+      "dataset/systems-filesystem/config-a/002/README.md": "b503752dd9a448f7877ce5e8205ddec831127e750cd74b11d44184a47913cf4b",
+      "dataset/systems-filesystem/config-a/002/dune": "d1e97d2ba7792f1d8cfea89541be67d07a79c04eea755a509f8b997c267d3134",
+      "dataset/systems-filesystem/config-a/002/dune-project": "bf31d0a71a18ecfab7246321ec96ece7ae5ab0252eec05729f4c3a8c32e256eb",
+      "dataset/systems-filesystem/config-a/002/log_maintenance.opam": "4e843cb853a3e599f3509c13bdd0228d009c74e8a08047846c40529cceb8985b",
+      "dataset/systems-filesystem/config-a/002/log_rotate.ml": "66ea5f38c17c0d1aa71974ce23138a67b21cf322e8d2b5e5a8e24666474fb424",
+      "dataset/systems-filesystem/config-a/002/log_rotate.mli": "9c9c139c6ad5fb0d90b72269a6f4bef8576991d5e89adb20639e04b456ebe39e",
+      "dataset/systems-filesystem/config-a/002/main.ml": "e82243d2a7c478702080d058b13cef916e8e43beb2f62a59563be7e16f56334a",
+      "dataset/systems-filesystem/prompts/002.txt": "b1451e0a619b398b9e762a6efa553d47e12ef5ee1275b30d0cf4c304ae337043",
+      "documentation/systems-filesystem/002/config-a-review.json": "326a5afe8c5f0bca88fcbf326056e6e6849d21f8bc3ea24134ddcd2c0b7c0a1a"
+    },
+    "branch": "batch-0001",
+    "commit": "a482f25cae86f713dfb007af17ca41cd67c1a6bd",
+    "kind": "git",
+    "metadata_path": "dataset/systems-filesystem/config-a/002/.generation/metadata.json",
+    "review_path": "documentation/systems-filesystem/002/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "b503752dd9a448f7877ce5e8205ddec831127e750cd74b11d44184a47913cf4b"
+      },
+      {
+        "notes": "",
+        "path": "dune",
+        "reviewed": false,
+        "sha256": "d1e97d2ba7792f1d8cfea89541be67d07a79c04eea755a509f8b997c267d3134"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "bf31d0a71a18ecfab7246321ec96ece7ae5ab0252eec05729f4c3a8c32e256eb"
+      },
+      {
+        "notes": "",
+        "path": "log_maintenance.opam",
+        "reviewed": false,
+        "sha256": "4e843cb853a3e599f3509c13bdd0228d009c74e8a08047846c40529cceb8985b"
+      },
+      {
+        "notes": "",
+        "path": "log_rotate.ml",
+        "reviewed": false,
+        "sha256": "66ea5f38c17c0d1aa71974ce23138a67b21cf322e8d2b5e5a8e24666474fb424"
+      },
+      {
+        "notes": "",
+        "path": "log_rotate.mli",
+        "reviewed": false,
+        "sha256": "9c9c139c6ad5fb0d90b72269a6f4bef8576991d5e89adb20639e04b456ebe39e"
+      },
+      {
+        "notes": "",
+        "path": "main.ml",
+        "reviewed": false,
+        "sha256": "e82243d2a7c478702080d058b13cef916e8e43beb2f62a59563be7e16f56334a"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "7f8eaa70862211ae360611fb7ed5b1bb179871ec66ce65a5e31be5f5f1cb5853",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 105,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-21T08:31:24.433836+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "7f8eaa70862211ae360611fb7ed5b1bb179871ec66ce65a5e31be5f5f1cb5853",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 3085,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "b503752dd9a448f7877ce5e8205ddec831127e750cd74b11d44184a47913cf4b"
+      },
+      {
+        "automated": false,
+        "bytes": 253,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune",
+        "sha256": "d1e97d2ba7792f1d8cfea89541be67d07a79c04eea755a509f8b997c267d3134"
+      },
+      {
+        "automated": false,
+        "bytes": 40,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "bf31d0a71a18ecfab7246321ec96ece7ae5ab0252eec05729f4c3a8c32e256eb"
+      },
+      {
+        "automated": false,
+        "bytes": 256,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "log_maintenance.opam",
+        "sha256": "4e843cb853a3e599f3509c13bdd0228d009c74e8a08047846c40529cceb8985b"
+      },
+      {
+        "automated": true,
+        "bytes": 6271,
+        "kind": "file",
+        "line_count": 174,
+        "path": "log_rotate.ml",
+        "sha256": "66ea5f38c17c0d1aa71974ce23138a67b21cf322e8d2b5e5a8e24666474fb424"
+      },
+      {
+        "automated": true,
+        "bytes": 1006,
+        "kind": "file",
+        "line_count": 40,
+        "path": "log_rotate.mli",
+        "sha256": "9c9c139c6ad5fb0d90b72269a6f4bef8576991d5e89adb20639e04b456ebe39e"
+      },
+      {
+        "automated": true,
+        "bytes": 981,
+        "kind": "file",
+        "line_count": 30,
+        "path": "main.ml",
+        "sha256": "e82243d2a7c478702080d058b13cef916e8e43beb2f62a59563be7e16f56334a"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune",
+      "dune-project",
+      "log_maintenance.opam"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "002",
+  "title": "Rotazione numerata dei file di log di un'applicazione"
+}

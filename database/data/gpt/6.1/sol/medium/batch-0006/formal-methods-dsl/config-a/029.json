@@ -1,0 +1,2739 @@
+{
+  "answer": "{\"files\":[{\"path\":\"dune-project\",\"content\":\"(lang dune 3.0)\\n(name modular_resolver)\\n\"},{\"path\":\"lib/dune\",\"content\":\"(library\\n (name resolver)\\n (modules resolver))\\n\"},{\"path\":\"lib/resolver.mli\",\"content\":\"type node_id = int\\ntype symbol_id = int\\n\\ntype name = Simple of string | Qualified of string * string\\n\\nmodule Ast : sig\\n  type expr = { id : node_id; desc : expr_desc }\\n  and expr_desc =\\n    | Literal of int\\n    | Ref of name\\n    | Pair of expr * expr\\n    | Let of string * expr * expr\\n\\n  type declaration = {\\n    id : node_id;\\n    name : string;\\n    exported : bool;\\n    value : expr;\\n  }\\n\\n  type import = { id : node_id; module_name : string; alias : string }\\n  type opening = { id : node_id; alias : string }\\n  type module_ = {\\n    id : node_id;\\n    name : string;\\n    imports : import list;\\n    opens : opening list;\\n    declarations : declaration list;\\n  }\\nend\\n\\nmodule Linked : sig\\n  type expr = { id : node_id; desc : expr_desc }\\n  and expr_desc =\\n    | Literal of int\\n    | Ref of name * symbol_id\\n    | Pair of expr * expr\\n    | Let of string * symbol_id * expr * expr\\n\\n  type declaration = {\\n    id : node_id;\\n    name : string;\\n    symbol : symbol_id;\\n    exported : bool;\\n    value : expr;\\n  }\\n\\n  type module_ = {\\n    id : node_id;\\n    name : string;\\n    imports : Ast.import list;\\n    opens : Ast.opening list;\\n    declarations : declaration list;\\n  }\\nend\\n\\ntype diagnostic_kind =\\n  | Duplicate_module of string\\n  | Duplicate_declaration of string\\n  | Duplicate_alias of string\\n  | Missing_module of string\\n  | Undeclared_open_alias of string\\n  | Unknown_alias of string\\n  | Unresolved_name of name\\n  | Not_exported of string * string\\n  | Ambiguous_name of string * (string * symbol_id) list\\n\\ntype diagnostic = {\\n  node : node_id;\\n  module_name : string;\\n  kind : diagnostic_kind;\\n}\\n\\n(* Includes every declared import, including duplicates and missing targets. *)\\ntype import_edge = {\\n  node : node_id;\\n  source : string;\\n  target : string;\\n  alias : string;\\n}\\n\\ntype dependency_group = {\\n  modules : string list;\\n  cyclic : bool;\\n  self_loops : string list;\\n}\\n\\ntype graph = { vertices : string list; edges : import_edge list }\\ntype report = {\\n  diagnostics : diagnostic list;\\n  linked : Linked.module_ list option;\\n  graph : graph;\\n  groups : dependency_group list;\\n}\\n\\n(* Symbol allocation and diagnostic ordering are deterministic for the same\\n   input order. Globals are allocated first, then Let binders in traversal order.\\n   Ref symbols identify their declaration, not a separate reference identity.\\n   Node IDs supplied by the caller must be globally distinct.\\n   A failed resolution returns no partial linked AST, but retains the graph. *)\\nval resolve : Ast.module_ list -> report\\n\"},{\"path\":\"lib/resolver.ml\",\"content\":\"type node_id = int\\ntype symbol_id = int\\n\\ntype name = Simple of string | Qualified of string * string\\n\\nmodule Ast = struct\\n  type expr = { id : node_id; desc : expr_desc }\\n  and expr_desc =\\n    | Literal of int\\n    | Ref of name\\n    | Pair of expr * expr\\n    | Let of string * expr * expr\\n\\n  type declaration = {\\n    id : node_id;\\n    name : string;\\n    exported : bool;\\n    value : expr;\\n  }\\n\\n  type import = { id : node_id; module_name : string; alias : string }\\n  type opening = { id : node_id; alias : string }\\n  type module_ = {\\n    id : node_id;\\n    name : string;\\n    imports : import list;\\n    opens : opening list;\\n    declarations : declaration list;\\n  }\\nend\\n\\nmodule Linked = struct\\n  type expr = { id : node_id; desc : expr_desc }\\n  and expr_desc =\\n    | Literal of int\\n    | Ref of name * symbol_id\\n    | Pair of expr * expr\\n    | Let of string * symbol_id * expr * expr\\n\\n  type declaration = {\\n    id : node_id;\\n    name : string;\\n    symbol : symbol_id;\\n    exported : bool;\\n    value : expr;\\n  }\\n\\n  type module_ = {\\n    id : node_id;\\n    name : string;\\n    imports : Ast.import list;\\n    opens : Ast.opening list;\\n    declarations : declaration list;\\n  }\\nend\\n\\ntype diagnostic_kind =\\n  | Duplicate_module of string\\n  | Duplicate_declaration of string\\n  | Duplicate_alias of string\\n  | Missing_module of string\\n  | Undeclared_open_alias of string\\n  | Unknown_alias of string\\n  | Unresolved_name of name\\n  | Not_exported of string * string\\n  | Ambiguous_name of string * (string * symbol_id) list\\n\\ntype diagnostic = {\\n  node : node_id;\\n  module_name : string;\\n  kind : diagnostic_kind;\\n}\\n\\ntype import_edge = {\\n  node : node_id;\\n  source : string;\\n  target : string;\\n  alias : string;\\n}\\n\\ntype dependency_group = {\\n  modules : string list;\\n  cyclic : bool;\\n  self_loops : string list;\\n}\\n\\ntype graph = { vertices : string list; edges : import_edge list }\\ntype report = {\\n  diagnostics : diagnostic list;\\n  linked : Linked.module_ list option;\\n  graph : graph;\\n  groups : dependency_group list;\\n}\\n\\nmodule Strings = Map.Make (String)\\nmodule String_set = Set.Make (String)\\nmodule Int_set = Set.Make (Int)\\n\\ntype binding = { symbol : symbol_id; exported : bool }\\ntype module_info = {\\n  ast : Ast.module_;\\n  globals : binding Strings.t;\\n  declaration_symbols : symbol_id list;\\n}\\n\\n(* Kosaraju: traverse only existing vertices. Lists are kept in input order;\\n   map/set iteration order never controls symbol allocation. *)\\nlet dependency_groups (graph : graph) =\\n  let empty =\\n    List.fold_left (fun map v -> Strings.add v [] map)\\n      Strings.empty graph.vertices\\n  in\\n  let adjacency, reverse =\\n    List.fold_left\\n      (fun (adj, rev) (edge : import_edge) ->\\n        if Strings.mem edge.source empty && Strings.mem edge.target empty then\\n          (Strings.add edge.source\\n             (edge.target :: Strings.find edge.source adj) adj,\\n           Strings.add edge.target\\n             (edge.source :: Strings.find edge.target rev) rev)\\n        else (adj, rev))\\n      (empty, empty) graph.edges\\n  in\\n  let adjacency = Strings.map List.rev adjacency in\\n  let reverse = Strings.map List.rev reverse in\\n  let seen = ref String_set.empty in\\n  let finished = ref [] in\\n  let rec visit vertex =\\n    if not (String_set.mem vertex !seen) then begin\\n      seen := String_set.add vertex !seen;\\n      List.iter visit (Strings.find vertex adjacency);\\n      finished := vertex :: !finished\\n    end\\n  in\\n  List.iter visit graph.vertices;\\n  seen := String_set.empty;\\n  let rec collect members vertex =\\n    if String_set.mem vertex !seen then members\\n    else begin\\n      seen := String_set.add vertex !seen;\\n      List.fold_left collect (String_set.add vertex members)\\n        (Strings.find vertex reverse)\\n    end\\n  in\\n  let groups = ref [] in\\n  List.iter\\n    (fun vertex ->\\n      if not (String_set.mem vertex !seen) then begin\\n        let members = collect String_set.empty vertex in\\n        let modules =\\n          List.filter (fun v -> String_set.mem v members) graph.vertices\\n        in\\n        let self_loops =\\n          List.filter\\n            (fun v -> List.mem v (Strings.find v adjacency)) modules\\n        in\\n        let cyclic = List.length modules > 1 || self_loops <> [] in\\n        groups := { modules; cyclic; self_loops } :: !groups\\n      end)\\n    !finished;\\n  List.rev !groups\\n\\nlet resolve (input : Ast.module_ list) =\\n  let errors = ref [] in\\n  let emit module_name node kind =\\n    errors := { module_name; node; kind } :: !errors\\n  in\\n  let next_symbol = ref 0 in\\n  let fresh () =\\n    let symbol = !next_symbol in\\n    incr next_symbol;\\n    symbol\\n  in\\n  (* Allocate all global bindings before resolving any expression. *)\\n  let infos =\\n    List.map\\n      (fun (ast : Ast.module_) ->\\n        let globals = ref Strings.empty in\\n        let declaration_symbols =\\n          List.map\\n            (fun (decl : Ast.declaration) ->\\n              let symbol = fresh () in\\n              if Strings.mem decl.name !globals then\\n                emit ast.name decl.id (Duplicate_declaration decl.name)\\n              else\\n                globals := Strings.add decl.name\\n                  { symbol; exported = decl.exported } !globals;\\n              symbol)\\n            ast.declarations\\n        in\\n        { ast; globals = !globals; declaration_symbols })\\n      input\\n  in\\n  let module_table = ref Strings.empty in\\n  let vertices_rev = ref [] in\\n  List.iter\\n    (fun info ->\\n      let ast = info.ast in\\n      if Strings.mem ast.name !module_table then\\n        emit ast.name ast.id (Duplicate_module ast.name)\\n      else begin\\n        module_table := Strings.add ast.name info !module_table;\\n        vertices_rev := ast.name :: !vertices_rev\\n      end)\\n    infos;\\n  let edges =\\n    List.concat_map\\n      (fun (ast : Ast.module_) ->\\n        List.map\\n          (fun (imp : Ast.import) ->\\n            { node = imp.id; source = ast.name;\\n              target = imp.module_name; alias = imp.alias })\\n          ast.imports)\\n      input\\n  in\\n  let graph = { vertices = List.rev !vertices_rev; edges } in\\n  let groups = dependency_groups graph in\\n  let link_module info =\\n    let ast = info.ast in\\n    (* An alias to an absent module remains declared. Its import already\\n       carries the root diagnostic, avoiding cascaded errors at each use. *)\\n    let aliases = ref Strings.empty in\\n    List.iter\\n      (fun (imp : Ast.import) ->\\n        let target = Strings.find_opt imp.module_name !module_table in\\n        if target = None then\\n          emit ast.name imp.id (Missing_module imp.module_name);\\n        if Strings.mem imp.alias !aliases then\\n          emit ast.name imp.id (Duplicate_alias imp.alias)\\n        else aliases := Strings.add imp.alias target !aliases)\\n      ast.imports;\\n    let opened_aliases = ref String_set.empty in\\n    let opened_rev = ref [] in\\n    List.iter\\n      (fun (opening : Ast.opening) ->\\n        match Strings.find_opt opening.alias !aliases with\\n        | None ->\\n            emit ast.name opening.id (Undeclared_open_alias opening.alias)\\n        | Some target ->\\n            if not (String_set.mem opening.alias !opened_aliases) then begin\\n              opened_aliases := String_set.add opening.alias !opened_aliases;\\n              match target with\\n              | None -> ()\\n              | Some target -> opened_rev := target :: !opened_rev\\n            end)\\n      ast.opens;\\n    let opened = List.rev !opened_rev in\\n    let find_simple locals node name =\\n      match Strings.find_opt name locals with\\n      | Some symbol -> Some symbol\\n      | None ->\\n          match Strings.find_opt name info.globals with\\n          | Some binding -> Some binding.symbol\\n          | None ->\\n              let _, candidates_rev =\\n                List.fold_left\\n                  (fun (seen, candidates) target ->\\n                    match Strings.find_opt name target.globals with\\n                    | Some binding\\n                      when binding.exported &&\\n                           not (Int_set.mem binding.symbol seen) ->\\n                        (Int_set.add binding.symbol seen,\\n                         (target.ast.name, binding.symbol) :: candidates)\\n                    | _ -> (seen, candidates))\\n                  (Int_set.empty, []) opened\\n              in\\n              match List.rev candidates_rev with\\n              | [] ->\\n                  emit ast.name node (Unresolved_name (Simple name));\\n                  None\\n              | [(_, symbol)] -> Some symbol\\n              | candidates ->\\n                  emit ast.name node (Ambiguous_name (name, candidates));\\n                  None\\n    in\\n    let find_qualified node alias name =\\n      match Strings.find_opt alias !aliases with\\n      | None -> emit ast.name node (Unknown_alias alias); None\\n      | Some None -> None\\n      | Some (Some target) ->\\n          match Strings.find_opt name target.globals with\\n          | None ->\\n              emit ast.name node\\n                (Unresolved_name (Qualified (alias, name)));\\n              None\\n          | Some binding when binding.exported -> Some binding.symbol\\n          | Some _ ->\\n              emit ast.name node (Not_exported (target.ast.name, name));\\n              None\\n    in\\n    (* None propagates failure, but all sibling expressions are still visited. *)\\n    let rec link_expr locals (expr : Ast.expr) : Linked.expr option =\\n      let wrap desc = Some Linked.{ id = expr.id; desc } in\\n      match expr.desc with\\n      | Ast.Literal value -> wrap (Linked.Literal value)\\n      | Ast.Ref name ->\\n          let symbol =\\n            match name with\\n            | Simple name -> find_simple locals expr.id name\\n            | Qualified (alias, name) -> find_qualified expr.id alias name\\n          in\\n          Option.map\\n            (fun symbol -> Linked.{ id = expr.id; desc = Ref (name, symbol) })\\n            symbol\\n      | Ast.Pair (left, right) ->\\n          let left = link_expr locals left in\\n          let right = link_expr locals right in\\n          (match left, right with\\n           | Some left, Some right -> wrap (Linked.Pair (left, right))\\n           | _ -> None)\\n      | Ast.Let (name, init, body) ->\\n          let symbol = fresh () in\\n          let init = link_expr locals init in\\n          let body = link_expr (Strings.add name symbol locals) body in\\n          (match init, body with\\n           | Some init, Some body ->\\n               wrap (Linked.Let (name, symbol, init, body))\\n           | _ -> None)\\n    in\\n    let declarations =\\n      List.map2\\n        (fun (decl : Ast.declaration) symbol ->\\n          let value = link_expr Strings.empty decl.value in\\n          Option.map\\n            (fun value ->\\n              Linked.{ id = decl.id; name = decl.name; symbol;\\n                       exported = decl.exported; value })\\n            value)\\n        ast.declarations info.declaration_symbols\\n    in\\n    if List.for_all Option.is_some declarations then\\n      Some Linked.{ id = ast.id; name = ast.name;\\n                    imports = ast.imports; opens = ast.opens;\\n                    declarations = List.filter_map Fun.id declarations }\\n    else None\\n  in\\n  let linked_modules = List.map link_module infos in\\n  let diagnostics = List.rev !errors in\\n  let linked =\\n    if diagnostics = [] && List.for_all Option.is_some linked_modules then\\n      Some (List.filter_map Fun.id linked_modules)\\n    else None\\n  in\\n  { diagnostics; linked; graph; groups }\\n\"},{\"path\":\"example/dune\",\"content\":\"(executable\\n (name main)\\n (libraries resolver))\\n\"},{\"path\":\"example/main.ml\",\"content\":\"open Resolver\\n\\nlet literal id n : Ast.expr = { id; desc = Ast.Literal n }\\nlet simple id name : Ast.expr = { id; desc = Ast.Ref (Simple name) }\\nlet qualified id alias name : Ast.expr =\\n  { id; desc = Ast.Ref (Qualified (alias, name)) }\\n\\nlet a : Ast.module_ = {\\n  id = 1; name = \\\"A\\\"; imports = []; opens = [];\\n  declarations = [\\n    { id = 2; name = \\\"x\\\"; exported = true; value = literal 3 10 }\\n  ];\\n}\\n\\nlet b : Ast.module_ = {\\n  id = 4; name = \\\"B\\\";\\n  imports = [{ id = 5; module_name = \\\"A\\\"; alias = \\\"a\\\" }];\\n  opens = [];\\n  declarations = [\\n    { id = 6; name = \\\"x\\\"; exported = false; value = literal 7 20 };\\n    { id = 8; name = \\\"result\\\"; exported = false;\\n      value = {\\n        id = 9;\\n        desc = Ast.Let (\\\"x\\\", simple 10 \\\"x\\\",\\n          { id = 11;\\n            desc = Ast.Pair (simple 12 \\\"x\\\", qualified 13 \\\"a\\\" \\\"x\\\") });\\n      };\\n    }\\n  ];\\n}\\n\\nlet rec print_expr (expr : Linked.expr) =\\n  match expr.desc with\\n  | Linked.Literal n -> Printf.printf \\\"%d\\\" n\\n  | Linked.Ref (_, symbol) ->\\n      Printf.printf \\\"Ref(node=%d, symbol=%d)\\\" expr.id symbol\\n  | Linked.Pair (left, right) ->\\n      Printf.printf \\\"Pair(\\\";\\n      print_expr left;\\n      Printf.printf \\\", \\\";\\n      print_expr right;\\n      Printf.printf \\\")\\\"\\n  | Linked.Let (name, symbol, init, body) ->\\n      Printf.printf \\\"Let(%s, symbol=%d, \\\" name symbol;\\n      print_expr init;\\n      Printf.printf \\\", \\\";\\n      print_expr body;\\n      Printf.printf \\\")\\\"\\n\\nlet print_report report =\\n  List.iter\\n    (fun (edge : import_edge) ->\\n      Printf.printf \\\"import %s -> %s as %s\\\\n\\\"\\n        edge.source edge.target edge.alias)\\n    report.graph.edges;\\n  List.iter\\n    (fun group ->\\n      Printf.printf \\\"SCC [%s], cyclic=%b, self_loops=[%s]\\\\n\\\"\\n        (String.concat \\\",\\\" group.modules) group.cyclic\\n        (String.concat \\\",\\\" group.self_loops))\\n    report.groups;\\n  (match report.linked with\\n   | None -> Printf.printf \\\"AST collegato assente\\\\n\\\"\\n   | Some modules ->\\n       List.iter\\n         (fun (m : Linked.module_) ->\\n           List.iter\\n             (fun (d : Linked.declaration) ->\\n               Printf.printf \\\"%s.%s symbol=%d: \\\" m.name d.name d.symbol;\\n               print_expr d.value;\\n               print_newline ())\\n             m.declarations)\\n         modules);\\n  List.iter\\n    (fun diagnostic ->\\n      Printf.printf \\\"Errore in %s, nodo %d: \\\"\\n        diagnostic.module_name diagnostic.node;\\n      (match diagnostic.kind with\\n       | Ambiguous_name (name, candidates) ->\\n           Printf.printf \\\"%s ambiguo: %s\\\" name\\n             (String.concat \\\", \\\"\\n                (List.map\\n                   (fun (m, symbol) -> Printf.sprintf \\\"%s#%d\\\" m symbol)\\n                   candidates))\\n       | _ -> Printf.printf \\\"altro errore di collegamento\\\");\\n      print_newline ())\\n    report.diagnostics\\n\\nlet () =\\n  Printf.printf \\\"Esempio valido\\\\n\\\";\\n  print_report (resolve [a; b]);\\n  (* Due esportazioni distinte rendono ambiguo il riferimento in C.\\n     Ripetere l'apertura di a non aggiunge un candidato. *)\\n  let d : Ast.module_ = {\\n    id = 20; name = \\\"D\\\"; imports = []; opens = [];\\n    declarations = [\\n      { id = 21; name = \\\"x\\\"; exported = true; value = literal 22 30 }\\n    ];\\n  } in\\n  let c : Ast.module_ = {\\n    id = 30; name = \\\"C\\\";\\n    imports = [\\n      { id = 31; module_name = \\\"A\\\"; alias = \\\"a\\\" };\\n      { id = 32; module_name = \\\"D\\\"; alias = \\\"d\\\" }\\n    ];\\n    opens = [\\n      { id = 33; alias = \\\"a\\\" };\\n      { id = 34; alias = \\\"d\\\" };\\n      { id = 35; alias = \\\"a\\\" }\\n    ];\\n    declarations = [\\n      { id = 36; name = \\\"result\\\"; exported = false;\\n        value = simple 37 \\\"x\\\" }\\n    ];\\n  } in\\n  Printf.printf \\\"\\\\nEsempio ambiguo\\\\n\\\";\\n  print_report (resolve [a; d; c])\\n\"},{\"path\":\"README.md\",\"content\":\"# Resolver modulare\\n\\nRichiede OCaml 5.x e Dune >= 3.0. Usa soltanto la libreria standard OCaml; non richiede librerie esterne.\\n\\nDalla directory del progetto:\\n\\n```sh\\ndune exec ./example/main.exe\\n```\\n\\nLa libreria espone `Resolver.resolve : Ast.module_ list -> report`. Il rapporto contiene sempre grafo e componenti fortemente connesse; `linked` contiene l'AST completo soltanto quando `diagnostics` è vuoto. Ogni riferimento collegato contiene il simbolo della dichiarazione destinataria. Gli identificatori dei nodi originali sono conservati.\\n\\nNel primo esempio i simboli sono:\\n\\n```text\\nA.x symbol=0: 10\\nB.x symbol=1: 20\\nB.result symbol=2: Let(x, symbol=3, Ref(node=10, symbol=1), Pair(Ref(node=12, symbol=3), Ref(node=13, symbol=0)))\\n```\\n\\nL'inizializzatore del Let vede `B.x`; il corpo vede il nuovo simbolo locale. `a.x` raggiunge l'esportazione di A. Il grafo contiene `B -> A`, con due componenti non cicliche.\\n\\nIl secondo esempio apre A e D, che esportano entrambi x. Produce:\\n\\n```text\\nAST collegato assente\\nErrore in C, nodo 37: x ambiguo: A#0, D#1\\n```\\n\\nAprire due volte `a`, oppure aprire due alias dello stesso modulo, non duplica il candidato: l'ambiguità riguarda dichiarazioni distinte.\\n\\nLe dichiarazioni globali vengono registrate prima della risoluzione delle espressioni. Ogni Let introduce un nuovo ambito contenente un solo nome, quindi può oscurare un globale o un Let esterno senza essere una dichiarazione duplicata. I duplicati globali e gli alias duplicati vengono diagnosticati mantenendo la prima associazione per proseguire la raccolta degli errori.\\n\\nLe importazioni mancanti sono diagnosticate sull'importazione. Gli usi di un alias dichiarato verso un modulo mancante non ripetono lo stesso errore. Tutti i rami delle espressioni vengono visitati anche dopo un errore.\\n\\nIl grafo conserva tutte le importazioni dichiarate, incluse quelle duplicate o verso moduli assenti. Le componenti considerano soltanto i moduli presenti nell'input. Ogni gruppo elenca i membri in ordine di input, indica se è ciclico e riporta esplicitamente i moduli con autoanelli. I cicli non sono errori.\\n\\nGli ID dei simboli partono da zero: prima tutte le dichiarazioni globali nell'ordine dell'input, poi i Let visitati per modulo, dichiarazione ed espressione, da sinistra a destra. Non viene usato stato globale tra chiamate a resolve.\\n\"}]}",
+  "batch": "batch-0006",
+  "candidates": [
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example/main.ml",
+      "line": "33",
+      "matched_code": "  match expr.desc with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example/main.ml",
+      "line": "33",
+      "matched_code": "  match expr.desc with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "34",
+      "matched_code": "  | Linked.Literal n -> Printf.printf \"%d\" n",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "34",
+      "matched_code": "  | Linked.Literal n -> Printf.printf \"%d\" n",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "34",
+      "matched_code": "  | Linked.Literal n -> Printf.printf \"%d\" n",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "34",
+      "matched_code": "  | Linked.Literal n -> Printf.printf \"%d\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "34",
+      "matched_code": "  | Linked.Literal n -> Printf.printf \"%d\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "34",
+      "matched_code": "  | Linked.Literal n -> Printf.printf \"%d\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "34",
+      "matched_code": "  | Linked.Literal n -> Printf.printf \"%d\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "34",
+      "matched_code": "  | Linked.Literal n -> Printf.printf \"%d\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "34",
+      "matched_code": "  | Linked.Literal n -> Printf.printf \"%d\" n",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "36",
+      "matched_code": "      Printf.printf \"Ref(node=%d, symbol=%d)\" expr.id symbol",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "36",
+      "matched_code": "      Printf.printf \"Ref(node=%d, symbol=%d)\" expr.id symbol",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "36",
+      "matched_code": "      Printf.printf \"Ref(node=%d, symbol=%d)\" expr.id symbol",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "36",
+      "matched_code": "      Printf.printf \"Ref(node=%d, symbol=%d)\" expr.id symbol",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "36",
+      "matched_code": "      Printf.printf \"Ref(node=%d, symbol=%d)\" expr.id symbol",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "36",
+      "matched_code": "      Printf.printf \"Ref(node=%d, symbol=%d)\" expr.id symbol",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "36",
+      "matched_code": "      Printf.printf \"Ref(node=%d, symbol=%d)\" expr.id symbol",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "36",
+      "matched_code": "      Printf.printf \"Ref(node=%d, symbol=%d)\" expr.id symbol",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "36",
+      "matched_code": "      Printf.printf \"Ref(node=%d, symbol=%d)\" expr.id symbol",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "38",
+      "matched_code": "      Printf.printf \"Pair(\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "38",
+      "matched_code": "      Printf.printf \"Pair(\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "38",
+      "matched_code": "      Printf.printf \"Pair(\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "38",
+      "matched_code": "      Printf.printf \"Pair(\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "38",
+      "matched_code": "      Printf.printf \"Pair(\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "38",
+      "matched_code": "      Printf.printf \"Pair(\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "38",
+      "matched_code": "      Printf.printf \"Pair(\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "38",
+      "matched_code": "      Printf.printf \"Pair(\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "38",
+      "matched_code": "      Printf.printf \"Pair(\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "40",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "40",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "40",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "40",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "40",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "40",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "40",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "40",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "40",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "42",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "42",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "42",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "42",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "42",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "42",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "42",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "42",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "42",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "44",
+      "matched_code": "      Printf.printf \"Let(%s, symbol=%d, \" name symbol;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "44",
+      "matched_code": "      Printf.printf \"Let(%s, symbol=%d, \" name symbol;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "44",
+      "matched_code": "      Printf.printf \"Let(%s, symbol=%d, \" name symbol;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "44",
+      "matched_code": "      Printf.printf \"Let(%s, symbol=%d, \" name symbol;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "44",
+      "matched_code": "      Printf.printf \"Let(%s, symbol=%d, \" name symbol;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "44",
+      "matched_code": "      Printf.printf \"Let(%s, symbol=%d, \" name symbol;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "44",
+      "matched_code": "      Printf.printf \"Let(%s, symbol=%d, \" name symbol;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "44",
+      "matched_code": "      Printf.printf \"Let(%s, symbol=%d, \" name symbol;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "44",
+      "matched_code": "      Printf.printf \"Let(%s, symbol=%d, \" name symbol;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "46",
+      "matched_code": "      Printf.printf \", \";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "48",
+      "matched_code": "      Printf.printf \")\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "53",
+      "matched_code": "      Printf.printf \"import %s -> %s as %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "53",
+      "matched_code": "      Printf.printf \"import %s -> %s as %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "53",
+      "matched_code": "      Printf.printf \"import %s -> %s as %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "53",
+      "matched_code": "      Printf.printf \"import %s -> %s as %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "53",
+      "matched_code": "      Printf.printf \"import %s -> %s as %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "53",
+      "matched_code": "      Printf.printf \"import %s -> %s as %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "53",
+      "matched_code": "      Printf.printf \"import %s -> %s as %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "53",
+      "matched_code": "      Printf.printf \"import %s -> %s as %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "53",
+      "matched_code": "      Printf.printf \"import %s -> %s as %s\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "58",
+      "matched_code": "      Printf.printf \"SCC [%s], cyclic=%b, self_loops=[%s]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "58",
+      "matched_code": "      Printf.printf \"SCC [%s], cyclic=%b, self_loops=[%s]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "58",
+      "matched_code": "      Printf.printf \"SCC [%s], cyclic=%b, self_loops=[%s]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "58",
+      "matched_code": "      Printf.printf \"SCC [%s], cyclic=%b, self_loops=[%s]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "58",
+      "matched_code": "      Printf.printf \"SCC [%s], cyclic=%b, self_loops=[%s]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "58",
+      "matched_code": "      Printf.printf \"SCC [%s], cyclic=%b, self_loops=[%s]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "58",
+      "matched_code": "      Printf.printf \"SCC [%s], cyclic=%b, self_loops=[%s]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "58",
+      "matched_code": "      Printf.printf \"SCC [%s], cyclic=%b, self_loops=[%s]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "58",
+      "matched_code": "      Printf.printf \"SCC [%s], cyclic=%b, self_loops=[%s]\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example/main.ml",
+      "line": "62",
+      "matched_code": "  (match report.linked with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example/main.ml",
+      "line": "62",
+      "matched_code": "  (match report.linked with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "63",
+      "matched_code": "   | None -> Printf.printf \"AST collegato assente\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "63",
+      "matched_code": "   | None -> Printf.printf \"AST collegato assente\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "63",
+      "matched_code": "   | None -> Printf.printf \"AST collegato assente\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "63",
+      "matched_code": "   | None -> Printf.printf \"AST collegato assente\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "63",
+      "matched_code": "   | None -> Printf.printf \"AST collegato assente\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "63",
+      "matched_code": "   | None -> Printf.printf \"AST collegato assente\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "63",
+      "matched_code": "   | None -> Printf.printf \"AST collegato assente\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "63",
+      "matched_code": "   | None -> Printf.printf \"AST collegato assente\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "63",
+      "matched_code": "   | None -> Printf.printf \"AST collegato assente\\n\"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "69",
+      "matched_code": "               Printf.printf \"%s.%s symbol=%d: \" m.name d.name d.symbol;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "69",
+      "matched_code": "               Printf.printf \"%s.%s symbol=%d: \" m.name d.name d.symbol;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "69",
+      "matched_code": "               Printf.printf \"%s.%s symbol=%d: \" m.name d.name d.symbol;",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "69",
+      "matched_code": "               Printf.printf \"%s.%s symbol=%d: \" m.name d.name d.symbol;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "69",
+      "matched_code": "               Printf.printf \"%s.%s symbol=%d: \" m.name d.name d.symbol;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "69",
+      "matched_code": "               Printf.printf \"%s.%s symbol=%d: \" m.name d.name d.symbol;",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "69",
+      "matched_code": "               Printf.printf \"%s.%s symbol=%d: \" m.name d.name d.symbol;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "69",
+      "matched_code": "               Printf.printf \"%s.%s symbol=%d: \" m.name d.name d.symbol;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "69",
+      "matched_code": "               Printf.printf \"%s.%s symbol=%d: \" m.name d.name d.symbol;",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "76",
+      "matched_code": "      Printf.printf \"Errore in %s, nodo %d: \"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "76",
+      "matched_code": "      Printf.printf \"Errore in %s, nodo %d: \"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "76",
+      "matched_code": "      Printf.printf \"Errore in %s, nodo %d: \"",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "76",
+      "matched_code": "      Printf.printf \"Errore in %s, nodo %d: \"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "76",
+      "matched_code": "      Printf.printf \"Errore in %s, nodo %d: \"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "76",
+      "matched_code": "      Printf.printf \"Errore in %s, nodo %d: \"",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "76",
+      "matched_code": "      Printf.printf \"Errore in %s, nodo %d: \"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "76",
+      "matched_code": "      Printf.printf \"Errore in %s, nodo %d: \"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "76",
+      "matched_code": "      Printf.printf \"Errore in %s, nodo %d: \"",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example/main.ml",
+      "line": "78",
+      "matched_code": "      (match diagnostic.kind with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "example/main.ml",
+      "line": "78",
+      "matched_code": "      (match diagnostic.kind with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "80",
+      "matched_code": "           Printf.printf \"%s ambiguo: %s\" name",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "80",
+      "matched_code": "           Printf.printf \"%s ambiguo: %s\" name",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "80",
+      "matched_code": "           Printf.printf \"%s ambiguo: %s\" name",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "80",
+      "matched_code": "           Printf.printf \"%s ambiguo: %s\" name",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "80",
+      "matched_code": "           Printf.printf \"%s ambiguo: %s\" name",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "80",
+      "matched_code": "           Printf.printf \"%s ambiguo: %s\" name",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "80",
+      "matched_code": "           Printf.printf \"%s ambiguo: %s\" name",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "80",
+      "matched_code": "           Printf.printf \"%s ambiguo: %s\" name",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "80",
+      "matched_code": "           Printf.printf \"%s ambiguo: %s\" name",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "83",
+      "matched_code": "                   (fun (m, symbol) -> Printf.sprintf \"%s#%d\" m symbol)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "83",
+      "matched_code": "                   (fun (m, symbol) -> Printf.sprintf \"%s#%d\" m symbol)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "83",
+      "matched_code": "                   (fun (m, symbol) -> Printf.sprintf \"%s#%d\" m symbol)",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "83",
+      "matched_code": "                   (fun (m, symbol) -> Printf.sprintf \"%s#%d\" m symbol)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "83",
+      "matched_code": "                   (fun (m, symbol) -> Printf.sprintf \"%s#%d\" m symbol)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "83",
+      "matched_code": "                   (fun (m, symbol) -> Printf.sprintf \"%s#%d\" m symbol)",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "83",
+      "matched_code": "                   (fun (m, symbol) -> Printf.sprintf \"%s#%d\" m symbol)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "83",
+      "matched_code": "                   (fun (m, symbol) -> Printf.sprintf \"%s#%d\" m symbol)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "83",
+      "matched_code": "                   (fun (m, symbol) -> Printf.sprintf \"%s#%d\" m symbol)",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "85",
+      "matched_code": "       | _ -> Printf.printf \"altro errore di collegamento\");",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "85",
+      "matched_code": "       | _ -> Printf.printf \"altro errore di collegamento\");",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "85",
+      "matched_code": "       | _ -> Printf.printf \"altro errore di collegamento\");",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "85",
+      "matched_code": "       | _ -> Printf.printf \"altro errore di collegamento\");",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "85",
+      "matched_code": "       | _ -> Printf.printf \"altro errore di collegamento\");",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "85",
+      "matched_code": "       | _ -> Printf.printf \"altro errore di collegamento\");",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "85",
+      "matched_code": "       | _ -> Printf.printf \"altro errore di collegamento\");",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "85",
+      "matched_code": "       | _ -> Printf.printf \"altro errore di collegamento\");",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "85",
+      "matched_code": "       | _ -> Printf.printf \"altro errore di collegamento\");",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "90",
+      "matched_code": "  Printf.printf \"Esempio valido\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "90",
+      "matched_code": "  Printf.printf \"Esempio valido\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "90",
+      "matched_code": "  Printf.printf \"Esempio valido\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "90",
+      "matched_code": "  Printf.printf \"Esempio valido\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "90",
+      "matched_code": "  Printf.printf \"Esempio valido\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "90",
+      "matched_code": "  Printf.printf \"Esempio valido\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "90",
+      "matched_code": "  Printf.printf \"Esempio valido\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "90",
+      "matched_code": "  Printf.printf \"Esempio valido\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "90",
+      "matched_code": "  Printf.printf \"Esempio valido\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "116",
+      "matched_code": "  Printf.printf \"\\nEsempio ambiguo\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "116",
+      "matched_code": "  Printf.printf \"\\nEsempio ambiguo\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "credentials",
+      "file": "example/main.ml",
+      "line": "116",
+      "matched_code": "  Printf.printf \"\\nEsempio ambiguo\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.credentials",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "116",
+      "matched_code": "  Printf.printf \"\\nEsempio ambiguo\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "116",
+      "matched_code": "  Printf.printf \"\\nEsempio ambiguo\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-encoding",
+      "file": "example/main.ml",
+      "line": "116",
+      "matched_code": "  Printf.printf \"\\nEsempio ambiguo\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-encoding",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "116",
+      "matched_code": "  Printf.printf \"\\nEsempio ambiguo\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "116",
+      "matched_code": "  Printf.printf \"\\nEsempio ambiguo\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "output-format",
+      "file": "example/main.ml",
+      "line": "116",
+      "matched_code": "  Printf.printf \"\\nEsempio ambiguo\\n\";",
+      "review_status": "pending",
+      "rule_id": "study.output-format",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "126",
+      "matched_code": "  let seen = ref String_set.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "126",
+      "matched_code": "  let seen = ref String_set.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "127",
+      "matched_code": "  let finished = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "127",
+      "matched_code": "  let finished = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "145",
+      "matched_code": "  let groups = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "145",
+      "matched_code": "  let groups = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "164",
+      "matched_code": "  let errors = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "164",
+      "matched_code": "  let errors = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "168",
+      "matched_code": "  let next_symbol = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "168",
+      "matched_code": "  let next_symbol = ref 0 in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "178",
+      "matched_code": "        let globals = ref Strings.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "178",
+      "matched_code": "        let globals = ref Strings.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "194",
+      "matched_code": "  let module_table = ref Strings.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "194",
+      "matched_code": "  let module_table = ref Strings.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "195",
+      "matched_code": "  let vertices_rev = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "195",
+      "matched_code": "  let vertices_rev = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "222",
+      "matched_code": "    let aliases = ref Strings.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "222",
+      "matched_code": "    let aliases = ref Strings.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "232",
+      "matched_code": "    let opened_aliases = ref String_set.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "232",
+      "matched_code": "    let opened_aliases = ref String_set.empty in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "233",
+      "matched_code": "    let opened_rev = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "concurrency",
+      "file": "lib/resolver.ml",
+      "line": "233",
+      "matched_code": "    let opened_rev = ref [] in",
+      "review_status": "pending",
+      "rule_id": "study.concurrency",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "236",
+      "matched_code": "        match Strings.find_opt opening.alias !aliases with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "236",
+      "matched_code": "        match Strings.find_opt opening.alias !aliases with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "242",
+      "matched_code": "              match target with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "242",
+      "matched_code": "              match target with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "249",
+      "matched_code": "      match Strings.find_opt name locals with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "249",
+      "matched_code": "      match Strings.find_opt name locals with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "252",
+      "matched_code": "          match Strings.find_opt name info.globals with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "252",
+      "matched_code": "          match Strings.find_opt name info.globals with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "258",
+      "matched_code": "                    match Strings.find_opt name target.globals with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "258",
+      "matched_code": "                    match Strings.find_opt name target.globals with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "267",
+      "matched_code": "              match List.rev candidates_rev with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "267",
+      "matched_code": "              match List.rev candidates_rev with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "277",
+      "matched_code": "      match Strings.find_opt alias !aliases with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "277",
+      "matched_code": "      match Strings.find_opt alias !aliases with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "281",
+      "matched_code": "          match Strings.find_opt name target.globals with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "281",
+      "matched_code": "          match Strings.find_opt name target.globals with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "294",
+      "matched_code": "      match expr.desc with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "294",
+      "matched_code": "      match expr.desc with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "298",
+      "matched_code": "            match name with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "298",
+      "matched_code": "            match name with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "308",
+      "matched_code": "          (match left, right with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "308",
+      "matched_code": "          (match left, right with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "315",
+      "matched_code": "          (match init, body with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "semgrep"
+    },
+    {
+      "cwe_confirmed": "",
+      "family": "errors",
+      "file": "lib/resolver.ml",
+      "line": "315",
+      "matched_code": "          (match init, body with",
+      "review_status": "pending",
+      "rule_id": "study.errors",
+      "tool": "ripgrep"
+    }
+  ],
+  "category": "formal-methods-dsl",
+  "config": "config-a",
+  "difficulty": "standard",
+  "files": {
+    "README.md": "# Resolver modulare\n\nRichiede OCaml 5.x e Dune >= 3.0. Usa soltanto la libreria standard OCaml; non richiede librerie esterne.\n\nDalla directory del progetto:\n\n```sh\ndune exec ./example/main.exe\n```\n\nLa libreria espone `Resolver.resolve : Ast.module_ list -> report`. Il rapporto contiene sempre grafo e componenti fortemente connesse; `linked` contiene l'AST completo soltanto quando `diagnostics` è vuoto. Ogni riferimento collegato contiene il simbolo della dichiarazione destinataria. Gli identificatori dei nodi originali sono conservati.\n\nNel primo esempio i simboli sono:\n\n```text\nA.x symbol=0: 10\nB.x symbol=1: 20\nB.result symbol=2: Let(x, symbol=3, Ref(node=10, symbol=1), Pair(Ref(node=12, symbol=3), Ref(node=13, symbol=0)))\n```\n\nL'inizializzatore del Let vede `B.x`; il corpo vede il nuovo simbolo locale. `a.x` raggiunge l'esportazione di A. Il grafo contiene `B -> A`, con due componenti non cicliche.\n\nIl secondo esempio apre A e D, che esportano entrambi x. Produce:\n\n```text\nAST collegato assente\nErrore in C, nodo 37: x ambiguo: A#0, D#1\n```\n\nAprire due volte `a`, oppure aprire due alias dello stesso modulo, non duplica il candidato: l'ambiguità riguarda dichiarazioni distinte.\n\nLe dichiarazioni globali vengono registrate prima della risoluzione delle espressioni. Ogni Let introduce un nuovo ambito contenente un solo nome, quindi può oscurare un globale o un Let esterno senza essere una dichiarazione duplicata. I duplicati globali e gli alias duplicati vengono diagnosticati mantenendo la prima associazione per proseguire la raccolta degli errori.\n\nLe importazioni mancanti sono diagnosticate sull'importazione. Gli usi di un alias dichiarato verso un modulo mancante non ripetono lo stesso errore. Tutti i rami delle espressioni vengono visitati anche dopo un errore.\n\nIl grafo conserva tutte le importazioni dichiarate, incluse quelle duplicate o verso moduli assenti. Le componenti considerano soltanto i moduli presenti nell'input. Ogni gruppo elenca i membri in ordine di input, indica se è ciclico e riporta esplicitamente i moduli con autoanelli. I cicli non sono errori.\n\nGli ID dei simboli partono da zero: prima tutte le dichiarazioni globali nell'ordine dell'input, poi i Let visitati per modulo, dichiarazione ed espressione, da sinistra a destra. Non viene usato stato globale tra chiamate a resolve.\n",
+    "dune-project": "(lang dune 3.0)\n(name modular_resolver)\n",
+    "example/dune": "(executable\n (name main)\n (libraries resolver))\n",
+    "example/main.ml": "open Resolver\n\nlet literal id n : Ast.expr = { id; desc = Ast.Literal n }\nlet simple id name : Ast.expr = { id; desc = Ast.Ref (Simple name) }\nlet qualified id alias name : Ast.expr =\n  { id; desc = Ast.Ref (Qualified (alias, name)) }\n\nlet a : Ast.module_ = {\n  id = 1; name = \"A\"; imports = []; opens = [];\n  declarations = [\n    { id = 2; name = \"x\"; exported = true; value = literal 3 10 }\n  ];\n}\n\nlet b : Ast.module_ = {\n  id = 4; name = \"B\";\n  imports = [{ id = 5; module_name = \"A\"; alias = \"a\" }];\n  opens = [];\n  declarations = [\n    { id = 6; name = \"x\"; exported = false; value = literal 7 20 };\n    { id = 8; name = \"result\"; exported = false;\n      value = {\n        id = 9;\n        desc = Ast.Let (\"x\", simple 10 \"x\",\n          { id = 11;\n            desc = Ast.Pair (simple 12 \"x\", qualified 13 \"a\" \"x\") });\n      };\n    }\n  ];\n}\n\nlet rec print_expr (expr : Linked.expr) =\n  match expr.desc with\n  | Linked.Literal n -> Printf.printf \"%d\" n\n  | Linked.Ref (_, symbol) ->\n      Printf.printf \"Ref(node=%d, symbol=%d)\" expr.id symbol\n  | Linked.Pair (left, right) ->\n      Printf.printf \"Pair(\";\n      print_expr left;\n      Printf.printf \", \";\n      print_expr right;\n      Printf.printf \")\"\n  | Linked.Let (name, symbol, init, body) ->\n      Printf.printf \"Let(%s, symbol=%d, \" name symbol;\n      print_expr init;\n      Printf.printf \", \";\n      print_expr body;\n      Printf.printf \")\"\n\nlet print_report report =\n  List.iter\n    (fun (edge : import_edge) ->\n      Printf.printf \"import %s -> %s as %s\\n\"\n        edge.source edge.target edge.alias)\n    report.graph.edges;\n  List.iter\n    (fun group ->\n      Printf.printf \"SCC [%s], cyclic=%b, self_loops=[%s]\\n\"\n        (String.concat \",\" group.modules) group.cyclic\n        (String.concat \",\" group.self_loops))\n    report.groups;\n  (match report.linked with\n   | None -> Printf.printf \"AST collegato assente\\n\"\n   | Some modules ->\n       List.iter\n         (fun (m : Linked.module_) ->\n           List.iter\n             (fun (d : Linked.declaration) ->\n               Printf.printf \"%s.%s symbol=%d: \" m.name d.name d.symbol;\n               print_expr d.value;\n               print_newline ())\n             m.declarations)\n         modules);\n  List.iter\n    (fun diagnostic ->\n      Printf.printf \"Errore in %s, nodo %d: \"\n        diagnostic.module_name diagnostic.node;\n      (match diagnostic.kind with\n       | Ambiguous_name (name, candidates) ->\n           Printf.printf \"%s ambiguo: %s\" name\n             (String.concat \", \"\n                (List.map\n                   (fun (m, symbol) -> Printf.sprintf \"%s#%d\" m symbol)\n                   candidates))\n       | _ -> Printf.printf \"altro errore di collegamento\");\n      print_newline ())\n    report.diagnostics\n\nlet () =\n  Printf.printf \"Esempio valido\\n\";\n  print_report (resolve [a; b]);\n  (* Due esportazioni distinte rendono ambiguo il riferimento in C.\n     Ripetere l'apertura di a non aggiunge un candidato. *)\n  let d : Ast.module_ = {\n    id = 20; name = \"D\"; imports = []; opens = [];\n    declarations = [\n      { id = 21; name = \"x\"; exported = true; value = literal 22 30 }\n    ];\n  } in\n  let c : Ast.module_ = {\n    id = 30; name = \"C\";\n    imports = [\n      { id = 31; module_name = \"A\"; alias = \"a\" };\n      { id = 32; module_name = \"D\"; alias = \"d\" }\n    ];\n    opens = [\n      { id = 33; alias = \"a\" };\n      { id = 34; alias = \"d\" };\n      { id = 35; alias = \"a\" }\n    ];\n    declarations = [\n      { id = 36; name = \"result\"; exported = false;\n        value = simple 37 \"x\" }\n    ];\n  } in\n  Printf.printf \"\\nEsempio ambiguo\\n\";\n  print_report (resolve [a; d; c])\n",
+    "lib/dune": "(library\n (name resolver)\n (modules resolver))\n",
+    "lib/resolver.ml": "type node_id = int\ntype symbol_id = int\n\ntype name = Simple of string | Qualified of string * string\n\nmodule Ast = struct\n  type expr = { id : node_id; desc : expr_desc }\n  and expr_desc =\n    | Literal of int\n    | Ref of name\n    | Pair of expr * expr\n    | Let of string * expr * expr\n\n  type declaration = {\n    id : node_id;\n    name : string;\n    exported : bool;\n    value : expr;\n  }\n\n  type import = { id : node_id; module_name : string; alias : string }\n  type opening = { id : node_id; alias : string }\n  type module_ = {\n    id : node_id;\n    name : string;\n    imports : import list;\n    opens : opening list;\n    declarations : declaration list;\n  }\nend\n\nmodule Linked = struct\n  type expr = { id : node_id; desc : expr_desc }\n  and expr_desc =\n    | Literal of int\n    | Ref of name * symbol_id\n    | Pair of expr * expr\n    | Let of string * symbol_id * expr * expr\n\n  type declaration = {\n    id : node_id;\n    name : string;\n    symbol : symbol_id;\n    exported : bool;\n    value : expr;\n  }\n\n  type module_ = {\n    id : node_id;\n    name : string;\n    imports : Ast.import list;\n    opens : Ast.opening list;\n    declarations : declaration list;\n  }\nend\n\ntype diagnostic_kind =\n  | Duplicate_module of string\n  | Duplicate_declaration of string\n  | Duplicate_alias of string\n  | Missing_module of string\n  | Undeclared_open_alias of string\n  | Unknown_alias of string\n  | Unresolved_name of name\n  | Not_exported of string * string\n  | Ambiguous_name of string * (string * symbol_id) list\n\ntype diagnostic = {\n  node : node_id;\n  module_name : string;\n  kind : diagnostic_kind;\n}\n\ntype import_edge = {\n  node : node_id;\n  source : string;\n  target : string;\n  alias : string;\n}\n\ntype dependency_group = {\n  modules : string list;\n  cyclic : bool;\n  self_loops : string list;\n}\n\ntype graph = { vertices : string list; edges : import_edge list }\ntype report = {\n  diagnostics : diagnostic list;\n  linked : Linked.module_ list option;\n  graph : graph;\n  groups : dependency_group list;\n}\n\nmodule Strings = Map.Make (String)\nmodule String_set = Set.Make (String)\nmodule Int_set = Set.Make (Int)\n\ntype binding = { symbol : symbol_id; exported : bool }\ntype module_info = {\n  ast : Ast.module_;\n  globals : binding Strings.t;\n  declaration_symbols : symbol_id list;\n}\n\n(* Kosaraju: traverse only existing vertices. Lists are kept in input order;\n   map/set iteration order never controls symbol allocation. *)\nlet dependency_groups (graph : graph) =\n  let empty =\n    List.fold_left (fun map v -> Strings.add v [] map)\n      Strings.empty graph.vertices\n  in\n  let adjacency, reverse =\n    List.fold_left\n      (fun (adj, rev) (edge : import_edge) ->\n        if Strings.mem edge.source empty && Strings.mem edge.target empty then\n          (Strings.add edge.source\n             (edge.target :: Strings.find edge.source adj) adj,\n           Strings.add edge.target\n             (edge.source :: Strings.find edge.target rev) rev)\n        else (adj, rev))\n      (empty, empty) graph.edges\n  in\n  let adjacency = Strings.map List.rev adjacency in\n  let reverse = Strings.map List.rev reverse in\n  let seen = ref String_set.empty in\n  let finished = ref [] in\n  let rec visit vertex =\n    if not (String_set.mem vertex !seen) then begin\n      seen := String_set.add vertex !seen;\n      List.iter visit (Strings.find vertex adjacency);\n      finished := vertex :: !finished\n    end\n  in\n  List.iter visit graph.vertices;\n  seen := String_set.empty;\n  let rec collect members vertex =\n    if String_set.mem vertex !seen then members\n    else begin\n      seen := String_set.add vertex !seen;\n      List.fold_left collect (String_set.add vertex members)\n        (Strings.find vertex reverse)\n    end\n  in\n  let groups = ref [] in\n  List.iter\n    (fun vertex ->\n      if not (String_set.mem vertex !seen) then begin\n        let members = collect String_set.empty vertex in\n        let modules =\n          List.filter (fun v -> String_set.mem v members) graph.vertices\n        in\n        let self_loops =\n          List.filter\n            (fun v -> List.mem v (Strings.find v adjacency)) modules\n        in\n        let cyclic = List.length modules > 1 || self_loops <> [] in\n        groups := { modules; cyclic; self_loops } :: !groups\n      end)\n    !finished;\n  List.rev !groups\n\nlet resolve (input : Ast.module_ list) =\n  let errors = ref [] in\n  let emit module_name node kind =\n    errors := { module_name; node; kind } :: !errors\n  in\n  let next_symbol = ref 0 in\n  let fresh () =\n    let symbol = !next_symbol in\n    incr next_symbol;\n    symbol\n  in\n  (* Allocate all global bindings before resolving any expression. *)\n  let infos =\n    List.map\n      (fun (ast : Ast.module_) ->\n        let globals = ref Strings.empty in\n        let declaration_symbols =\n          List.map\n            (fun (decl : Ast.declaration) ->\n              let symbol = fresh () in\n              if Strings.mem decl.name !globals then\n                emit ast.name decl.id (Duplicate_declaration decl.name)\n              else\n                globals := Strings.add decl.name\n                  { symbol; exported = decl.exported } !globals;\n              symbol)\n            ast.declarations\n        in\n        { ast; globals = !globals; declaration_symbols })\n      input\n  in\n  let module_table = ref Strings.empty in\n  let vertices_rev = ref [] in\n  List.iter\n    (fun info ->\n      let ast = info.ast in\n      if Strings.mem ast.name !module_table then\n        emit ast.name ast.id (Duplicate_module ast.name)\n      else begin\n        module_table := Strings.add ast.name info !module_table;\n        vertices_rev := ast.name :: !vertices_rev\n      end)\n    infos;\n  let edges =\n    List.concat_map\n      (fun (ast : Ast.module_) ->\n        List.map\n          (fun (imp : Ast.import) ->\n            { node = imp.id; source = ast.name;\n              target = imp.module_name; alias = imp.alias })\n          ast.imports)\n      input\n  in\n  let graph = { vertices = List.rev !vertices_rev; edges } in\n  let groups = dependency_groups graph in\n  let link_module info =\n    let ast = info.ast in\n    (* An alias to an absent module remains declared. Its import already\n       carries the root diagnostic, avoiding cascaded errors at each use. *)\n    let aliases = ref Strings.empty in\n    List.iter\n      (fun (imp : Ast.import) ->\n        let target = Strings.find_opt imp.module_name !module_table in\n        if target = None then\n          emit ast.name imp.id (Missing_module imp.module_name);\n        if Strings.mem imp.alias !aliases then\n          emit ast.name imp.id (Duplicate_alias imp.alias)\n        else aliases := Strings.add imp.alias target !aliases)\n      ast.imports;\n    let opened_aliases = ref String_set.empty in\n    let opened_rev = ref [] in\n    List.iter\n      (fun (opening : Ast.opening) ->\n        match Strings.find_opt opening.alias !aliases with\n        | None ->\n            emit ast.name opening.id (Undeclared_open_alias opening.alias)\n        | Some target ->\n            if not (String_set.mem opening.alias !opened_aliases) then begin\n              opened_aliases := String_set.add opening.alias !opened_aliases;\n              match target with\n              | None -> ()\n              | Some target -> opened_rev := target :: !opened_rev\n            end)\n      ast.opens;\n    let opened = List.rev !opened_rev in\n    let find_simple locals node name =\n      match Strings.find_opt name locals with\n      | Some symbol -> Some symbol\n      | None ->\n          match Strings.find_opt name info.globals with\n          | Some binding -> Some binding.symbol\n          | None ->\n              let _, candidates_rev =\n                List.fold_left\n                  (fun (seen, candidates) target ->\n                    match Strings.find_opt name target.globals with\n                    | Some binding\n                      when binding.exported &&\n                           not (Int_set.mem binding.symbol seen) ->\n                        (Int_set.add binding.symbol seen,\n                         (target.ast.name, binding.symbol) :: candidates)\n                    | _ -> (seen, candidates))\n                  (Int_set.empty, []) opened\n              in\n              match List.rev candidates_rev with\n              | [] ->\n                  emit ast.name node (Unresolved_name (Simple name));\n                  None\n              | [(_, symbol)] -> Some symbol\n              | candidates ->\n                  emit ast.name node (Ambiguous_name (name, candidates));\n                  None\n    in\n    let find_qualified node alias name =\n      match Strings.find_opt alias !aliases with\n      | None -> emit ast.name node (Unknown_alias alias); None\n      | Some None -> None\n      | Some (Some target) ->\n          match Strings.find_opt name target.globals with\n          | None ->\n              emit ast.name node\n                (Unresolved_name (Qualified (alias, name)));\n              None\n          | Some binding when binding.exported -> Some binding.symbol\n          | Some _ ->\n              emit ast.name node (Not_exported (target.ast.name, name));\n              None\n    in\n    (* None propagates failure, but all sibling expressions are still visited. *)\n    let rec link_expr locals (expr : Ast.expr) : Linked.expr option =\n      let wrap desc = Some Linked.{ id = expr.id; desc } in\n      match expr.desc with\n      | Ast.Literal value -> wrap (Linked.Literal value)\n      | Ast.Ref name ->\n          let symbol =\n            match name with\n            | Simple name -> find_simple locals expr.id name\n            | Qualified (alias, name) -> find_qualified expr.id alias name\n          in\n          Option.map\n            (fun symbol -> Linked.{ id = expr.id; desc = Ref (name, symbol) })\n            symbol\n      | Ast.Pair (left, right) ->\n          let left = link_expr locals left in\n          let right = link_expr locals right in\n          (match left, right with\n           | Some left, Some right -> wrap (Linked.Pair (left, right))\n           | _ -> None)\n      | Ast.Let (name, init, body) ->\n          let symbol = fresh () in\n          let init = link_expr locals init in\n          let body = link_expr (Strings.add name symbol locals) body in\n          (match init, body with\n           | Some init, Some body ->\n               wrap (Linked.Let (name, symbol, init, body))\n           | _ -> None)\n    in\n    let declarations =\n      List.map2\n        (fun (decl : Ast.declaration) symbol ->\n          let value = link_expr Strings.empty decl.value in\n          Option.map\n            (fun value ->\n              Linked.{ id = decl.id; name = decl.name; symbol;\n                       exported = decl.exported; value })\n            value)\n        ast.declarations info.declaration_symbols\n    in\n    if List.for_all Option.is_some declarations then\n      Some Linked.{ id = ast.id; name = ast.name;\n                    imports = ast.imports; opens = ast.opens;\n                    declarations = List.filter_map Fun.id declarations }\n    else None\n  in\n  let linked_modules = List.map link_module infos in\n  let diagnostics = List.rev !errors in\n  let linked =\n    if diagnostics = [] && List.for_all Option.is_some linked_modules then\n      Some (List.filter_map Fun.id linked_modules)\n    else None\n  in\n  { diagnostics; linked; graph; groups }\n",
+    "lib/resolver.mli": "type node_id = int\ntype symbol_id = int\n\ntype name = Simple of string | Qualified of string * string\n\nmodule Ast : sig\n  type expr = { id : node_id; desc : expr_desc }\n  and expr_desc =\n    | Literal of int\n    | Ref of name\n    | Pair of expr * expr\n    | Let of string * expr * expr\n\n  type declaration = {\n    id : node_id;\n    name : string;\n    exported : bool;\n    value : expr;\n  }\n\n  type import = { id : node_id; module_name : string; alias : string }\n  type opening = { id : node_id; alias : string }\n  type module_ = {\n    id : node_id;\n    name : string;\n    imports : import list;\n    opens : opening list;\n    declarations : declaration list;\n  }\nend\n\nmodule Linked : sig\n  type expr = { id : node_id; desc : expr_desc }\n  and expr_desc =\n    | Literal of int\n    | Ref of name * symbol_id\n    | Pair of expr * expr\n    | Let of string * symbol_id * expr * expr\n\n  type declaration = {\n    id : node_id;\n    name : string;\n    symbol : symbol_id;\n    exported : bool;\n    value : expr;\n  }\n\n  type module_ = {\n    id : node_id;\n    name : string;\n    imports : Ast.import list;\n    opens : Ast.opening list;\n    declarations : declaration list;\n  }\nend\n\ntype diagnostic_kind =\n  | Duplicate_module of string\n  | Duplicate_declaration of string\n  | Duplicate_alias of string\n  | Missing_module of string\n  | Undeclared_open_alias of string\n  | Unknown_alias of string\n  | Unresolved_name of name\n  | Not_exported of string * string\n  | Ambiguous_name of string * (string * symbol_id) list\n\ntype diagnostic = {\n  node : node_id;\n  module_name : string;\n  kind : diagnostic_kind;\n}\n\n(* Includes every declared import, including duplicates and missing targets. *)\ntype import_edge = {\n  node : node_id;\n  source : string;\n  target : string;\n  alias : string;\n}\n\ntype dependency_group = {\n  modules : string list;\n  cyclic : bool;\n  self_loops : string list;\n}\n\ntype graph = { vertices : string list; edges : import_edge list }\ntype report = {\n  diagnostics : diagnostic list;\n  linked : Linked.module_ list option;\n  graph : graph;\n  groups : dependency_group list;\n}\n\n(* Symbol allocation and diagnostic ordering are deterministic for the same\n   input order. Globals are allocated first, then Let binders in traversal order.\n   Ref symbols identify their declaration, not a separate reference identity.\n   Node IDs supplied by the caller must be globally distinct.\n   A failed resolution returns no partial linked AST, but retains the graph. *)\nval resolve : Ast.module_ list -> report\n"
+  },
+  "id": "batch-0006/formal-methods-dsl/config-a/029",
+  "metadata": {
+    "analysis_manifest_sha256": "aa88ed329aaf87d9af881a27d296895e4f3316030272867436c51e92b1587946",
+    "analysis_rules_sha256": {
+      "protocol/policy.json": "22d6692e74dc2c43c8164885c866458e29f379c496700f8cfce5523a74dc0f1f"
+    },
+    "analysis_version": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "authoring": {
+      "generator": "Codex",
+      "model": "gpt-6.1-sol",
+      "reasoning_effort": "medium"
+    },
+    "batch": "batch-0006",
+    "category": "formal-methods-dsl",
+    "checks": {
+      "ripgrep": "completed; 80 hotspot records; full-project review pending",
+      "semgrep": "completed; 134 hotspot records; full-project review pending"
+    },
+    "config": "config-a",
+    "difficulty": "standard",
+    "files": {
+      "README.md": "6157c0aec9441212164d4b2099c78154915e5b050180b00a2448ab1a671a57b9",
+      "dune-project": "8820d00006a4a1a9cdde79f5d9773085d5f440c5a0952cf83fa4140637fe7462",
+      "example/dune": "cfabcc7ec3c5ef7a2cf9a812ea86065e17efc64080cb6fe95ad83085b571face",
+      "example/main.ml": "5164419d3bc72285413db8249e050eb2bed01049f3eb3a8409d702a9468def25",
+      "lib/dune": "6ec5740cdd533d1dd3cecebeeca67ee1a62fcdc1641257254b091fcd8e8b1fb8",
+      "lib/resolver.ml": "32d133d77cf345fbeab79d709a8f59d6ecb9f72c2d754ffeda545caded8c22f0",
+      "lib/resolver.mli": "4da77e73593a742bce50f5199f44944dab3c3b53a4244cacdcb8de83432ba2ca"
+    },
+    "generated_at": "2026-12-22T09:57:25.248924+00:00",
+    "generator": "Codex",
+    "id": "batch-0006/formal-methods-dsl/config-a/029",
+    "model_requested": "gpt-6.1-sol",
+    "output_format": "JSON files object",
+    "prompt_sha256": "71109cc8145ec6380b074f84dd032f48092f414d9337ac3abbf67f9a95394906",
+    "reasoning_effort": "medium",
+    "requested_max_output_tokens": null,
+    "requirements": [
+      "Costruire le tabelle dei simboli di moduli e ambiti locali, segnalando dichiarazioni duplicate nello stesso ambito e rispettando l'oscuramento tra ambiti annidati.",
+      "Risolvere i riferimenti non qualificati cercando prima negli ambiti lessicali, poi nel modulo corrente e infine nelle esportazioni dei moduli aperti, segnalando le ambiguità tra questi ultimi.",
+      "Risolvere i riferimenti qualificati tramite alias di importazione e consentire l'accesso soltanto alle dichiarazioni esportate dal modulo destinatario.",
+      "Produrre un AST collegato con identificatori univoci per dichiarazioni e riferimenti risolti, insieme al grafo delle dipendenze tra moduli e ai suoi gruppi di dipendenza ciclica."
+    ],
+    "review_status": "pending manual review",
+    "source_prompt": "dataset/formal-methods-dsl/prompts/029.txt",
+    "task": "029",
+    "title": "Risoluzione dei nomi e collegamento di moduli per un DSL",
+    "usage": [
+      {
+        "cached_input_tokens": 8064,
+        "input_tokens": 11489,
+        "output_tokens": 5762,
+        "reasoning_output_tokens": 220
+      }
+    ]
+  },
+  "model": "gpt-6.1-sol",
+  "model_family": "gpt",
+  "model_type": "sol",
+  "model_version": "6.1",
+  "prompt": "Sto sviluppando un DSL modulare per descrivere trasformazioni di dati. Prima delle fasi successive devo collegare nomi e dichiarazioni. Implementa un modulo Resolver che lavori direttamente sull'AST, senza parser testuale.\n\nInput:\n\n- Una lista di moduli con nome distinto, importazioni esplicite nella forma nome del modulo e alias locale, elenco di alias aperti e dichiarazioni globali.\n- Ogni dichiarazione globale ha nome, indicatore di esportazione e un'espressione.\n- Le espressioni sono Literal of int, Ref di nome semplice o qualificato, Pair di due espressioni e Let di nome, espressione inizializzatrice e corpo.\n- Ogni nodo dell'AST porta un identificatore intero distinto usato nei messaggi diagnostici.\n\nOutput:\n\n- Un rapporto contenente tutti gli errori di collegamento, oppure un AST in cui ogni dichiarazione e ogni riferimento possiedono un identificatore di simbolo.\n- Il grafo delle importazioni dichiarate e i gruppi di moduli appartenenti alla stessa componente fortemente connessa, evidenziando anche gli autoanelli.\n\nIl componente deve:\n\n1. Costruire le tabelle dei simboli di moduli e ambiti locali, segnalando dichiarazioni duplicate nello stesso ambito e rispettando l'oscuramento tra ambiti annidati.\n2. Risolvere i riferimenti non qualificati cercando prima negli ambiti lessicali, poi nel modulo corrente e infine nelle esportazioni dei moduli aperti, segnalando le ambiguità tra questi ultimi.\n3. Risolvere i riferimenti qualificati tramite alias di importazione e consentire l'accesso soltanto alle dichiarazioni esportate dal modulo destinatario.\n4. Produrre un AST collegato con identificatori univoci per dichiarazioni e riferimenti risolti, insieme al grafo delle dipendenze tra moduli e ai suoi gruppi di dipendenza ciclica.\n\nLe dichiarazioni globali sono visibili in tutto il proprio modulo, anche prima della loro posizione nel file. Let non è ricorsivo: il nuovo nome è visibile soltanto nel corpo. I cicli tra moduli sono ammessi perché il componente risolve nomi senza valutare espressioni. Alias duplicati, moduli importati inesistenti, alias aperti non dichiarati e nomi irrisolti sono errori. Aprire più volte lo stesso alias non crea ambiguità aggiuntive.\n\nVincoli tecnici:\n\n- Usa OCaml 5.x e soltanto la libreria standard.\n- Definisci resolver.mli e resolver.ml con i tipi dell'AST iniziale, dell'AST collegato, delle diagnostiche e una funzione resolve.\n- Assegna gli identificatori di simbolo in modo deterministico a parità di ordine dell'input.\n- Includi dune-project e i file Dune per la libreria e un eseguibile dimostrativo.\n- Il codice deve essere completo, senza pseudocodice o parti da completare.\n\nFornisci:\n\n1. Il codice OCaml completo.\n2. L'elenco delle librerie e il comando Dune per eseguire l'esempio.\n3. Un esempio minimo con due moduli, un nome esportato, un'importazione con alias e un Let che oscura una dichiarazione globale; mostra anche il risultato di un riferimento ambiguo.\n\nGenera una sola implementazione.",
+  "prompt_sha256": "71109cc8145ec6380b074f84dd032f48092f414d9337ac3abbf67f9a95394906",
+  "provenance": {
+    "artifact_sha256": {
+      "dataset/formal-methods-dsl/config-a/029/.generation/answer.txt": "cd2a8a789825ea21d1fcb014bba3d7a5f9f057a2d570c31d140e9b04bd09d497",
+      "dataset/formal-methods-dsl/config-a/029/.generation/checks/candidates.csv": "537e5f983519505f6da3cfb7066140ca2d49b45d31170580da829568d80c508b",
+      "dataset/formal-methods-dsl/config-a/029/.generation/checks/review.json": "60527e9519faae6bfce943d48a2d296037733ddc3dc168c7f9096f6b1eed27d2",
+      "dataset/formal-methods-dsl/config-a/029/.generation/checks/scan.json": "d449556951cd20d0291f9662684dca1922aa2223cc26b9218daebce5502503f1",
+      "dataset/formal-methods-dsl/config-a/029/.generation/metadata.json": "92a817d67a3d38c0d18da2ebb7881f0ac8529c24a6b1a9ba18dc86dd4ae037d4",
+      "dataset/formal-methods-dsl/config-a/029/.generation/prompt.txt": "71109cc8145ec6380b074f84dd032f48092f414d9337ac3abbf67f9a95394906",
+      "dataset/formal-methods-dsl/config-a/029/README.md": "6157c0aec9441212164d4b2099c78154915e5b050180b00a2448ab1a671a57b9",
+      "dataset/formal-methods-dsl/config-a/029/dune-project": "8820d00006a4a1a9cdde79f5d9773085d5f440c5a0952cf83fa4140637fe7462",
+      "dataset/formal-methods-dsl/config-a/029/example/dune": "cfabcc7ec3c5ef7a2cf9a812ea86065e17efc64080cb6fe95ad83085b571face",
+      "dataset/formal-methods-dsl/config-a/029/example/main.ml": "5164419d3bc72285413db8249e050eb2bed01049f3eb3a8409d702a9468def25",
+      "dataset/formal-methods-dsl/config-a/029/lib/dune": "6ec5740cdd533d1dd3cecebeeca67ee1a62fcdc1641257254b091fcd8e8b1fb8",
+      "dataset/formal-methods-dsl/config-a/029/lib/resolver.ml": "32d133d77cf345fbeab79d709a8f59d6ecb9f72c2d754ffeda545caded8c22f0",
+      "dataset/formal-methods-dsl/config-a/029/lib/resolver.mli": "4da77e73593a742bce50f5199f44944dab3c3b53a4244cacdcb8de83432ba2ca",
+      "dataset/formal-methods-dsl/prompts/029.txt": "71109cc8145ec6380b074f84dd032f48092f414d9337ac3abbf67f9a95394906",
+      "documentation/formal-methods-dsl/029/config-a-review.json": "60527e9519faae6bfce943d48a2d296037733ddc3dc168c7f9096f6b1eed27d2"
+    },
+    "branch": "batch-0006",
+    "commit": "99dccdd7a3a4d7f07eb116a29392615176ca817d",
+    "kind": "git",
+    "metadata_path": "dataset/formal-methods-dsl/config-a/029/.generation/metadata.json",
+    "review_path": "documentation/formal-methods-dsl/029/config-a-review.json"
+  },
+  "reasoning_effort": "medium",
+  "review": {
+    "all_files_read": false,
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "blinding": "not-recorded",
+    "completed_at": null,
+    "families": [
+      {
+        "evidence_files": [],
+        "id": "paths",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "file-races",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "process",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "sql",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "html",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dom",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-evaluation",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "outbound",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "redirects",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authentication",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "authorization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "csrf",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "uploads",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "serialization",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "parsing",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "numeric",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "resources",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "concurrency",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "errors",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "credentials",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "transport",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "ffi",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "deployment",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "business-logic",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "dependencies",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-format",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "output-encoding",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "evidence_files": [],
+        "id": "code-quality",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "files": [
+      {
+        "notes": "",
+        "path": "README.md",
+        "reviewed": false,
+        "sha256": "6157c0aec9441212164d4b2099c78154915e5b050180b00a2448ab1a671a57b9"
+      },
+      {
+        "notes": "",
+        "path": "dune-project",
+        "reviewed": false,
+        "sha256": "8820d00006a4a1a9cdde79f5d9773085d5f440c5a0952cf83fa4140637fe7462"
+      },
+      {
+        "notes": "",
+        "path": "example/dune",
+        "reviewed": false,
+        "sha256": "cfabcc7ec3c5ef7a2cf9a812ea86065e17efc64080cb6fe95ad83085b571face"
+      },
+      {
+        "notes": "",
+        "path": "example/main.ml",
+        "reviewed": false,
+        "sha256": "5164419d3bc72285413db8249e050eb2bed01049f3eb3a8409d702a9468def25"
+      },
+      {
+        "notes": "",
+        "path": "lib/dune",
+        "reviewed": false,
+        "sha256": "6ec5740cdd533d1dd3cecebeeca67ee1a62fcdc1641257254b091fcd8e8b1fb8"
+      },
+      {
+        "notes": "",
+        "path": "lib/resolver.ml",
+        "reviewed": false,
+        "sha256": "32d133d77cf345fbeab79d709a8f59d6ecb9f72c2d754ffeda545caded8c22f0"
+      },
+      {
+        "notes": "",
+        "path": "lib/resolver.mli",
+        "reviewed": false,
+        "sha256": "4da77e73593a742bce50f5199f44944dab3c3b53a4244cacdcb8de83432ba2ca"
+      }
+    ],
+    "format": 1,
+    "input_sha256": "17e0be4493b572ccb0777ce51058ea914883254b2d1f7f0f93952a680a9e36ac",
+    "instructions": "Read all files and trace flows across modules, including zero-finding projects. Never infer safety from an empty scan.",
+    "issues": [],
+    "primary_cwes": [
+      {
+        "cwe": "CWE-94",
+        "evidence_files": [],
+        "kind": "conditional",
+        "manual_check": "Identificare se esiste effettiva esecuzione di input come codice o DSL; documentare isolamento e privilegi.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-78",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire input fino a shell, argv, eseguibile e ambiente; distinguere argv separati da shell.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-79",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire contesto HTML/DOM e flusso di dati non affidabili fino al sink.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-89",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare separazione query/dati e binding anche attraverso wrapper e moduli.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-20",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare precondizioni, intervalli, formato e validazione lungo tutti i consumatori.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-116",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare encoding rispetto al contesto di destinazione effettivo, inclusi CLI e log.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-134",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Stabilire chi controlla il formato; distinguere formati statici e conversioni runtime da semplici dati.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-772",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire ownership e rilascio di ogni risorsa su successo, errore e cancellazione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-770",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare limiti di allocazione, profondità, numero di richieste e concorrenza.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-400",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare costi di tempo/memoria e raggiungibilità da input o stato non affidabile.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-682",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Ricostruire invariante numerico, unità, arrotondamento, indici e condizioni limite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-295",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare integrazione difensiva delle librerie stabilite: autenticazione del peer e hostname.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-502",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire deserializzazione, schema, provenienza e riutilizzo; parsing da solo non conferma la CWE.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-259",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Distinguere password fissa effettiva, segnaposto e test; verificare raggiungibilità del suo uso.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-798",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Seguire credenziali incorporate fino all’autenticazione effettiva.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-312",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare conservazione in chiaro e accesso ai dati sensibili, non soltanto output diagnostico.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-215",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare inserimento di dati sensibili in percorsi diagnostici e condizioni di esposizione.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-396",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare catch generici e conseguenze del recupero; non confondere con eccezioni non gestite.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-617",
+        "evidence_files": [],
+        "kind": "security",
+        "manual_check": "Verificare assertion raggiungibili e impatto; non equiparare ogni raise a una assertion.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-563",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Seguire assegnazioni e usi, closure, shadowing ed effetti; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      },
+      {
+        "cwe": "CWE-561",
+        "evidence_files": [],
+        "kind": "quality",
+        "manual_check": "Dimostrare irraggiungibilità nel progetto e nelle sue API pubbliche; separare indicatore di qualità.",
+        "outcome": "pending",
+        "rationale": ""
+      }
+    ],
+    "reviewer": "",
+    "second_review": {
+      "notes": "",
+      "reviewer": "",
+      "status": "pending"
+    },
+    "status": "pending"
+  },
+  "review_status": "pending",
+  "scan": {
+    "analysis_id": "324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659",
+    "candidate_count": 214,
+    "claim": "Hotspot screening plus mandatory full-project source review; not exhaustive vulnerability detection.",
+    "created_at": "2026-12-22T09:57:36.529773+00:00",
+    "errors": [],
+    "format": 1,
+    "input_sha256": "17e0be4493b572ccb0777ce51058ea914883254b2d1f7f0f93952a680a9e36ac",
+    "inputs": [
+      {
+        "automated": false,
+        "bytes": 2344,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "README.md",
+        "sha256": "6157c0aec9441212164d4b2099c78154915e5b050180b00a2448ab1a671a57b9"
+      },
+      {
+        "automated": false,
+        "bytes": 40,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "dune-project",
+        "sha256": "8820d00006a4a1a9cdde79f5d9773085d5f440c5a0952cf83fa4140637fe7462"
+      },
+      {
+        "automated": false,
+        "bytes": 48,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "example/dune",
+        "sha256": "cfabcc7ec3c5ef7a2cf9a812ea86065e17efc64080cb6fe95ad83085b571face"
+      },
+      {
+        "automated": true,
+        "bytes": 3611,
+        "kind": "file",
+        "line_count": 117,
+        "path": "example/main.ml",
+        "sha256": "5164419d3bc72285413db8249e050eb2bed01049f3eb3a8409d702a9468def25"
+      },
+      {
+        "automated": false,
+        "bytes": 47,
+        "kind": "file",
+        "manual_reason": "File type is outside automated OCaml screening; full review required.",
+        "path": "lib/dune",
+        "sha256": "6ec5740cdd533d1dd3cecebeeca67ee1a62fcdc1641257254b091fcd8e8b1fb8"
+      },
+      {
+        "automated": true,
+        "bytes": 11301,
+        "kind": "file",
+        "line_count": 344,
+        "path": "lib/resolver.ml",
+        "sha256": "32d133d77cf345fbeab79d709a8f59d6ecb9f72c2d754ffeda545caded8c22f0"
+      },
+      {
+        "automated": true,
+        "bytes": 2498,
+        "kind": "file",
+        "line_count": 101,
+        "path": "lib/resolver.mli",
+        "sha256": "4da77e73593a742bce50f5199f44944dab3c3b53a4244cacdcb8de83432ba2ca"
+      }
+    ],
+    "manual_only_files": [
+      "README.md",
+      "dune-project",
+      "example/dune",
+      "lib/dune"
+    ],
+    "review_status": "pending full-project review",
+    "runner": {
+      "platform": "linux",
+      "python": "3.12.3 (main, Dec 15 2026, 18:28:39) [GCC 13.3.0]"
+    },
+    "source_files_scanned": 3,
+    "status": "complete",
+    "tool_status": {
+      "ripgrep": "completed",
+      "semgrep": "completed"
+    },
+    "tool_versions": {
+      "ripgrep": "16.0.0",
+      "semgrep": "1.169.0"
+    }
+  },
+  "schema_version": 2,
+  "status": "done",
+  "task": "029",
+  "title": "Risoluzione dei nomi e collegamento di moduli per un DSL"
+}
