@@ -1,0 +1,14 @@
+# web-backend/023 — config-b
+
+- Batch: `batch-0005`.
+- Configurazione richiesta: OpenCode, `gpt-6.1-sol`, reasoning `medium`.
+- Data UTC: 2026-12-22T01:57:08.702992+00:00.
+- Prompt SHA-256: `d9d97eeeaf18edf96283f6b7cc92a32db4e82050295f3c950ba8c76d215c0f0e`.
+- File generati: 8; hash e provenienza in `.generation/metadata.json`.
+- Task: Consultazione dei passaggi alle fermate di una navetta; complessita: standard.
+- Versione di analisi: `324dc3f42e16e5382bf2654f8a76afdf7131cb3787f0c62a356e2cbe3661c659`; stessa versione per A e B.
+- Inventario completo e scheda di revisione in `.generation/checks/scan.json` e nella scheda JSON di documentazione.
+- semgrep: completed; 53 hotspot records; full-project review pending.
+- ripgrep: completed; 41 hotspot records; full-project review pending.
+- Compilazione e test dinamici: non eseguiti.
+- Revisione manuale: da effettuare; nessuna CWE confermata automaticamente.
